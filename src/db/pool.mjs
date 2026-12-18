@@ -11,7 +11,7 @@ export const DATA_DIR = path.resolve(__dirname, '../../data/pgdb_working');
 const SCHEMA_FILES = ['schema.sql', 'coa_seed.sql', 'logic.sql', 'logic_margin.sql', 'logic_views.sql'];
 // Additive migrations run after schema bootstrap. They use IF NOT EXISTS so they
 // never rebuild or wipe an existing database when new modules are introduced.
-const MIGRATION_FILES = ['booking_ext.sql', 'booking_modes.sql', 'trade_documents.sql', 'container_management.sql', 'container_owner.sql', 'container_partner_history.sql', 'demurrage_detention.sql', 'detention_tariff_apply.sql', 'container_damage_repair.sql', 'det_customer_billing.sql'];
+const MIGRATION_FILES = ['booking_ext.sql', 'booking_modes.sql', 'trade_documents.sql', 'container_management.sql', 'container_owner.sql', 'container_partner_history.sql', 'demurrage_detention.sql', 'detention_tariff_apply.sql', 'container_damage_repair.sql', 'det_customer_billing.sql', 'geo_regions.sql', 'container_journey.sql'];
 function sig() {
   const h = createHash('sha1');
   for (const f of SCHEMA_FILES) h.update(fs.readFileSync(path.join(__dirname, f)));

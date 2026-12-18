@@ -538,6 +538,111 @@ export async function movementStatusReport(tx) {
   );
 }
 
+// ---------------------------------------------------------------- GLOBAL STOCK
+const AVAILABLE_STATUSES = ['AVAILABLE', 'AT_DEPOT', 'EMPTY_RETURNED'];
+const ALLOCATED_STATUSES = ['GATED_OUT', 'IN_TRANSIT', 'AT_CUSTOMS', 'AT_FACILITY'];
+const BLOCKED_STATUSES = ['HOLD', 'DAMAGED'];
+const STOCK_STATUSES = [...AVAILABLE_STATUSES, ...ALLOCATED_STATUSES, ...BLOCKED_STATUSES];
+
+function stockBucket(extra = {}) {
+  return { ...extra, containers: 0, available: 0, allocated: 0, blocked: 0, in_owner_stock: 0, available_in_stock: 0, with_agent: 0, by_status: {} };
+}
+function stockBump(b, c) {
+  b.containers += 1;
+  b.by_status[c.status] = (b.by_status[c.status] || 0) + 1;
+  const avail = AVAILABLE_STATUSES.includes(c.status);
+  if (avail) b.available += 1;
+  else if (ALLOCATED_STATUSES.includes(c.status)) b.allocated += 1;
+  else if (BLOCKED_STATUSES.includes(c.status)) b.blocked += 1;
+  const inStock = Boolean(c.owner_stock_since);
+  if (inStock) { b.in_owner_stock += 1; if (avail) b.available_in_stock += 1; }
+  if (c.current_agent_id) b.with_agent += 1;
+}
+const stockPct = (part, whole) => (whole > 0 ? Math.round((part / whole) * 1000) / 10 : 0);
+
+/** Global container stock & availability rolled up by continent -> region -> country -> branch (office). */
+export async function globalStockReport(tx, q = {}) {
+  const rows = await tx.q(
+    `SELECT c.id, c.status, c.owner_type, c.owner_stock_since, c.current_agent_id, c.shipment_id,
+            o.id office_id, o.code office_code, o.name office_name,
+            COALESCE(NULLIF(UPPER(TRIM(o.country)), ''), NULLIF(UPPER(TRIM(doff.country)), '')) country_code,
+            g.country_name, g.region_code, g.region_name, g.continent_code, g.continent_name
+       FROM cntr_containers c
+       LEFT JOIN offices o ON o.id=c.current_office_id
+       LEFT JOIN cntr_depots d ON d.id=c.current_depot_id
+       LEFT JOIN offices doff ON doff.id=d.office_id
+       LEFT JOIN geo_country_map g
+              ON g.country_code = COALESCE(NULLIF(UPPER(TRIM(o.country)), ''), NULLIF(UPPER(TRIM(doff.country)), ''))
+      WHERE c.status <> 'RETIRED'
+      ORDER BY c.id`
+  );
+  const fOffice = intOrNull(q.office_id);
+  const fCountry = nullIf(q.country_code)?.toUpperCase() || null;
+  const fRegion = nullIf(q.region_code)?.toUpperCase() || null;
+  const fContinent = nullIf(q.continent_code)?.toUpperCase() || null;
+  const fStatus = nullIf(q.status)?.toUpperCase() || null;
+
+  const totals = stockBucket();
+  const continents = new Map(), regions = new Map(), countries = new Map(), branches = new Map();
+  for (const r of rows) {
+    const countryCode = r.country_code || 'UN';
+    const regionCode = r.region_code || 'UNK';
+    const continentCode = r.continent_code || 'UNK';
+    if (fOffice && Number(r.office_id) !== fOffice) continue;
+    if (fCountry && countryCode !== fCountry) continue;
+    if (fRegion && regionCode !== fRegion) continue;
+    if (fContinent && continentCode !== fContinent) continue;
+    if (fStatus && r.status !== fStatus) continue;
+
+    const geo = {
+      continent_code: continentCode,
+      continent_name: r.continent_name || 'Unassigned',
+      region_code: regionCode,
+      region_name: r.region_name || 'Unassigned',
+      country_code: countryCode,
+      country_name: r.country_name || r.country_code || 'Unassigned',
+    };
+    stockBump(totals, r);
+    const add = (map, key, extra) => {
+      if (!map.has(key)) map.set(key, stockBucket(extra));
+      stockBump(map.get(key), r);
+    };
+    add(continents, continentCode, { continent_code: geo.continent_code, continent_name: geo.continent_name });
+    add(regions, `${continentCode}:${regionCode}`, { ...geo });
+    add(countries, countryCode, { ...geo });
+    add(branches, `${continentCode}:${regionCode}:${countryCode}:${r.office_id || 0}`, {
+      ...geo,
+      office_id: r.office_id ? Number(r.office_id) : null,
+      office_code: r.office_code || 'UNASSIGNED',
+      office_name: r.office_name || 'Unassigned branch',
+    });
+  }
+  const finish = (b) => ({
+    ...b,
+    share_pct: stockPct(b.containers, totals.containers),
+    availability_pct: stockPct(b.available, b.containers),
+    utilisation_pct: stockPct(b.allocated, b.containers),
+  });
+  const by_status = STOCK_STATUSES.map((s) => ({
+    status: s,
+    containers: totals.by_status[s] || 0,
+    share_pct: stockPct(totals.by_status[s] || 0, totals.containers),
+  }));
+  return {
+    generated_at: new Date().toISOString(),
+    filters: { office_id: fOffice, country_code: fCountry, region_code: fRegion, continent_code: fContinent, status: fStatus },
+    totals: {
+      ...finish(totals),
+      in_stock_pct: stockPct(totals.in_owner_stock, totals.containers),
+    },
+    by_continent: [...continents.values()].map(finish).sort((a, b) => b.containers - a.containers || a.continent_name.localeCompare(b.continent_name)),
+    by_region: [...regions.values()].map(finish).sort((a, b) => a.continent_name.localeCompare(b.continent_name) || b.containers - a.containers),
+    by_country: [...countries.values()].map(finish).sort((a, b) => a.continent_name.localeCompare(b.continent_name) || a.region_name.localeCompare(b.region_name) || b.containers - a.containers),
+    by_branch: [...branches.values()].map(finish).sort((a, b) => a.continent_name.localeCompare(b.continent_name) || a.region_name.localeCompare(b.region_name) || a.country_name.localeCompare(b.country_name) || a.office_code.localeCompare(b.office_code)),
+    by_status,
+  };
+}
+
 /** Partner-change history: every owner / agent change caused by a movement or stock return. */
 export async function listPartnerHistory(tx, q = {}) {
   return tx.q(
@@ -567,4 +672,276 @@ export async function listOwnerContainers(tx, q = {}) {
       LIMIT $4`,
     [intOrNull(q.owner_partner_id), nullIf(q.status), intOrNull(q.office_id), Number(q.limit) || 200]
   );
+}
+
+// ---------------------------------------------------------------- CONTAINER JOURNEY
+export const ACQUISITION_TYPES = ['PURCHASE', 'EXCHANGE', 'LEASE', 'ONE_WAY'];
+const ACQUISITION_LABEL = { PURCHASE: 'Purchase', EXCHANGE: 'Exchange', LEASE: 'Lease', ONE_WAY: 'One-way lease' };
+const journeyAcqNote = (c) => `${ACQUISITION_LABEL[c.acquisition_type] || c.acquisition_type} acquisition${c.acquisition_ref ? ` · ${c.acquisition_ref}` : ''}`;
+const journeyDate = (v, len = 10) => (v ? String(v).slice(0, len).replace('T', ' ') : null);
+
+/** Start a container's journey: how it entered the fleet (purchase, exchange, lease or one-way lease). */
+export async function startContainerJourney(tx, p, user) {
+  const no = String(p.container_no || '').trim().toUpperCase();
+  if (!no) fail(422, 'container_no is required');
+  const acq = upperOr(p.acquisition_type, 'LEASE');
+  if (!ACQUISITION_TYPES.includes(acq)) fail(422, `acquisition_type must be one of ${ACQUISITION_TYPES.join(', ')}`);
+  const type = upperOr(p.container_type, '40GP');
+  if (!CONTAINER_TYPES.includes(type)) fail(422, `container_type must be one of ${CONTAINER_TYPES.join(', ')}`);
+  const status = upperOr(p.status, 'AVAILABLE');
+  if (!CONTAINER_STATUSES.includes(status)) fail(422, `invalid container status ${status}`);
+  const partnerRef = p.partner_id || p.acquired_from_partner_id || null;
+  const partner = partnerRef ? await getPartner(tx, partnerRef) : null;
+  if ((acq === 'LEASE' || acq === 'ONE_WAY') && !partner) fail(422, `${ACQUISITION_LABEL[acq]} requires a lessor partner`);
+  const returnOffice = p.return_office_id ? await getOffice(tx, p.return_office_id) : null;
+  if (p.return_office_id && !returnOffice) fail(404, 'return office not found');
+  const office = p.current_office_id || p.office_id ? await getOffice(tx, p.current_office_id || p.office_id) : null;
+  const depot = p.current_depot_id ? await tx.one(`SELECT * FROM cntr_depots WHERE id=$1`, [Number(p.current_depot_id)]) : null;
+  if (p.current_depot_id && !depot) fail(404, 'depot not found');
+  const agent = p.current_agent_id ? await getPartner(tx, p.current_agent_id) : null;
+  const cost = dec(p.acquisition_cost || 0);
+  if (cost < 0n) fail(422, 'acquisition_cost cannot be negative');
+  const currency = upperOr(p.acquisition_currency, 'USD');
+  const acqDate = nullIf(p.acquisition_date);
+  const ownerType = acq === 'PURCHASE' || acq === 'EXCHANGE' ? 'OWNED' : 'LEASED';
+  const owner = acq === 'LEASE' || acq === 'ONE_WAY' ? await ensureOwner(tx, partner.id, user) : null;
+  const ownerPartnerId = owner ? partner.id : null;
+  const existing = await tx.one(`SELECT * FROM cntr_containers WHERE container_no=$1`, [no]);
+  if (existing && (existing.journey_started_at || existing.acquisition_type)) {
+    fail(409, `journey for ${no} already started (${existing.acquisition_type})`);
+  }
+
+  let container;
+  let created = false;
+  if (existing) {
+    container = await tx.one(
+      `UPDATE cntr_containers
+          SET acquisition_type=$2, acquisition_date=COALESCE($3::date, CURRENT_DATE),
+              acquired_from_partner_id=$4, acquisition_location=$5, acquisition_ref=$6,
+              acquisition_cost=$7, acquisition_currency=$8, return_office_id=$9,
+              journey_started_at=now(), owner_type=$10, owner_partner_id=$11, container_type=$12,
+              current_office_id=COALESCE($13, current_office_id), current_depot_id=COALESCE($14, current_depot_id),
+              current_agent_id=COALESCE($15, current_agent_id), last_location=COALESCE($16, last_location),
+              updated_at=now()
+        WHERE id=$1 RETURNING *`,
+      [
+        existing.id, acq, acqDate, partner?.id || null, nullIf(p.acquisition_location), nullIf(p.acquisition_ref),
+        fmt(cost), currency, returnOffice?.id || null, ownerType, ownerPartnerId, type,
+        office?.id || null, depot?.id || null, agent?.id || null, nullIf(p.acquisition_location),
+      ]
+    );
+  } else {
+    created = true;
+    container = await tx.one(
+      `INSERT INTO cntr_containers(
+         container_no, container_type, owner_type, owner_partner_id, status, current_office_id, current_depot_id,
+         current_agent_id, last_location, notes, created_by,
+         acquisition_type, acquisition_date, acquired_from_partner_id, acquisition_location, acquisition_ref,
+         acquisition_cost, acquisition_currency, return_office_id, journey_started_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE($13::date, CURRENT_DATE),$14,$15,$16,$17,$18,$19,now())
+       RETURNING *`,
+      [
+        no, type, ownerType, ownerPartnerId, status, office?.id || null, depot?.id || null,
+        agent?.id || null, nullIf(p.acquisition_location), nullIf(p.notes), user?.id || null,
+        acq, acqDate, partner?.id || null, nullIf(p.acquisition_location), nullIf(p.acquisition_ref),
+        fmt(cost), currency, returnOffice?.id || null,
+      ]
+    );
+  }
+  const note = journeyAcqNote(container);
+  await recordPartnerChange(tx, {
+    containerId: container.id, role: 'OWNER', fromPartnerId: existing?.owner_partner_id || null, toPartnerId: ownerPartnerId, notes: note,
+  });
+  if (agent) {
+    await recordPartnerChange(tx, {
+      containerId: container.id, role: 'AGENT', fromPartnerId: existing?.current_agent_id || null, toPartnerId: agent.id, notes: note,
+    });
+  }
+  const journey = await containerJourney(tx, container.id);
+  return { ...journey, created, acquisition: { ...journey.acquisition, owner_code: owner?.owner_code || null } };
+}
+
+/** Full container journey: acquisition origin + movements, partner changes, owner charges, DEM/DET, damage and current state. */
+export async function containerJourney(tx, ref) {
+  const key = String(ref ?? '').trim();
+  if (!key) fail(422, 'container id or number is required');
+  const baseSql = `SELECT c.*, o.code office_code, o.name office_name, d.code depot_code,
+            a.code agent_code, a.name agent_name, ow.code owner_partner_code, ow.name owner_name,
+            own.owner_code owner_code, s.job_no,
+            ap.code acquisition_partner_code, ap.name acquisition_partner_name,
+            ro.code return_office_code, ro.name return_office_name,
+            g.country_code, g.country_name, g.region_code, g.region_name, g.continent_code, g.continent_name
+       FROM cntr_containers c
+       LEFT JOIN offices o ON o.id=c.current_office_id
+       LEFT JOIN cntr_depots d ON d.id=c.current_depot_id
+       LEFT JOIN partners a ON a.id=c.current_agent_id
+       LEFT JOIN partners ow ON ow.id=c.owner_partner_id
+       LEFT JOIN cntr_owners own ON own.partner_id=c.owner_partner_id
+       LEFT JOIN shipments s ON s.id=c.shipment_id
+       LEFT JOIN partners ap ON ap.id=c.acquired_from_partner_id
+       LEFT JOIN offices ro ON ro.id=c.return_office_id
+       LEFT JOIN geo_country_map g ON g.country_code = NULLIF(UPPER(TRIM(o.country)), '')`;
+  const c = /^\d+$/.test(key)
+    ? await tx.one(`${baseSql} WHERE c.id=$1`, [Number(key)])
+    : await tx.one(`${baseSql} WHERE c.container_no=$1`, [key.toUpperCase()]);
+  if (!c) fail(404, `container ${key} not found`);
+
+  const events = [];
+  const acqNote = c.acquisition_type ? journeyAcqNote(c) : null;
+  if (c.acquisition_type) {
+    events.push({
+      stage: 'ACQUISITION', event_type: c.acquisition_type,
+      event_date: journeyDate(c.acquisition_date) || journeyDate(c.created_at),
+      title: `Acquired by ${ACQUISITION_LABEL[c.acquisition_type] || c.acquisition_type}`,
+      detail: [
+        c.acquisition_partner_code ? `${c.acquisition_partner_code} — ${c.acquisition_partner_name}` : null,
+        c.acquisition_location, c.acquisition_ref,
+        c.return_office_code ? `one-way drop-off ${c.return_office_code} — ${c.return_office_name}` : null,
+      ].filter(Boolean).join(' · ') || null,
+      office_code: null, partner_code: c.acquisition_partner_code || null,
+      amount: c.acquisition_cost, currency: c.acquisition_currency || null, reference: c.acquisition_ref || null, source: 'ACQUISITION',
+    });
+  } else {
+    events.push({
+      stage: 'ACQUISITION', event_type: 'REGISTERED', event_date: journeyDate(c.created_at),
+      title: 'Container registered (acquisition origin not recorded)',
+      detail: c.last_location || null, office_code: c.office_code || null, partner_code: c.owner_partner_code || null,
+      amount: '0', currency: null, reference: null, source: 'REGISTRATION',
+    });
+  }
+
+  const movements = await tx.q(
+    `SELECT m.*, fo.code from_office_code, tfo.code to_office_code, fd.code from_depot_code, td.code to_depot_code,
+            fa.code from_agent_code, ta.code to_agent_code, s.job_no
+       FROM cntr_movements m
+       LEFT JOIN offices fo ON fo.id=m.from_office_id
+       LEFT JOIN offices tfo ON tfo.id=m.to_office_id
+       LEFT JOIN cntr_depots fd ON fd.id=m.from_depot_id
+       LEFT JOIN cntr_depots td ON td.id=m.to_depot_id
+       LEFT JOIN partners fa ON fa.id=m.from_agent_id
+       LEFT JOIN partners ta ON ta.id=m.to_agent_id
+       LEFT JOIN shipments s ON s.id=m.shipment_id
+      WHERE m.container_id=$1 ORDER BY m.move_date, m.id`,
+    [c.id]
+  );
+  for (const m of movements) {
+    const offices = [m.from_office_code, m.to_office_code].filter(Boolean).join(' → ');
+    const depots = [m.from_depot_code, m.to_depot_code].filter(Boolean).join(' → ');
+    const agents = [m.from_agent_code, m.to_agent_code].filter(Boolean).join(' → ');
+    events.push({
+      stage: 'MOVEMENT', event_type: m.movement_type, event_date: journeyDate(m.move_date, 16),
+      title: m.movement_type.replace(/_/g, ' '),
+      detail: [offices && `branch ${offices}`, depots && `depot ${depots}`, agents && `agent ${agents}`, m.job_no, m.notes].filter(Boolean).join(' · ') || null,
+      office_code: m.to_office_code || m.from_office_code || null, partner_code: m.to_agent_code || m.from_agent_code || null,
+      amount: m.fee_amount, currency: null, reference: m.reference_no || null, source: 'MOVEMENT',
+    });
+  }
+
+  const history = await tx.q(
+    `SELECT h.*, fp.code from_partner_code, tp.code to_partner_code, m.movement_type
+       FROM cntr_partner_history h
+       LEFT JOIN partners fp ON fp.id=h.from_partner_id
+       LEFT JOIN partners tp ON tp.id=h.to_partner_id
+       LEFT JOIN cntr_movements m ON m.id=h.movement_id
+      WHERE h.container_id=$1 ORDER BY h.id`,
+    [c.id]
+  );
+  for (const h of history) {
+    if (!h.movement_id && acqNote && h.notes === acqNote) continue; // already shown as the acquisition event
+    events.push({
+      stage: 'PARTNER_CHANGE', event_type: h.role, event_date: journeyDate(h.changed_at, 16),
+      title: `${h.role === 'OWNER' ? 'Owner' : 'Agent'} changed ${h.from_partner_code || '∅'} → ${h.to_partner_code || '∅'}`,
+      detail: [h.movement_type ? h.movement_type.replace(/_/g, ' ') : null, h.notes].filter(Boolean).join(' · ') || null,
+      office_code: null, partner_code: h.to_partner_code || h.from_partner_code || null,
+      amount: '0', currency: null, reference: null, source: 'PARTNER_HISTORY',
+    });
+  }
+
+  const ownerCharges = await tx.q(
+    `SELECT oc.*, ow.owner_code, s.job_no
+       FROM cntr_owner_charges oc
+       JOIN cntr_owners ow ON ow.id=oc.owner_id
+       LEFT JOIN shipments s ON s.id=oc.shipment_id
+      WHERE oc.container_id=$1 ORDER BY oc.charge_date, oc.id`,
+    [c.id]
+  );
+  for (const oc of ownerCharges) {
+    events.push({
+      stage: 'OWNER_CHARGE', event_type: oc.charge_type, event_date: journeyDate(oc.charge_date),
+      title: `${oc.charge_type.replace(/_/g, ' ')} ${oc.direction === 'TO_OWNER' ? 'payable to owner' : 'receivable from owner'}`,
+      detail: [`owner ${oc.owner_code}`, oc.job_no, oc.status, oc.notes].filter(Boolean).join(' · '),
+      office_code: null, partner_code: oc.owner_code, amount: oc.amount, currency: oc.currency,
+      reference: oc.reference_no || null, source: 'OWNER_CHARGE',
+    });
+  }
+
+  const detApps = await tx.q(
+    `SELECT a.*, ow.owner_code, s.job_no
+       FROM cntr_det_applications a
+       LEFT JOIN cntr_owners ow ON ow.id=a.owner_id
+       LEFT JOIN shipments s ON s.id=a.shipment_id
+      WHERE a.container_id=$1 ORDER BY a.id`,
+    [c.id]
+  );
+  for (const a of detApps) {
+    events.push({
+      stage: 'DEM_DET', event_type: a.charge_type, event_date: journeyDate(a.end_date),
+      title: `${a.charge_type} tariff ${a.country_code}/${a.port_code} (${a.applied_no})`,
+      detail: [`${a.free_days} free day(s) · ${a.chargeable_days} chargeable`, `bill to ${a.bill_to || 'OWNER'}`, a.status, a.job_no].filter(Boolean).join(' · '),
+      office_code: null, partner_code: a.owner_code || null, amount: a.total, currency: a.currency,
+      reference: a.applied_no, source: 'DEM_DET',
+    });
+  }
+
+  const damage = await tx.q(
+    `SELECT * FROM cntr_damage_repairs WHERE container_id=$1 ORDER BY report_date, id`,
+    [c.id]
+  );
+  for (const d of damage) {
+    events.push({
+      stage: 'DAMAGE_REPAIR', event_type: d.damage_type, event_date: journeyDate(d.report_date),
+      title: `${d.damage_type.replace(/_/g, ' ')} damage / repair (${d.severity})`,
+      detail: [`cost ${fmt(d.cost_amount)} · revenue ${fmt(d.revenue_amount)}`, `payer ${d.payer_role} · collector ${d.collector_role}`, d.status].join(' · '),
+      office_code: null, partner_code: null, amount: d.revenue_amount, currency: d.currency,
+      reference: d.record_no, source: 'DAMAGE_REPAIR',
+    });
+  }
+
+  events.sort((a, b) => String(a.event_date || '9999').localeCompare(String(b.event_date || '9999')));
+  const timeline = events.map((e, i) => ({ seq: i + 1, ...e }));
+
+  return {
+    container: c,
+    acquisition: {
+      type: c.acquisition_type || null,
+      label: c.acquisition_type ? ACQUISITION_LABEL[c.acquisition_type] : null,
+      date: journeyDate(c.acquisition_date),
+      partner_code: c.acquisition_partner_code || null,
+      partner_name: c.acquisition_partner_name || null,
+      location: c.acquisition_location || null,
+      reference: c.acquisition_ref || null,
+      cost: c.acquisition_cost,
+      currency: c.acquisition_currency || null,
+      return_office_code: c.return_office_code || null,
+      return_office_name: c.return_office_name || null,
+      owner_type: c.owner_type,
+      owner_code: c.owner_code || null,
+      journey_started_at: c.journey_started_at || null,
+    },
+    current: {
+      status: c.status,
+      stage: c.owner_stock_since ? 'IN_OWNER_STOCK' : c.status,
+      office_code: c.office_code || null, depot_code: c.depot_code || null,
+      agent_code: c.agent_code || null, owner_code: c.owner_code || null, job_no: c.job_no || null,
+      owner_stock_since: journeyDate(c.owner_stock_since), free_until: journeyDate(c.free_until),
+      last_location: c.last_location || null,
+      country_code: c.country_code || null, country_name: c.country_name || null,
+      region_name: c.region_name || null, continent_name: c.continent_name || null,
+    },
+    timeline,
+    counts: {
+      events: timeline.length, movements: movements.length, partner_changes: history.length,
+      owner_charges: ownerCharges.length, dem_det: detApps.length, damage: damage.length,
+    },
+  };
 }

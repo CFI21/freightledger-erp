@@ -14,7 +14,7 @@ const state = {
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
-  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrPartnerHistory: [], cntrOwnerContainers: [], cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
+  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrPartnerHistory: [], cntrOwnerContainers: [], cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
@@ -48,6 +48,27 @@ function modal(title, content, actions = []) {
 const closeModal = () => $('#modal').classList.add('hidden');
 function resultModal(title, result) {
   modal(title, `<pre>${esc(JSON.stringify(result, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]);
+}
+function journeyModal(j) {
+  const a = j.acquisition || {};
+  const cur = j.current || {};
+  const chip = (label, val) => `<div class="card"><div class="metric-label">${esc(label)}</div><div class="metric small">${esc(String(val ?? '—'))}</div></div>`;
+  const acqLine = a.type
+    ? `<b>${esc(a.label)}</b>${a.partner_code ? ` from ${esc(a.partner_code)} — ${esc(a.partner_name || '')}` : ''} on ${esc(a.date || '—')}${a.location ? ` at ${esc(a.location)}` : ''}${a.reference ? ` · ref ${esc(a.reference)}` : ''}${a.cost && Number(a.cost) ? ` · cost ${esc(money(a.cost, a.currency || ''))}` : ''}${a.return_office_code ? ` · one-way drop-off ${esc(a.return_office_code)}` : ''}`
+    : 'Acquisition origin not recorded';
+  modal(`Container journey — ${j.container.container_no}`, `
+    <div class="grid cards">
+      ${chip('Acquired by', a.label || 'Not recorded')}
+      ${chip('Current stage', String(cur.stage || '').replace(/_/g, ' '))}
+      ${chip('Branch', cur.office_code || '—')}
+      ${chip('Owner', cur.owner_code || '—')}
+      ${chip('Job', cur.job_no || '—')}
+      ${chip('Journey events', (j.timeline || []).length)}
+    </div>
+    <p style="margin:12px 0 8px;font-size:13px">${acqLine}</p>
+    <div class="scroll"><table><thead><tr><th>#</th><th>Date</th><th>Stage</th><th>Event</th><th>Detail</th><th class="num">Amount</th><th>Reference</th></tr></thead><tbody>
+      ${(j.timeline || []).map((e) => `<tr><td>${e.seq}</td><td>${esc(e.event_date || '—')}</td><td><span class="pill">${esc(String(e.stage).replace(/_/g, ' '))}</span></td><td><b>${esc(e.title)}</b></td><td>${esc(e.detail || '—')}</td><td class="num">${e.amount && Number(e.amount) ? esc(money(e.amount, e.currency || '')) : '—'}</td><td>${esc(e.reference || '—')}</td></tr>`).join('') || '<tr><td colspan="7">No journey events yet</td></tr>'}
+    </tbody></table></div>`, [{ label: 'Close', class: 'quiet', run: closeModal }]);
 }
 function formFieldsHtml(fields) {
   return `<div class="form-row">${fields.map((f) => {
@@ -130,6 +151,7 @@ async function refresh() {
     get('/api/containers/owners?limit=100').then((d) => state.cntrOwners = d.owners).catch(() => { state.cntrOwners = []; }),
     get('/api/containers/owner-charges?limit=100').then((d) => state.cntrOwnerCharges = d.charges).catch(() => { state.cntrOwnerCharges = []; }),
     get('/api/containers/agent-stock').then((d) => state.cntrAgentStock = d.agents).catch(() => { state.cntrAgentStock = []; }),
+    get('/api/containers/global-stock').then((d) => state.cntrGlobalStock = d).catch(() => { state.cntrGlobalStock = { totals: {}, by_continent: [], by_region: [], by_country: [], by_branch: [], by_status: [] }; }),
     get('/api/containers/movement-status').then((d) => state.cntrMovementStatus = d.containers).catch(() => { state.cntrMovementStatus = []; }),
     get('/api/containers/det-slabs?limit=200').then((d) => { state.cntrDetSlabs = d.slabs; state.cntrDetLocations = d.locations; }).catch(() => { state.cntrDetSlabs = []; state.cntrDetLocations = []; }),
     get('/api/containers/partner-history?limit=100').then((d) => state.cntrPartnerHistory = d.history).catch(() => { state.cntrPartnerHistory = []; }),
@@ -1051,10 +1073,11 @@ function renderContainers() {
   if (t === 'containers') {
     body = `<div class="grid ops">
       ${opCard('cntrNew', 'Register container', 'Master record with type, owner, status, branch, depot, agent and Job ID.', 'Register container')}
+      ${opCard('cntrJourneyStart', 'Start container journey', 'How the container entered the fleet — purchase, exchange, lease or one-way lease — opens its journey timeline.', 'Start journey')}
       ${opCard('cntrBackfill', 'Sync from bookings', 'Scan every Job ID with a container number and auto-register missing containers, lessor owners and gate-out movements.', 'Sync now')}
     </div>
-    <div class="card" style="margin-top:14px"><h3>Container register</h3><p style="color:#667;font-size:13px;margin:0 0 8px">Booked containers are registered automatically from the booking / BL screen together with their owner and gate-out movement.</p><div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Owner</th><th>Branch</th><th>Depot</th><th>Agent</th><th>Job</th><th>Last location</th><th>Free until</th></tr></thead><tbody>
-      ${state.cntrContainers.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status.replace(/_/g, ' '))}</span></td><td>${esc(c.owner_code || '—')}</td><td>${esc(c.office_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.last_location || '—')}</td><td>${esc(c.free_until ? String(c.free_until).slice(0, 10) : '—')}</td></tr>`).join('') || '<tr><td colspan="10">No containers registered yet</td></tr>'}</tbody></table></div></div>`;
+    <div class="card" style="margin-top:14px"><h3>Container register</h3><p style="color:#667;font-size:13px;margin:0 0 8px">Booked containers are registered automatically from the booking / BL screen together with their owner and gate-out movement. Use <b>Journey</b> to follow a container from its acquisition origin through every movement.</p><div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Owner</th><th>Acquired by</th><th>Branch</th><th>Depot</th><th>Agent</th><th>Job</th><th>Last location</th><th>Free until</th><th>Actions</th></tr></thead><tbody>
+      ${state.cntrContainers.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status.replace(/_/g, ' '))}</span></td><td>${esc(c.owner_code || '—')}</td><td>${c.acquisition_type ? `<span class="pill">${esc(String(c.acquisition_type).replace('_', '-'))}</span>` : '—'}</td><td>${esc(c.office_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.last_location || '—')}</td><td>${esc(c.free_until ? String(c.free_until).slice(0, 10) : '—')}</td><td class="actions"><button class="btn quiet cntrJourney" data-id="${c.id}">Journey</button></td></tr>`).join('') || '<tr><td colspan="12">No containers registered yet</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'movements') {
     body = `<div class="grid ops">
       ${opCard('cntrMove', 'Post movement', 'Gate in/out, loading, discharge, transfer, depot, agent handover, empty return and customs events.', 'Post movement')}
@@ -1120,7 +1143,32 @@ function renderContainers() {
     <div class="card" style="margin-top:14px"><h3>Cost & revenue by agent</h3><div class="scroll"><table><thead><tr><th>Agent</th><th class="num">Records</th><th class="num">Cost total</th><th class="num">Revenue total</th><th class="num">Recovered from agent</th><th class="num">Payable to agent</th></tr></thead><tbody>
       ${state.cntrDamageSummary.by_agent.map((a) => `<tr><td><b>${esc(a.agent_code)}</b> ${esc(a.agent_name || '')}</td><td class="num">${a.records}</td><td class="num">${esc(money(a.cost_total))}</td><td class="num">${esc(money(a.revenue_total))}</td><td class="num">${esc(money(a.recovered_from_agent))}</td><td class="num">${esc(money(a.payable_to_agent))}</td></tr>`).join('') || '<tr><td colspan="6">No agent damage totals yet</td></tr>'}</tbody></table></div></div>`;
   } else {
-    body = `<div class="card"><h3>Agent stock report</h3><div class="scroll"><table><thead><tr><th>Agent</th><th>Branch</th><th class="num">Containers held</th><th>Status breakdown</th></tr></thead><tbody>
+    const gs = state.cntrGlobalStock || { totals: {}, by_continent: [], by_region: [], by_country: [], by_branch: [], by_status: [] };
+    const gt = gs.totals || {};
+    const gpct = (v) => `${Number(v || 0).toFixed(1)}%`;
+    const gMetric = (label, val, sub = '') => `<div class="card"><div class="metric-label">${esc(label)}</div><div class="metric">${esc(String(val))}</div>${sub ? `<div class="metric-label" style="margin-top:4px">${esc(sub)}</div>` : ''}</div>`;
+    const gsHead = '<tr><th>Active</th><th class="num">Available</th><th class="num">Allocated</th><th class="num">Blocked</th><th class="num">Owner stock</th><th class="num">Avail. in stock</th><th class="num">With agent</th><th class="num">Share</th><th class="num">Availability</th><th class="num">Utilisation</th></tr>';
+    const gsCells = (b) => `<td class="num"><b>${b.containers}</b></td><td class="num">${b.available}</td><td class="num">${b.allocated}</td><td class="num">${b.blocked}</td><td class="num">${b.in_owner_stock}</td><td class="num">${b.available_in_stock}</td><td class="num">${b.with_agent}</td><td class="num">${gpct(b.share_pct)}</td><td class="num">${gpct(b.availability_pct)}</td><td class="num">${gpct(b.utilisation_pct)}</td>`;
+    body = `<div class="card" id="globalStockCard"><h3>Global container stock &amp; availability — by branch, country, region and continent</h3>
+      <div class="grid cards">
+        ${gMetric('Active containers', gt.containers || 0)}
+        ${gMetric('Available', gt.available || 0, `${gpct(gt.availability_pct)} of fleet`)}
+        ${gMetric('Allocated / in transit', gt.allocated || 0, `${gpct(gt.utilisation_pct)} utilisation`)}
+        ${gMetric('Blocked (hold / damaged)', gt.blocked || 0)}
+        ${gMetric('In owner stock', gt.in_owner_stock || 0, `${gt.available_in_stock || 0} available in stock`)}
+        ${gMetric('With agent', gt.with_agent || 0)}
+      </div>
+      <div style="margin-top:12px"><div class="metric-label" style="margin-bottom:6px">Status mix</div>${(gs.by_status || []).filter((s) => s.containers > 0).map((s) => `<span class="pill ${esc(String(s.status).toLowerCase())}" style="margin-right:6px">${esc(String(s.status).replace(/_/g, ' '))} ${s.containers} · ${gpct(s.share_pct)}</span>`).join('') || '—'}</div>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Stock &amp; availability by continent</h3><div class="scroll"><table><thead><tr><th>Continent</th>${gsHead}</tr></thead><tbody>
+      ${(gs.by_continent || []).map((b) => `<tr><td><b>${esc(b.continent_name)}</b> <span class="pill">${esc(b.continent_code)}</span></td>${gsCells(b)}</tr>`).join('') || `<tr><td colspan="11">No active containers</td></tr>`}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Stock &amp; availability by region</h3><div class="scroll"><table><thead><tr><th>Continent</th><th>Region</th>${gsHead}</tr></thead><tbody>
+      ${(gs.by_region || []).map((b) => `<tr><td>${esc(b.continent_name)}</td><td><b>${esc(b.region_name)}</b> <span class="pill">${esc(b.region_code)}</span></td>${gsCells(b)}</tr>`).join('') || `<tr><td colspan="12">No active containers</td></tr>`}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Stock &amp; availability by country</h3><div class="scroll"><table><thead><tr><th>Continent</th><th>Region</th><th>Country</th>${gsHead}</tr></thead><tbody>
+      ${(gs.by_country || []).map((b) => `<tr><td>${esc(b.continent_name)}</td><td>${esc(b.region_name)}</td><td><b>${esc(b.country_code)}</b> ${esc(b.country_name)}</td>${gsCells(b)}</tr>`).join('') || `<tr><td colspan="13">No active containers</td></tr>`}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Stock &amp; availability by branch</h3><div class="scroll"><table><thead><tr><th>Continent</th><th>Region</th><th>Country</th><th>Branch</th>${gsHead}</tr></thead><tbody>
+      ${(gs.by_branch || []).map((b) => `<tr><td>${esc(b.continent_name)}</td><td>${esc(b.region_name)}</td><td>${esc(b.country_code)} ${esc(b.country_name)}</td><td><b>${esc(b.office_code)}</b> ${esc(b.office_name)}</td>${gsCells(b)}</tr>`).join('') || `<tr><td colspan="14">No active containers</td></tr>`}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Agent stock report</h3><div class="scroll"><table><thead><tr><th>Agent</th><th>Branch</th><th class="num">Containers held</th><th>Status breakdown</th></tr></thead><tbody>
       ${state.cntrAgentStock.map((a) => `<tr><td><b>${esc(a.agent_code)}</b> ${esc(a.agent_name)}</td><td>${esc(a.office_code)}</td><td class="num">${a.total}</td><td>${esc(Object.entries(a.by_status).map(([k, v]) => `${k.replace(/_/g, ' ')} ${v}`).join(' · '))}</td></tr>`).join('') || '<tr><td colspan="4">No agent stock yet</td></tr>'}</tbody></table></div></div>
     <div class="card" style="margin-top:14px"><h3>Container owners report</h3><div class="scroll"><table><thead><tr><th>Owner</th><th>Partner</th><th class="num">Containers</th><th class="num">In stock</th><th class="num">Payable open</th><th class="num">Refundable open</th></tr></thead><tbody>
       ${state.cntrOwners.map((o) => `<tr><td><b>${esc(o.owner_code)}</b></td><td>${esc(o.partner_code)} — ${esc(o.partner_name)}</td><td class="num">${o.containers}</td><td class="num">${o.in_stock}</td><td class="num">${esc(money(o.payable_open))}</td><td class="num">${esc(money(o.refundable_open))}</td></tr>`).join('') || '<tr><td colspan="6">No owners yet</td></tr>'}</tbody></table></div></div>
@@ -1151,6 +1199,27 @@ function renderContainers() {
     { id: 'free_until', label: 'Free until', type: 'date' },
     { id: 'notes', label: 'Notes', type: 'textarea' },
   ], (b) => post('/api/containers', b), 'Register container'));
+  bind('cntrJourneyStart', () => formModal('Start container journey', [
+    { id: 'container_no', label: 'Container no', placeholder: 'MSCU1234567' },
+    { id: 'container_type', label: 'Type', type: 'select', options: [['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['45HC', '45HC'], ['20RF', '20RF'], ['40RF', '40RF'], ['LCL', 'LCL'], ['OTHER', 'OTHER']] },
+    { id: 'acquisition_type', label: 'Acquired by', type: 'select', options: [['PURCHASE', 'Purchase'], ['EXCHANGE', 'Exchange'], ['LEASE', 'Lease'], ['ONE_WAY', 'One-way lease']] },
+    { id: 'acquisition_date', label: 'Acquisition date', type: 'date', value: TODAY() },
+    { id: 'partner_id', label: 'Lessor / seller / exchange partner', type: 'select', options: [['', '— none —'], ...state.meta.partners.map((p) => [p.id, `${p.code} — ${p.name}`])] },
+    { id: 'current_office_id', label: 'Pick-up branch', type: 'select', options: officeOpts() },
+    { id: 'current_depot_id', label: 'Pick-up depot', type: 'select', options: cntrDepotOpts() },
+    { id: 'return_office_id', label: 'One-way drop-off branch', type: 'select', options: [['', '— n/a —'], ...officeOpts()] },
+    { id: 'current_agent_id', label: 'Agent / holder', type: 'select', options: cntrAgentOpts() },
+    { id: 'acquisition_location', label: 'Pick-up location' },
+    { id: 'acquisition_ref', label: 'Contract / exchange ref' },
+    { id: 'acquisition_cost', label: 'Acquisition cost', type: 'number', value: 0 },
+    { id: 'acquisition_currency', label: 'Currency', type: 'select', options: ccyOpts() },
+    { id: 'status', label: 'Status', type: 'select', options: ['AVAILABLE', 'AT_DEPOT', 'GATED_OUT', 'IN_TRANSIT', 'AT_CUSTOMS', 'AT_FACILITY', 'EMPTY_RETURNED', 'HOLD', 'DAMAGED'].map((v) => [v, v.replace(/_/g, ' ')]) },
+    { id: 'last_location', label: 'Last location' },
+    { id: 'notes', label: 'Notes', type: 'textarea' },
+  ], (b) => post('/api/containers/journey/start', b), 'Start journey'));
+  $$('.cntrJourney').forEach((b) => b.onclick = async () => {
+    try { journeyModal(await get(`/api/containers/journey/${b.dataset.id}`)); } catch (e) { toast(e.message, 'error'); }
+  });
   bind('cntrBackfill', async () => {
     try { const r = await post('/api/containers/backfill', {}); await refresh(); resultModal('Sync containers from bookings', r); } catch (e) { toast(e.message, 'error'); }
   });

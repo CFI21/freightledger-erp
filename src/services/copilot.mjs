@@ -3,6 +3,8 @@
 //   nvocc_job_house_bill      — HBL / MBL, containers, charges and owner balances for a Job ID
 //   nvocc_container_tariff    — preview / apply the demurrage-detention slab tariff for a container
 //   nvocc_container_status    — live container status, movements and partner-change history
+//   nvocc_container_journey   — container journey from acquisition (purchase / exchange / lease / one-way)
+//   nvocc_global_stock        — global container stock & availability by branch / country / region / continent
 //   nvocc_agent_stock         — container stock held per agent and branch
 //   nvocc_owner_containers    — owner container register with current status
 //   nvocc_owner_statement     — owner stock, open balances, charges and settlements
@@ -63,6 +65,35 @@ export async function copilot(tx, text, user) {
     };
   }
 
+  // ---- NVOCC skill: container journey — starts at acquisition (purchase / exchange / lease / one-way lease)
+  if (/\bjourney\b/i.test(lower) || (containerNo && /\b(purchase|exchange|one[\s-]?way|lease)\b/i.test(lower) && /\b(acqui|start|begin|open|register|new)\b/i.test(lower))) {
+    const mod = await import('./containers.mjs');
+    if (!containerNo) fail(422, 'container number is required for a container journey');
+    const acq = /\bone[\s-]?way\b/i.test(lower) ? 'ONE_WAY' : /\bexchange\b|\bswap\b/i.test(lower) ? 'EXCHANGE' : /\bpurchas|\bbuy\b/i.test(lower) ? 'PURCHASE' : /\blease\b/i.test(lower) ? 'LEASE' : null;
+    if (acq && /\b(start|begin|open|acquire|register|new|by|on)\b/i.test(lower)) {
+      let partnerQuery = (raw.match(/\b(?:from|lessor|seller|partner|owner)\s+(.+)$/i) || [])[1] || '';
+      partnerQuery = partnerQuery.replace(/\b\d{4}-\d{2}-\d{2}\b.*$/, '').replace(/\b(?:at|in|on|by|for|as of)\b.*$/i, '').trim();
+      const partner = partnerQuery ? await findPartnerByQuery(tx, partnerQuery) : null;
+      const params = {
+        container_no: containerNo, acquisition_type: acq, acquisition_date: dates[0] || null,
+        partner_id: partner?.id || null, acquisition_ref: (raw.match(/\bref\s+([A-Za-z0-9-]+)/i) || [])[1] || null,
+      };
+      const res = await mod.startContainerJourney(tx, params, user);
+      const label = res.acquisition.label || acq;
+      return {
+        intent: 'START_CONTAINER_JOURNEY', skill: 'nvocc_container_journey', title: `Start container journey ${containerNo}`,
+        message: `${containerNo}: journey started by ${label}${res.acquisition.partner_code ? ` from ${res.acquisition.partner_code}` : ''}${res.acquisition.owner_code ? ` (owner ${res.acquisition.owner_code})` : ''}; ${res.timeline.length} journey event(s).`,
+        journey: res, container: res.container, acquisition: res.acquisition, timeline: res.timeline,
+      };
+    }
+    const j = await mod.containerJourney(tx, containerNo);
+    return {
+      intent: 'CONTAINER_JOURNEY', skill: 'nvocc_container_journey', title: `Container journey ${containerNo}`,
+      message: `${containerNo}: ${j.acquisition.label ? `acquired by ${j.acquisition.label} on ${j.acquisition.date || '—'}` : 'acquisition origin not recorded'}; now ${String(j.current.stage).replace(/_/g, ' ')} at ${j.current.office_code || '—'}; ${j.timeline.length} journey event(s).`,
+      journey: j, container: j.container, acquisition: j.acquisition, timeline: j.timeline,
+    };
+  }
+
   // ---- NVOCC skill: damage & repair register (never hijacks a bill-draft instruction for a job)
   const wantsBillDraft = Boolean(nl.job_no) && /\b(post|bill|invoice|draft)\b/i.test(lower) && !containerNo;
   if (/\bdamage\b|\brepair\b/i.test(lower) && !wantsBillDraft && (containerNo || /(report|register|record|summary|history)/i.test(lower))) {
@@ -103,6 +134,18 @@ export async function copilot(tx, text, user) {
       intent: 'CONTAINER_STATUS', skill: 'nvocc_container_status', title: `Container ${containerNo}`,
       message: `${containerNo} is ${c.status.replace(/_/g, ' ')} at ${c.office_code || '—'}${c.depot_code ? ` / ${c.depot_code}` : ''}; owner ${c.owner_partner_code || '—'}, holder ${c.agent_code || '—'}, job ${c.job_no || '—'}${c.owner_stock_since ? `, owner stock since ${String(c.owner_stock_since).slice(0, 10)}` : ''}.`,
       container: c, movements, partner_history: history,
+    };
+  }
+
+  // ---- NVOCC skill: global container stock & availability by branch / country / region / continent
+  if (/\b(global\s+(container\s+)?stock|worldwide\s+(container\s+)?stock|global\s+availab\w*|(stock|availab\w*)\s+(by|per|across|in)\s+(branch|country|countries|region|continent)|(branch|country|region|continent)\s+(stock|availab\w*))\b/i.test(lower)) {
+    const mod = await import('./containers.mjs');
+    const report = await mod.globalStockReport(tx, {});
+    const t = report.totals;
+    return {
+      intent: 'GLOBAL_STOCK', skill: 'nvocc_global_stock', title: 'Global container stock & availability',
+      message: `${t.containers} active container(s): ${t.available} available, ${t.allocated} allocated, ${t.blocked} blocked; ${t.in_owner_stock} in owner stock. Across ${report.by_continent.length} continent(s), ${report.by_region.length} region(s), ${report.by_country.length} country(ies), ${report.by_branch.length} branch row(s).`,
+      report,
     };
   }
 

@@ -237,6 +237,45 @@ try {
   const agentStockAfterMove = await (await fetch(`${base}/api/containers/agent-stock`)).json();
   assert.ok(agentStockAfterMove.agents.find((a) => a.agent_code === 'AG-DUBAI')?.total >= 1, 'agent stock report missing AG-DUBAI after movement');
 
+  // Container journey: starts at acquisition — one-way lease (lessor + drop-off branch) and purchase (owned)
+  await page.locator('[data-cntrtab="containers"]').click();
+  await openForm('cntrJourneyStart');
+  await fill({
+    container_no: `JRNU${stamp}`, container_type: '40HC', acquisition_type: 'ONE_WAY', acquisition_date: '2026-02-10',
+    partner_id: 10, current_office_id: 2, current_depot_id: '', return_office_id: 3, current_agent_id: '',
+    acquisition_location: 'Jebel Ali Port', acquisition_ref: `OW-${stamp}`, acquisition_cost: 450,
+    acquisition_currency: 'USD', status: 'AT_DEPOT', last_location: 'Jebel Ali Port', notes: `Smoke journey ${stamp}`,
+  });
+  const journeyStart = await submitForm('start container journey');
+  assert.match(journeyStart, /"acquisition_type"\s*:\s*"ONE_WAY"/);
+  assert.match(journeyStart, /"owner_type"\s*:\s*"LEASED"/);
+  assert.match(journeyStart, /"owner_code"\s*:\s*"OWN-VEN-ROTTERDAM"/);
+  assert.match(journeyStart, /"return_office_code"\s*:\s*"ROT"/);
+  assert.match(journeyStart, /"stage"\s*:\s*"ACQUISITION"/);
+  const journeyList = await (await fetch(`${base}/api/containers`)).json();
+  const journeyC = journeyList.containers.find((c) => c.container_no === `JRNU${stamp}`);
+  assert.ok(journeyC && journeyC.acquisition_type === 'ONE_WAY', 'journey container missing from register with acquisition type');
+  assert.equal(Number(journeyC.acquisition_cost), 450, 'journey acquisition cost not stored');
+  const purchaseRes = await fetch(`${base}/api/containers/journey/start`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ container_no: `PURU${stamp}`, acquisition_type: 'PURCHASE', partner_id: 7, acquisition_date: '2026-02-11', acquisition_cost: 3200, current_office_id: 1 }) });
+  const purchase = await purchaseRes.json();
+  assert.equal(purchaseRes.status, 200, `purchase journey failed: ${JSON.stringify(purchase)}`);
+  assert.equal(purchase.acquisition.type, 'PURCHASE');
+  assert.equal(purchase.container.owner_type, 'OWNED');
+  assert.equal(purchase.container.owner_partner_id, null);
+  assert.equal(purchase.acquisition.partner_code, 'VEN-MAERSK');
+  const smcuJourney = await (await fetch(`${base}/api/containers/journey/${containerId}`)).json();
+  assert.ok(smcuJourney.timeline.some((e) => e.source === 'MOVEMENT' && e.event_type === 'GATE_OUT'), 'journey missing gate-out movement');
+  assert.ok(smcuJourney.timeline.some((e) => e.source === 'PARTNER_HISTORY' && e.event_type === 'AGENT'), 'journey missing agent partner change');
+  await page.waitForFunction((id) => Boolean(document.querySelector(`.cntrJourney[data-id="${id}"]`)), journeyC.id, { timeout: 10000 });
+  await page.locator(`.cntrJourney[data-id="${journeyC.id}"]`).click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  await page.waitForFunction(() => (document.querySelector('#modal')?.innerText || '').includes('One-way lease'), null, { timeout: 10000 });
+  const journeyModalText = await page.locator('#modal').innerText();
+  assert.match(journeyModalText, /ACQUISITION/i);
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/container-journey.png') });
+  await closeModal();
+  log('container journey: one-way lease and purchase acquisition, timeline and journey modal');
+
   await page.locator('[data-cntrtab="tasks"]').click();
   await openForm('cntrTask');
   await fill({
@@ -313,6 +352,27 @@ try {
   assert.match(reportText, /Agent stock report/i);
   assert.match(reportText, /Container owners report/i);
   assert.match(reportText, /Container movement status/i);
+  assert.match(reportText, /Global container stock/i);
+  assert.match(reportText, /Stock & availability by continent/i);
+  assert.match(reportText, /Stock & availability by branch/i);
+  const globalStock = await (await fetch(`${base}/api/containers/global-stock`)).json();
+  assert.ok(globalStock.totals.containers >= 2, 'global stock total missing containers');
+  assert.ok(globalStock.totals.available >= 1, 'global stock available count missing');
+  assert.ok(globalStock.totals.in_owner_stock >= 1, 'global stock owner-stock count missing');
+  assert.equal(globalStock.totals.available + globalStock.totals.allocated + globalStock.totals.blocked, globalStock.totals.containers, 'global stock availability buckets do not add up');
+  const gsAsia = globalStock.by_continent.find((c) => c.continent_code === 'AS');
+  assert.ok(gsAsia && gsAsia.containers >= 1, 'global stock missing Asia continent roll-up');
+  const gsMe = globalStock.by_region.find((r) => r.region_code === 'ME');
+  assert.ok(gsMe && gsMe.continent_code === 'AS', 'global stock missing Middle East region roll-up');
+  const gsAe = globalStock.by_country.find((c) => c.country_code === 'AE');
+  assert.ok(gsAe && gsAe.country_name === 'United Arab Emirates' && gsAe.region_name === 'Middle East', 'global stock missing AE country roll-up');
+  const gsJea = globalStock.by_branch.find((b) => b.office_code === 'JEA');
+  assert.ok(gsJea && gsJea.country_code === 'AE' && gsJea.containers >= 1, 'global stock missing JEA branch roll-up');
+  const gsFiltered = await (await fetch(`${base}/api/containers/global-stock?country_code=NL`)).json();
+  assert.ok(gsFiltered.by_country.every((c) => c.country_code === 'NL'), 'global stock country filter not applied');
+  await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').toLowerCase().includes('global container stock'), null, { timeout: 10000 });
+  await page.locator('#globalStockCard').screenshot({ path: path.join(ROOT, 'preview/container-global-stock.png') });
+  log('global container stock: availability rolled up by branch, country, region and continent');
   const agentStock = await (await fetch(`${base}/api/containers/agent-stock`)).json();
   assert.ok(!agentStock.agents.find((a) => a.agent_code === 'AG-DUBAI'), 'returned container still counted as agent stock');
   const movementStatus = await (await fetch(`${base}/api/containers/movement-status`)).json();
@@ -498,6 +558,12 @@ try {
   assert.match(sTariffApply.message, /customer SELL DET/);
   const sStock = await skill('agent stock');
   assert.equal(sStock.skill, 'nvocc_agent_stock');
+  const sGlobal = await skill('global stock by country');
+  assert.equal(sGlobal.skill, 'nvocc_global_stock');
+  assert.ok(sGlobal.report.totals.containers >= 2, 'copilot global stock totals missing');
+  assert.ok(sGlobal.report.by_continent.some((c) => c.continent_code === 'AS'), 'copilot global stock missing Asia');
+  assert.ok(sGlobal.report.by_branch.some((b) => b.office_code === 'JEA'), 'copilot global stock missing JEA branch');
+  assert.match(sGlobal.message, /available/);
   const sOwner = await skill('owner statement VEN-MSC');
   assert.equal(sOwner.skill, 'nvocc_owner_statement');
   assert.equal(sOwner.statement.owner.owner_code, 'OWN-VEN-MSC');
@@ -507,7 +573,17 @@ try {
   const sDamage = await skill(`damage report SMCU${stamp}`);
   assert.equal(sDamage.skill, 'nvocc_damage_repair');
   assert.ok(sDamage.records.length >= 2, 'copilot damage skill missing records');
-  log('AI copilot NVOCC skills: container status, tariff preview, agent stock, owner statement, HBL job and damage register');
+  const sJourneyStart = await skill(`start container journey for LEAS${stamp} by lease from VEN-MSC at JEA`);
+  assert.equal(sJourneyStart.skill, 'nvocc_container_journey');
+  assert.equal(sJourneyStart.acquisition.type, 'LEASE');
+  assert.equal(sJourneyStart.acquisition.partner_code, 'VEN-MSC');
+  assert.equal(sJourneyStart.container.owner_type, 'LEASED');
+  assert.match(sJourneyStart.message, /journey started by Lease/);
+  const sJourney = await skill(`journey of JRNU${stamp}`);
+  assert.equal(sJourney.skill, 'nvocc_container_journey');
+  assert.equal(sJourney.acquisition.type, 'ONE_WAY');
+  assert.ok(sJourney.timeline.length >= 1, 'copilot journey skill missing timeline');
+  log('AI copilot NVOCC skills: container status, tariff preview, agent stock, global stock, journey, owner statement, HBL job and damage register');
 
   await page.locator('[data-cntrtab="containers"]').click();
   await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/containers.png') });

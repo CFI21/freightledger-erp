@@ -27,7 +27,8 @@ import {
   listContainers, registerContainer, listDepots, createDepot,
   listMovements, postMovement, listTasks, createTask, setTaskStatus, branchSummary,
   agentStockReport, movementStatusReport, listPartnerHistory, listOwnerContainers,
-  attachContainerToJob, backfillContainerRegisters,
+  globalStockReport, attachContainerToJob, backfillContainerRegisters,
+  startContainerJourney, containerJourney,
 } from './services/containers.mjs';
 import {
   listOwners, registerOwner, listOwnerCharges, createOwnerCharge,
@@ -336,11 +337,14 @@ POST('/api/containers/owner-settlements', async (tx, b, q, user) => settleOwnerC
 POST('/api/containers/owner-stock-return', async (tx, b, q, user) => returnToOwnerStock(tx, b, user));
 GET('/api/containers/owner-statement', async (tx, b, q) => ownerStatement(tx, q));
 GET('/api/containers/agent-stock', async (tx) => ({ agents: await agentStockReport(tx) }));
+GET('/api/containers/global-stock', async (tx, b, q) => globalStockReport(tx, q));
 GET('/api/containers/movement-status', async (tx) => ({ containers: await movementStatusReport(tx) }));
 GET('/api/containers/partner-history', async (tx, b, q) => ({ history: await listPartnerHistory(tx, q) }));
 GET('/api/containers/owner-containers', async (tx, b, q) => ({ containers: await listOwnerContainers(tx, q) }));
 POST('/api/containers/attach', async (tx, b, q, user) => attachContainerToJob(tx, b, user));
 POST('/api/containers/backfill', async (tx, b, q, user) => ({ registered: await backfillContainerRegisters(tx, user) }));
+POST('/api/containers/journey/start', async (tx, b, q, user) => startContainerJourney(tx, b, user));
+GET('/api/containers/journey/:id', async (tx, b, q) => containerJourney(tx, q.id));
 
 // ---------------------------------------------------------------- DAMAGE & REPAIR
 GET('/api/containers/damage-repairs', async (tx, b, q) => ({ records: await listDamageRepairs(tx, q) }));
