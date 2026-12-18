@@ -1,19 +1,20 @@
-# Render Blueprint - free-tier deployment (https://render.com, "New > Blueprint", pick this repo).
+# Render Blueprint - 100% FREE deployment (https://render.com, "New > Blueprint", pick this repo).
 # Free plan notes:
-#  - HTTPS is provided by Render (APP_URL is https://<service>.onrender.com); the server already
-#    trusts the reverse proxy (trustProxy) and the session cookie is HttpOnly + SameSite=Strict.
+#  - plan: free costs nothing. HTTPS is provided by Render (APP_URL is https://<service>.onrender.com);
+#    the server already trusts the reverse proxy (trustProxy) and the session cookie is
+#    HttpOnly + SameSite=Strict (COOKIE_SECURE=1).
 #  - Free web services spin down after ~15 min idle and have an EPHEMERAL disk: the PGlite data
-#    directory (ERP_DB_DIR) is recreated on wake, so seeded master data + demo logins come back
-#    fresh. This file keeps the disk block UNCOMMENTED on purpose: `disk:` below attaches the 1 GB
-#    persistent disk (paid add-on, moves the service to the paid `plan: starter` instance).
-#    If you only want a quick free demo instead, comment `disk:`/`plan: starter` back to `plan: free`.
+#    directory (ERP_DB_DIR) is recreated on wake, so seeded master data comes back fresh. Any
+#    paid disk add-on is intentionally NOT configured here - this file is free-tier only.
 #  - No paid AI: the rule-based copilot/NL parser works offline. Optional free LLM upgrade:
 #    set GEMINI_API_KEY (Google AI Studio free tier) in the Render dashboard env.
+#  - Want persistent data for zero dollars? Run docker-compose.yml on a free always-free VPS
+#    (e.g. Oracle Cloud Always Free) - the freighter_data volume keeps the database.
 services:
   - type: web
     name: freightledger-erp
     runtime: node
-    plan: starter
+    plan: free
     region: frankfurt
     buildCommand: npm ci --omit=dev
     startCommand: node src/server.mjs
@@ -38,9 +39,3 @@ services:
       # Optional free LLM upgrade for commands the offline rule parser does not cover.
       - key: GEMINI_API_KEY
         sync: false
-    # --- persistent data: 1 GB Render disk (paid add-on). Attaching a disk moves the service to
-    # a paid instance at the selected `plan` below (change plan: starter if you want it always-on).
-    disk:
-      name: freighter-data
-      mountPath: /opt/render/project/src/data
-      sizeGB: 1
