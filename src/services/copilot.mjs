@@ -4,6 +4,7 @@
 //   nvocc_container_tariff    — preview / apply the demurrage-detention slab tariff for a container
 //   nvocc_container_status    — live container status, movements and partner-change history
 //   nvocc_container_journey   — container journey from acquisition (purchase / exchange / lease / one-way)
+//   nvocc_booking_projection  — upcoming demand vs available stock + purchase / lease / rent / one-way decision
 //   nvocc_global_stock        — global container stock & availability by branch / country / region / continent
 //   nvocc_agent_stock         — container stock held per agent and branch
 //   nvocc_owner_containers    — owner container register with current status
@@ -21,6 +22,7 @@ export async function fixBestOpenItems(amount, sign, items, desc) {
 }
 
 const CONTAINER_RE = /\b([A-Z]{4}\d{7})\b/i;
+const addDaysStr = (dateStr, n) => { const d = new Date(`${dateStr}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 
 /** Natural-language command bar -> NVOCC / container skills, SOA or vendor-bill draft (nothing is posted for drafts). */
 export async function copilot(tx, text, user) {
@@ -134,6 +136,26 @@ export async function copilot(tx, text, user) {
       intent: 'CONTAINER_STATUS', skill: 'nvocc_container_status', title: `Container ${containerNo}`,
       message: `${containerNo} is ${c.status.replace(/_/g, ' ')} at ${c.office_code || '—'}${c.depot_code ? ` / ${c.depot_code}` : ''}; owner ${c.owner_partner_code || '—'}, holder ${c.agent_code || '—'}, job ${c.job_no || '—'}${c.owner_stock_since ? `, owner stock since ${String(c.owner_stock_since).slice(0, 10)}` : ''}.`,
       container: c, movements, partner_history: history,
+    };
+  }
+
+  // ---- NVOCC skill: booking projection — upcoming demand vs available stock + purchase / lease / rent / one-way decision
+  if (/\b(booking\s+projection|container\s+projection|demand\s+projection|sourcing\s+decision|projection\s+(?:with|of|for)\s+(?:surplus|stock|booking|container)|(?:purchase|buy)\s+or\s+(?:lease|rent)|lease\s+or\s+(?:rent|buy|purchase)|surplus\s+(?:stock|containers?)|available\s+stock\s+(?:for|vs)\s+booking)/i.test(lower)) {
+    const mod = await import('./container_projection.mjs');
+    const nextDays = lower.match(/\b(?:next|coming|following)\s+(\d{1,3})\s*days?\b/) || lower.match(/\bfor\s+(\d{1,3})\s*days?\b/);
+    const holdDays = lower.match(/\bhold(?:ing)?\s+(?:for\s+)?(\d{1,3})\s*days?\b/) || lower.match(/\b(\d{1,3})\s*days?\s+(?:need|requirement|hire|use)\b/);
+    const params = {};
+    if (dates[0]) params.from_date = dates[0];
+    if (dates[1]) params.to_date = dates[1];
+    if (!dates[0] && !dates[1] && nextDays) params.to_date = addDaysStr(today(), Number(nextDays[1]));
+    if (holdDays) params.holding_days = Number(holdDays[1]);
+    const projection = await mod.bookingProjection(tx, params);
+    const s = projection.summary;
+    const decisions = Object.entries(s.by_decision).filter(([, n]) => n > 0).map(([k, n]) => `${k} ${n}`).join(', ') || 'none';
+    return {
+      intent: 'BOOKING_PROJECTION', skill: 'nvocc_booking_projection', title: 'Booking projection & sourcing decision',
+      message: `${s.demand_jobs} upcoming job(s) need ${s.required} container(s): ${s.assigned} already assigned, ${s.demand} to source. Available stock ${s.available_now} (+${s.expected_releases} expected release(s)) → surplus ${s.surplus}, shortfall ${s.shortfall} (coverage ${s.coverage_pct}%). Sourcing: ${decisions}.`,
+      params, projection,
     };
   }
 

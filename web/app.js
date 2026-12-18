@@ -14,7 +14,7 @@ const state = {
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
-  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrPartnerHistory: [], cntrOwnerContainers: [], cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
+  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrPartnerHistory: [], cntrOwnerContainers: [], cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
@@ -106,6 +106,14 @@ function formModal(title, fields, onSubmit, submitLabel = 'Submit') {
   ]);
 }
 
+function projQuery() {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(state.cntrProjectionParams || {})) {
+    if (v !== '' && v !== null && v !== undefined) p.set(k, v);
+  }
+  const s = p.toString();
+  return s ? '?' + s : '';
+}
 function filterQuery() {
   const p = new URLSearchParams();
   if (state.office) p.set('office_id', state.office);
@@ -152,6 +160,7 @@ async function refresh() {
     get('/api/containers/owner-charges?limit=100').then((d) => state.cntrOwnerCharges = d.charges).catch(() => { state.cntrOwnerCharges = []; }),
     get('/api/containers/agent-stock').then((d) => state.cntrAgentStock = d.agents).catch(() => { state.cntrAgentStock = []; }),
     get('/api/containers/global-stock').then((d) => state.cntrGlobalStock = d).catch(() => { state.cntrGlobalStock = { totals: {}, by_continent: [], by_region: [], by_country: [], by_branch: [], by_status: [] }; }),
+    get('/api/containers/booking-projection' + projQuery()).then((d) => state.cntrProjection = d).catch(() => { state.cntrProjection = null; }),
     get('/api/containers/movement-status').then((d) => state.cntrMovementStatus = d.containers).catch(() => { state.cntrMovementStatus = []; }),
     get('/api/containers/det-slabs?limit=200').then((d) => { state.cntrDetSlabs = d.slabs; state.cntrDetLocations = d.locations; }).catch(() => { state.cntrDetSlabs = []; state.cntrDetLocations = []; }),
     get('/api/containers/partner-history?limit=100').then((d) => state.cntrPartnerHistory = d.history).catch(() => { state.cntrPartnerHistory = []; }),
@@ -1143,13 +1152,52 @@ function renderContainers() {
     <div class="card" style="margin-top:14px"><h3>Cost & revenue by agent</h3><div class="scroll"><table><thead><tr><th>Agent</th><th class="num">Records</th><th class="num">Cost total</th><th class="num">Revenue total</th><th class="num">Recovered from agent</th><th class="num">Payable to agent</th></tr></thead><tbody>
       ${state.cntrDamageSummary.by_agent.map((a) => `<tr><td><b>${esc(a.agent_code)}</b> ${esc(a.agent_name || '')}</td><td class="num">${a.records}</td><td class="num">${esc(money(a.cost_total))}</td><td class="num">${esc(money(a.revenue_total))}</td><td class="num">${esc(money(a.recovered_from_agent))}</td><td class="num">${esc(money(a.payable_to_agent))}</td></tr>`).join('') || '<tr><td colspan="6">No agent damage totals yet</td></tr>'}</tbody></table></div></div>`;
   } else {
+    const pr = state.cntrProjection;
+    const prs = pr?.summary || {};
+    const prPct = (v) => `${Number(v || 0).toFixed(1)}%`;
+    const prMetric = (label, val, sub = '') => `<div class="card"><div class="metric-label">${esc(label)}</div><div class="metric">${esc(String(val))}</div>${sub ? `<div class="metric-label" style="margin-top:4px">${esc(sub)}</div>` : ''}</div>`;
+    const prHead = '<tr><th>Required</th><th class="num">Assigned</th><th class="num">To source</th><th class="num">Available</th><th class="num">Exp. releases</th><th class="num">Supply</th><th class="num">Surplus</th><th class="num">Shortfall</th><th class="num">Coverage</th></tr>';
+    const prCells = (b) => `<td class="num">${b.required}</td><td class="num">${b.assigned}</td><td class="num"><b>${b.demand}</b></td><td class="num">${b.available}</td><td class="num">${b.expected_releases}</td><td class="num">${b.supply}</td><td class="num">${b.surplus}</td><td class="num">${b.shortfall ? `<b>${b.shortfall}</b>` : 0}</td><td class="num">${prPct(b.coverage_pct)}</td>`;
+    const prDecisions = Object.entries(prs.by_decision || {}).filter(([, n]) => n > 0);
+    const prGeoRows = pr ? [
+      ...(pr.by_continent || []).map((x) => ({ level: 'Continent', name: x.continent_name, b: x })),
+      ...(pr.by_region || []).map((x) => ({ level: 'Region', name: `${x.region_name} (${x.continent_name})`, b: x })),
+      ...(pr.by_country || []).map((x) => ({ level: 'Country', name: `${x.country_code} ${x.country_name}`, b: x })),
+    ] : [];
+    const projHtml = pr ? `
+    <div class="card" id="bookingProjectionCard"><h3>Booking projection &amp; sourcing decision — surplus vs available stock</h3>
+      <p style="color:#667;font-size:13px;margin:0 0 8px">Window ${esc(pr.params.from_date)} → ${esc(pr.params.to_date)} · holding ${pr.params.holding_days} day(s) · assumptions in USD (lease ${esc(String(pr.assumptions.lease_daily_rate))}/day from ${esc(pr.assumptions.lease_rate_source)}, rent ${esc(String(pr.assumptions.rent_daily_rate))}/day, purchase/one-way from history or defaults) <button class="btn quiet projRun" style="margin-left:8px">Projection settings</button></p>
+      <div class="grid cards">
+        ${prMetric('Jobs in window', prs.demand_jobs || 0, `${prs.open_jobs || 0} with open demand`)}
+        ${prMetric('Containers to source', prs.demand || 0, `${prs.required || 0} required · ${prs.assigned || 0} assigned`)}
+        ${prMetric('Available stock', prs.available_now || 0, `${prs.in_owner_stock || 0} in owner stock`)}
+        ${prMetric('Expected releases', prs.expected_releases || 0, 'ETA inside window')}
+        ${prMetric('Surplus', prs.surplus || 0, `${prPct(prs.coverage_pct)} coverage`)}
+        ${prMetric('Shortfall', prs.shortfall || 0, `${prs.recommendation_count || 0} sourcing decision(s)`)}
+      </div>
+      <div style="margin-top:12px"><div class="metric-label" style="margin-bottom:6px">Sourcing mix</div>${prDecisions.map(([k, n]) => `<span class="pill ${k === 'USE_STOCK' ? 'POSTED' : 'WIP'}" style="margin-right:6px">${esc(String(k).replace('_', '-'))} ${n} unit(s)</span>`).join('') || '—'}</div>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Sourcing decision per shortfall — purchase / lease / rent / one-way</h3><div class="scroll"><table><thead><tr><th>Branch</th><th>Country / region</th><th>Type</th><th class="num">Shortfall</th><th>Recommended</th><th>Cost options (USD per unit)</th><th class="num">Total cost</th><th>Rationale</th></tr></thead><tbody>
+      ${(pr.recommendations || []).map((r) => `<tr><td><b>${esc(r.office_code)}</b> ${esc(r.office_name)}</td><td>${esc(r.country_code)} ${esc(r.country_name)} · ${esc(r.region_name)}</td><td>${esc(r.container_type)}</td><td class="num"><b>${r.shortfall}</b></td><td><span class="pill WIP">${esc(r.recommended_label)}</span>${r.one_way_lane ? ' <span class="pill">ONE-WAY LANE</span>' : ''}</td><td>${(r.options || []).map((o) => `<span class="pill ${o.recommended ? 'POSTED' : ''}" title="${esc(o.notes)}">${esc(o.label)} ${esc(money(o.total_cost, 'USD'))}${o.eligible ? '' : ' ✕'}</span>`).join(' ')}</td><td class="num">${esc(money(r.total_cost, 'USD'))}</td><td style="font-size:12px;color:#556">${esc(r.rationale)}</td></tr>`).join('') || '<tr><td colspan="8">No shortfall — available stock covers every upcoming booking in this window</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Demand vs available stock by branch</h3><div class="scroll"><table><thead><tr><th>Branch</th><th>Country</th><th>Region</th><th>Continent</th>${prHead}</tr></thead><tbody>
+      ${(pr.by_branch || []).map((b) => `<tr><td><b>${esc(b.office_code)}</b> ${esc(b.office_name)}</td><td>${esc(b.country_code)} ${esc(b.country_name)}</td><td>${esc(b.region_name)}</td><td>${esc(b.continent_name)}</td>${prCells(b)}</tr>`).join('') || '<tr><td colspan="13">No demand or stock in this window</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Demand &amp; supply by container type</h3><div class="scroll"><table><thead><tr><th>Container type</th>${prHead}</tr></thead><tbody>
+      ${(pr.by_type || []).map((b) => `<tr><td><b>${esc(b.container_type)}</b></td>${prCells(b)}</tr>`).join('') || '<tr><td colspan="10">No container types in this window</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Projection by continent / region / country</h3><div class="scroll"><table><thead><tr><th>Level</th><th>Name</th>${prHead}</tr></thead><tbody>
+      ${prGeoRows.map((x) => `<tr><td><span class="pill">${esc(x.level)}</span></td><td>${esc(x.name)}</td>${prCells(x.b)}</tr>`).join('') || '<tr><td colspan="11">No demand or stock in this window</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Monthly booking projection</h3><div class="scroll"><table><thead><tr><th>Month</th><th class="num">Jobs</th><th class="num">Open jobs</th><th class="num">Required</th><th class="num">Assigned</th><th class="num">To source</th><th class="num">Available now</th><th class="num">Exp. releases</th><th class="num">Surplus</th><th class="num">Shortfall</th></tr></thead><tbody>
+      ${(pr.by_period || []).map((p) => `<tr><td><b>${esc(p.period)}</b></td><td class="num">${p.jobs}</td><td class="num">${p.open_jobs}</td><td class="num">${p.required}</td><td class="num">${p.assigned}</td><td class="num"><b>${p.demand}</b></td><td class="num">${p.available}</td><td class="num">${p.expected_releases}</td><td class="num">${p.surplus}</td><td class="num">${p.shortfall ? `<b>${p.shortfall}</b>` : 0}</td></tr>`).join('') || '<tr><td colspan="10">No upcoming container demand in this window</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Upcoming booking demand</h3><div class="scroll"><table><thead><tr><th>Job</th><th>Customer</th><th>Branch</th><th>Country</th><th>Demand date</th><th>ETD</th><th>Type(s)</th><th class="num">Required</th><th class="num">Assigned</th><th class="num">To source</th><th>Source</th><th>Destination</th></tr></thead><tbody>
+      ${(pr.demand || []).map((j) => `<tr><td><b>${esc(j.job_no)}</b></td><td>${esc(j.customer_code)} — ${esc(j.customer_name)}</td><td>${esc(j.office_code)}</td><td>${esc(j.country_code)}</td><td>${esc(j.demand_date)}</td><td>${esc(j.etd || '—')}</td><td>${esc((j.types || []).join(', '))}</td><td class="num">${j.required}</td><td class="num">${j.assigned}</td><td class="num">${j.open ? `<b>${j.open}</b>` : 0}</td><td><span class="pill">${esc(String(j.source).replace(/_/g, ' '))}</span></td><td>${esc(j.destination || '—')}</td></tr>`).join('') || '<tr><td colspan="12">No upcoming container demand in this window</td></tr>'}</tbody></table></div></div>
+    ${(pr.rebalance || []).length ? `<div class="card" style="margin-top:14px"><h3>Rebalance surplus stock before sourcing</h3><div class="scroll"><table><thead><tr><th>Type</th><th class="num">Units</th><th>From branch (surplus)</th><th>To branch (shortfall)</th><th>Note</th></tr></thead><tbody>
+      ${pr.rebalance.map((r) => `<tr><td><b>${esc(r.container_type)}</b></td><td class="num">${r.units}</td><td>${esc(r.from_office_code)} (${esc(r.from_country_code)})</td><td>${esc(r.to_office_code)} (${esc(r.to_country_code)})</td><td>${esc(r.note)}</td></tr>`).join('')}</tbody></table></div></div>` : ''}` : '';
     const gs = state.cntrGlobalStock || { totals: {}, by_continent: [], by_region: [], by_country: [], by_branch: [], by_status: [] };
     const gt = gs.totals || {};
     const gpct = (v) => `${Number(v || 0).toFixed(1)}%`;
     const gMetric = (label, val, sub = '') => `<div class="card"><div class="metric-label">${esc(label)}</div><div class="metric">${esc(String(val))}</div>${sub ? `<div class="metric-label" style="margin-top:4px">${esc(sub)}</div>` : ''}</div>`;
     const gsHead = '<tr><th>Active</th><th class="num">Available</th><th class="num">Allocated</th><th class="num">Blocked</th><th class="num">Owner stock</th><th class="num">Avail. in stock</th><th class="num">With agent</th><th class="num">Share</th><th class="num">Availability</th><th class="num">Utilisation</th></tr>';
     const gsCells = (b) => `<td class="num"><b>${b.containers}</b></td><td class="num">${b.available}</td><td class="num">${b.allocated}</td><td class="num">${b.blocked}</td><td class="num">${b.in_owner_stock}</td><td class="num">${b.available_in_stock}</td><td class="num">${b.with_agent}</td><td class="num">${gpct(b.share_pct)}</td><td class="num">${gpct(b.availability_pct)}</td><td class="num">${gpct(b.utilisation_pct)}</td>`;
-    body = `<div class="card" id="globalStockCard"><h3>Global container stock &amp; availability — by branch, country, region and continent</h3>
+    body = `${projHtml}<div class="card" style="margin-top:14px" id="globalStockCard"><h3>Global container stock &amp; availability — by branch, country, region and continent</h3>
       <div class="grid cards">
         ${gMetric('Active containers', gt.containers || 0)}
         ${gMetric('Available', gt.available || 0, `${gpct(gt.availability_pct)} of fleet`)}
@@ -1183,6 +1231,28 @@ function renderContainers() {
     ${body}`;
   $$('[data-cntrtab]').forEach((b) => b.onclick = () => { state.containerTab = b.dataset.cntrtab; renderContainers(); });
   const bind = (id, fn) => { const el = $(`#${id}`); if (el) el.onclick = fn; };
+  const projBtn = $('.projRun');
+  if (projBtn) projBtn.onclick = () => {
+    const pp = state.cntrProjectionParams || {};
+    const cur = state.cntrProjection?.params || {};
+    formModal('Booking projection settings', [
+      { id: 'from_date', label: 'Window from', type: 'date', value: pp.from_date || cur.from_date || TODAY() },
+      { id: 'to_date', label: 'Window to', type: 'date', value: pp.to_date || cur.to_date || '' },
+      { id: 'holding_days', label: 'Holding days per container', type: 'number', value: pp.holding_days ?? 30 },
+      { id: 'lease_min_days', label: 'Minimum lease days', type: 'number', value: pp.lease_min_days ?? 30 },
+      { id: 'one_way_days', label: 'One-way lease max days', type: 'number', value: pp.one_way_days ?? 14 },
+      { id: 'rent_premium_pct', label: 'Rent premium over lease (%)', type: 'number', value: pp.rent_premium_pct ?? 25 },
+      { id: 'lease_daily_rate', label: 'Lease USD/day (blank = owner rates)', type: 'number', value: pp.lease_daily_rate ?? '' },
+      { id: 'rent_daily_rate', label: 'Rent USD/day (blank = lease + premium)', type: 'number', value: pp.rent_daily_rate ?? '' },
+      { id: 'purchase_cost', label: 'Purchase USD (blank = history/default)', type: 'number', value: pp.purchase_cost ?? '' },
+      { id: 'one_way_cost', label: 'One-way fee USD (blank = history/default)', type: 'number', value: pp.one_way_cost ?? '' },
+    ], async (b) => {
+      state.cntrProjectionParams = b;
+      const r = await get('/api/containers/booking-projection' + projQuery());
+      state.cntrProjection = r;
+      return r;
+    }, 'Run projection');
+  };
 
   if (t === 'containers') bind('cntrNew', () => formModal('Register container', [
     { id: 'container_no', label: 'Container no', placeholder: 'MSCU1234567' },

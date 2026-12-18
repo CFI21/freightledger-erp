@@ -373,6 +373,55 @@ try {
   await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').toLowerCase().includes('global container stock'), null, { timeout: 10000 });
   await page.locator('#globalStockCard').screenshot({ path: path.join(ROOT, 'preview/container-global-stock.png') });
   log('global container stock: availability rolled up by branch, country, region and continent');
+
+  // ---------------------------------------------------------------- booking projection & sourcing decision
+  const projJobRes = await fetch(`${base}/api/bookings/freight`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'SEA', direction: 'EXPORT', service_type: 'OCEAN_FCL', customer_id: 1, office_id: 4,
+      container_type: '20GP', container_no: '', cargo_desc: `Planned FCL ${stamp}`, incoterm: 'FOB',
+      pol: 'SGSIN', pod: 'AEDXB', booking_date: '2026-02-10', etd: '2026-02-15', eta: '2026-02-25',
+      currency: 'USD', fx_rate: 1, est_sell_local: 50, est_buy_local: 20, est_sell_freight: 900, est_buy_freight: 600,
+      override: true, notes: `Smoke projection ${stamp}`,
+    }),
+  });
+  const projJob = await projJobRes.json();
+  assert.equal(projJobRes.status, 200, `planned FCL job for projection failed: ${JSON.stringify(projJob)}`);
+  const projUrl = (hold) => `${base}/api/containers/booking-projection?from_date=2026-02-01&to_date=2026-02-28&holding_days=${hold}`;
+  const proj10 = await (await fetch(projUrl(10))).json();
+  assert.ok(proj10.summary.demand >= 1, `booking projection missing open demand: ${JSON.stringify(proj10.summary)}`);
+  assert.ok(proj10.summary.available_now >= 2, 'booking projection missing available stock');
+  assert.ok(proj10.summary.surplus >= 2, 'booking projection missing surplus');
+  assert.ok(proj10.by_continent.some((c) => c.continent_code === 'AS'), 'booking projection missing continent roll-up');
+  assert.ok(proj10.by_country.some((c) => c.country_code === 'SG'), 'booking projection missing country roll-up');
+  const projJobRow = proj10.demand.find((j) => j.job_no === projJob.shipment.job_no);
+  assert.ok(projJobRow && projJobRow.open === 1 && projJobRow.source === 'FCL_PLANNED', 'booking projection missing planned FCL demand row');
+  const proj20 = proj10.by_type.find((t) => t.container_type === '20GP');
+  assert.ok(proj20 && proj20.shortfall >= 1, 'booking projection missing 20GP shortfall');
+  const sinRec = (r) => r.recommendations.find((x) => x.office_code === 'SIN' && x.container_type === '20GP');
+  const rec10 = sinRec(proj10);
+  assert.ok(rec10, 'booking projection missing SIN 20GP sourcing recommendation');
+  assert.equal(rec10.recommended, 'RENT', 'short 10-day need should recommend rent');
+  assert.equal(rec10.options.length, 4, 'sourcing options must list purchase, lease, rent and one-way');
+  assert.ok(rec10.options.some((o) => o.mode === 'PURCHASE') && rec10.options.some((o) => o.mode === 'LEASE') && rec10.options.some((o) => o.mode === 'ONE_WAY'));
+  const proj13 = await (await fetch(projUrl(13))).json();
+  assert.equal(sinRec(proj13).recommended, 'ONE_WAY', '13-day one-way lane need should recommend one-way lease');
+  const proj60 = await (await fetch(projUrl(60))).json();
+  assert.equal(sinRec(proj60).recommended, 'LEASE', '60-day need should recommend lease');
+  const proj200 = await (await fetch(projUrl(200))).json();
+  assert.equal(sinRec(proj200).recommended, 'PURCHASE', '200-day need should recommend purchase');
+  await page.locator('.projRun').click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  await fill({ from_date: '2026-02-01', to_date: '2026-02-28', holding_days: 13, lease_min_days: 30, one_way_days: 14, rent_premium_pct: 25, lease_daily_rate: '', rent_daily_rate: '', purchase_cost: '', one_way_cost: '' });
+  const projResult = await submitForm('booking projection');
+  assert.match(projResult, /"recommended"\s*:\s*"ONE_WAY"/);
+  assert.match(projResult, /"by_branch"/);
+  await page.waitForFunction(() => {
+    const t = (document.querySelector('#view-containers')?.innerText || '').toLowerCase();
+    return t.includes('sourcing decision per shortfall') && t.includes('one-way lease') && t.includes('20gp');
+  }, null, { timeout: 10000 });
+  await page.locator('#bookingProjectionCard').screenshot({ path: path.join(ROOT, 'preview/container-projection.png') });
+  log('booking projection: demand vs available stock, surplus/shortfall and purchase/lease/rent/one-way decision');
   const agentStock = await (await fetch(`${base}/api/containers/agent-stock`)).json();
   assert.ok(!agentStock.agents.find((a) => a.agent_code === 'AG-DUBAI'), 'returned container still counted as agent stock');
   const movementStatus = await (await fetch(`${base}/api/containers/movement-status`)).json();
@@ -564,6 +613,12 @@ try {
   assert.ok(sGlobal.report.by_continent.some((c) => c.continent_code === 'AS'), 'copilot global stock missing Asia');
   assert.ok(sGlobal.report.by_branch.some((b) => b.office_code === 'JEA'), 'copilot global stock missing JEA branch');
   assert.match(sGlobal.message, /available/);
+  const sProj = await skill('booking projection 2026-02-01 to 2026-02-28');
+  assert.equal(sProj.skill, 'nvocc_booking_projection');
+  assert.ok(sProj.projection.summary && Array.isArray(sProj.projection.recommendations), 'copilot booking projection missing summary');
+  assert.ok(sProj.projection.recommendations.some((r) => r.office_code === 'SIN' && r.container_type === '20GP'), 'copilot booking projection missing SIN 20GP decision');
+  assert.match(sProj.message, /Available stock/);
+  assert.match(sProj.message, /Sourcing:/);
   const sOwner = await skill('owner statement VEN-MSC');
   assert.equal(sOwner.skill, 'nvocc_owner_statement');
   assert.equal(sOwner.statement.owner.owner_code, 'OWN-VEN-MSC');
@@ -583,7 +638,7 @@ try {
   assert.equal(sJourney.skill, 'nvocc_container_journey');
   assert.equal(sJourney.acquisition.type, 'ONE_WAY');
   assert.ok(sJourney.timeline.length >= 1, 'copilot journey skill missing timeline');
-  log('AI copilot NVOCC skills: container status, tariff preview, agent stock, global stock, journey, owner statement, HBL job and damage register');
+  log('AI copilot NVOCC skills: container status, tariff preview, agent stock, global stock, booking projection, journey, owner statement, HBL job and damage register');
 
   await page.locator('[data-cntrtab="containers"]').click();
   await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/containers.png') });

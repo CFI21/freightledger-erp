@@ -30,6 +30,7 @@ import {
   globalStockReport, attachContainerToJob, backfillContainerRegisters,
   startContainerJourney, containerJourney,
 } from './services/containers.mjs';
+import { bookingProjection } from './services/container_projection.mjs';
 import {
   listOwners, registerOwner, listOwnerCharges, createOwnerCharge,
   settleOwnerCharges, returnToOwnerStock, ownerStatement,
@@ -338,6 +339,7 @@ POST('/api/containers/owner-stock-return', async (tx, b, q, user) => returnToOwn
 GET('/api/containers/owner-statement', async (tx, b, q) => ownerStatement(tx, q));
 GET('/api/containers/agent-stock', async (tx) => ({ agents: await agentStockReport(tx) }));
 GET('/api/containers/global-stock', async (tx, b, q) => globalStockReport(tx, q));
+GET('/api/containers/booking-projection', async (tx, b, q) => bookingProjection(tx, q));
 GET('/api/containers/movement-status', async (tx) => ({ containers: await movementStatusReport(tx) }));
 GET('/api/containers/partner-history', async (tx, b, q) => ({ history: await listPartnerHistory(tx, q) }));
 GET('/api/containers/owner-containers', async (tx, b, q) => ({ containers: await listOwnerContainers(tx, q) }));
