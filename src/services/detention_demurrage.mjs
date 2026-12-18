@@ -1,0 +1,310 @@
+// Demurrage & detention: tiered free-time slabs by country/port, quoted against a container
+// and posted to the container owner (and optionally the Job ID) as an owner charge.
+import { dec, fmt } from '../core/dec.mjs';
+import { fail } from '../core/db.mjs';
+import { createOwnerCharge } from './container_owners.mjs';
+
+const TYPES = ['DEMURRAGE', 'DETENTION'];
+const upperOr = (v, fallback = '') => (v ? String(v).toUpperCase() : fallback);
+// Dates may arrive as strings or as JS Date objects (PGlite returns DATE columns as Date).
+const dateOnly = (v) => (v instanceof Date ? v.toISOString().slice(0, 10) : String(v || '').slice(0, 10));
+const nullIf = (v) => (v === '' || v === undefined || v === null ? null : v);
+const intOrNull = (v) => (v === '' || v === undefined || v === null ? null : Number(v));
+const todayStr = () => new Date().toISOString().slice(0, 10);
+function inclusiveDays(from, to) {
+  const a = Date.parse(`${dateOnly(from)}T00:00:00Z`);
+  const b = Date.parse(`${dateOnly(to)}T00:00:00Z`);
+  if (!Number.isFinite(a) || !Number.isFinite(b) || b < a) fail(422, 'invalid date range');
+  return Math.floor((b - a) / 86400000) + 1;
+}
+
+export async function listSlabs(tx, q = {}) {
+  return tx.q(
+    `SELECT * FROM cntr_det_slabs
+      WHERE ($1::text IS NULL OR country_code=$1)
+        AND ($2::text IS NULL OR port_code=$2)
+        AND ($3::text IS NULL OR applies_to=$3)
+        AND ($4::text IS NULL OR container_type=$4 OR container_type='ALL')
+        AND ($5::boolean IS NULL OR active=$5)
+      ORDER BY country_code, port_code, applies_to, container_type, from_day
+      LIMIT $6`,
+    [
+      q.country_code ? upperOr(q.country_code) : null,
+      q.port_code ? upperOr(q.port_code) : null,
+      q.applies_to ? upperOr(q.applies_to) : null,
+      q.container_type ? upperOr(q.container_type) : null,
+      q.active === undefined ? null : q.active === true || q.active === 'true',
+      Number(q.limit) || 200,
+    ]
+  );
+}
+
+/** Register a new DEM/DET slab for a country/port and chargeable day band. */
+export async function createSlab(tx, p) {
+  const country = upperOr(p.country_code);
+  const port = upperOr(p.port_code);
+  const countryName = String(p.country_name || '').trim();
+  const portName = String(p.port_name || '').trim();
+  const appliesTo = upperOr(p.applies_to);
+  if (!country || !countryName) fail(422, 'country_code and country_name are required');
+  if (!port || !portName) fail(422, 'port_code and port_name are required');
+  if (!TYPES.includes(appliesTo)) fail(422, `applies_to must be one of ${TYPES.join(', ')}`);
+  const containerType = upperOr(p.container_type, 'ALL') || 'ALL';
+  const fromDay = Number(p.from_day);
+  const toDay = p.to_day === '' || p.to_day === undefined || p.to_day === null ? null : Number(p.to_day);
+  if (!Number.isInteger(fromDay) || fromDay < 1) fail(422, 'from_day must be a whole number >= 1');
+  if (toDay !== null && (!Number.isInteger(toDay) || toDay < fromDay)) fail(422, 'to_day must be empty or >= from_day');
+  const rate = dec(p.daily_rate ?? 0);
+  if (rate < 0n) fail(422, 'daily_rate cannot be negative');
+  const dup = await tx.one(
+    `SELECT id FROM cntr_det_slabs WHERE country_code=$1 AND port_code=$2 AND applies_to=$3 AND container_type=$4 AND from_day=$5`,
+    [country, port, appliesTo, containerType, fromDay]
+  );
+  if (dup) fail(409, `a ${appliesTo} slab starting day ${fromDay} already exists for ${country}/${port}/${containerType}`);
+  return tx.one(
+    `INSERT INTO cntr_det_slabs(country_code, country_name, port_code, port_name, applies_to,
+       container_type, from_day, to_day, daily_rate, currency, active, notes)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+    [country, countryName, port, portName, appliesTo, containerType, fromDay, toDay, fmt(rate), upperOr(p.currency, 'USD'), p.active !== false, p.notes ? String(p.notes) : null]
+  );
+}
+
+export async function listSlabLocations(tx) {
+  return tx.q(
+    `SELECT DISTINCT country_code, country_name, port_code, port_name
+       FROM cntr_det_slabs WHERE active ORDER BY country_code, port_code`
+  );
+}
+
+/** Tiered DEM/DET calculation: free days first, then per-day slab rates, multiplied by containers. */
+export async function quoteDetentionDemurrage(tx, p) {
+  const type = upperOr(p.charge_type);
+  if (!TYPES.includes(type)) fail(422, `charge_type must be one of ${TYPES.join(', ')}`);
+  const country = upperOr(p.country_code);
+  const port = upperOr(p.port_code);
+  if (!country || !port) fail(422, 'country_code and port_code are required');
+  const containerType = upperOr(p.container_type, 'ALL');
+  const freeDays = Number(p.free_days || 0);
+  const containers = Number(p.containers || 1);
+  if (!Number.isInteger(freeDays) || freeDays < 0) fail(422, 'free_days must be a whole number >= 0');
+  if (!Number.isInteger(containers) || !(containers > 0)) fail(422, 'containers must be a whole number > 0');
+  const totalDays = inclusiveDays(p.start_date, p.end_date);
+  const chargeableDays = Math.max(0, totalDays - freeDays);
+
+  const slabs = await tx.q(
+    `SELECT * FROM cntr_det_slabs
+      WHERE country_code=$1 AND port_code=$2 AND applies_to=$3
+        AND active AND (container_type=$4 OR container_type='ALL')
+      ORDER BY from_day`,
+    [country, port, type, containerType]
+  );
+
+  const used = new Map();
+  if (chargeableDays > 0) {
+    for (let day = 1; day <= chargeableDays; day++) {
+      const inSlab = (s) => day >= Number(s.from_day) && (s.to_day === null || day <= Number(s.to_day));
+      const slab = slabs.find((s) => s.container_type === containerType && inSlab(s))
+        || slabs.find((s) => s.container_type === 'ALL' && inSlab(s));
+      if (!slab) fail(422, `no ${type} slab configured for ${country}/${port} on chargeable day ${day}`);
+      const entry = used.get(slab.id) || { id: slab.id, from_day: slab.from_day, to_day: slab.to_day, daily_rate: slab.daily_rate, container_type: slab.container_type, days: 0 };
+      entry.days += 1;
+      used.set(slab.id, entry);
+    }
+  }
+
+  const lines = [...used.values()].map((s) => ({
+    ...s,
+    amount: fmt(dec(s.daily_rate) * BigInt(s.days) * BigInt(containers)),
+  }));
+  const total = lines.reduce((a, l) => a + dec(l.amount), 0n);
+  return {
+    country_code: country, port_code: port, charge_type: type, container_type: containerType,
+    free_days: freeDays, total_days: totalDays, chargeable_days: chargeableDays, containers,
+    currency: lines[0] ? (await tx.one(`SELECT currency FROM cntr_det_slabs WHERE id=$1`, [lines[0].id])).currency : 'USD',
+    slabs_used: lines,
+    total: fmt(total),
+  };
+}
+
+/** Quote and post the resulting DEM/DET amount as an owner charge against one container. */
+export async function postOwnerDetentionDemurrage(tx, p, user) {
+  const quote = await quoteDetentionDemurrage(tx, p);
+  const c = await tx.one(`SELECT * FROM cntr_containers WHERE id=$1`, [Number(p.container_id)]);
+  if (!c) fail(404, 'container not found');
+  const owner = p.owner_id
+    ? await tx.one(`SELECT * FROM cntr_owners WHERE id=$1`, [Number(p.owner_id)])
+    : await tx.one(`SELECT * FROM cntr_owners WHERE partner_id=$1`, [c.owner_partner_id || -1]);
+  if (!owner) fail(422, 'container has no registered owner; pass owner_id');
+
+  const charge = await createOwnerCharge(tx, {
+    owner_id: owner.id,
+    container_id: c.id,
+    shipment_id: p.shipment_id || c.shipment_id,
+    office_id: p.office_id || c.current_office_id,
+    charge_type: quote.charge_type,
+    direction: upperOr(p.direction, 'TO_OWNER'),
+    amount: quote.total,
+    currency: quote.currency,
+    charge_date: p.end_date,
+    due_date: p.due_date,
+    reference_no: p.reference_no || `${quote.charge_type}-${c.container_no}`,
+    charge_code: quote.charge_type === 'DEMURRAGE' ? 'DEM' : 'DET',
+    push_to_job: p.push_to_job !== false,
+    notes: `${quote.country_code}/${quote.port_code} · ${quote.chargeable_days} chargeable day(s) × ${quote.containers} container(s) · ${p.notes || ''}`,
+  }, user);
+  return { quote, owner: { id: owner.id, owner_code: owner.owner_code }, charge };
+}
+
+// ---------------------------------------------------------------- APPLY TARIFF TO A CONTAINER
+/** Resolve which country/port tariff applies to a container: explicit -> shipment POL/POD -> branch country. */
+async function resolveTariffLocation(tx, c, p) {
+  const explicitCountry = upperOr(p.country_code);
+  const explicitPort = upperOr(p.port_code);
+  let country = explicitCountry;
+  if (!country) {
+    const office = c.current_office_id ? await tx.one(`SELECT * FROM offices WHERE id=$1`, [c.current_office_id]) : null;
+    country = office?.country ? String(office.country).toUpperCase() : '';
+  }
+  if (!country) fail(422, 'cannot resolve the country for this container; pass country_code');
+
+  const ports = await tx.q(
+    `SELECT DISTINCT port_code, port_name, unlocode FROM cntr_det_slabs
+      WHERE country_code=$1 AND active AND ($2::text IS NULL OR port_code=$2)
+      ORDER BY port_code`,
+    [country, explicitPort || null]
+  );
+  if (!ports.length) fail(422, `no active tariff for country ${country}${explicitPort ? ` / port ${explicitPort}` : ''}`);
+  let port = explicitPort ? ports.find((x) => x.port_code === explicitPort) || null : null;
+  if (!port && !explicitPort) {
+    // Match the job's POL/POD UN/LOCODE (e.g. AEJEA -> JEA), otherwise use the only port of that country.
+    if (c.shipment_id) {
+      const s = await tx.one(`SELECT pol, pod FROM shipments WHERE id=$1`, [c.shipment_id]);
+      const codes = [s?.pol, s?.pod].filter(Boolean).map((x) => String(x).toUpperCase());
+      port = ports.find((x) => x.unlocode && codes.includes(String(x.unlocode).toUpperCase())) || null;
+    }
+    if (!port && ports.length === 1) port = ports[0];
+    if (!port) fail(422, `multiple tariff ports for ${country}; pass port_code (${ports.map((x) => x.port_code).join(', ')})`);
+  }
+  if (!port) fail(422, `no active tariff for ${country}/${explicitPort}`);
+  return { country_code: country, port_code: port.port_code, port_name: port.port_name, unlocode: port.unlocode };
+}
+
+/** Free days come from the request, otherwise from the container's free_until date. */
+function resolveTariffDates(c, p) {
+  const startDate = dateOnly(p.start_date) || (c.free_until ? dateOnly(c.free_until) : todayStr());
+  let endDate = dateOnly(p.end_date);
+  if (!endDate) endDate = startDate > todayStr() ? startDate : todayStr();
+  if (Date.parse(`${endDate}T00:00:00Z`) < Date.parse(`${startDate}T00:00:00Z`)) fail(422, 'end_date cannot be before start_date');
+  let freeDays;
+  if (p.free_days !== '' && p.free_days !== undefined && p.free_days !== null) freeDays = Number(p.free_days);
+  else if (c.free_until && dateOnly(c.free_until) >= startDate) freeDays = inclusiveDays(startDate, dateOnly(c.free_until));
+  else freeDays = 0;
+  return { start_date: startDate, end_date: endDate, free_days: freeDays };
+}
+
+async function containerTariffContext(tx, p) {
+  const c = p.container_id
+    ? await tx.one(`SELECT * FROM cntr_containers WHERE id=$1`, [Number(p.container_id)])
+    : await tx.one(`SELECT * FROM cntr_containers WHERE container_no=$1`, [String(p.container_no || '').toUpperCase()]);
+  if (!c) fail(404, 'container not found');
+  const location = await resolveTariffLocation(tx, c, p);
+  const dates = resolveTariffDates(c, p);
+  const quote = await quoteDetentionDemurrage(tx, {
+    charge_type: p.charge_type,
+    country_code: location.country_code,
+    port_code: location.port_code,
+    container_type: upperOr(p.container_type, c.container_type),
+    free_days: dates.free_days,
+    start_date: dates.start_date,
+    end_date: dates.end_date,
+    containers: p.containers || 1,
+  });
+  return { container: c, location, dates, quote };
+}
+
+/** Preview the applicable DEM/DET tariff for a container without posting anything. */
+export async function previewContainerTariff(tx, p) {
+  const ctx = await containerTariffContext(tx, p);
+  const c = ctx.container;
+  return {
+    container: { id: c.id, container_no: c.container_no, container_type: c.container_type, status: c.status, free_until: c.free_until },
+    location: ctx.location,
+    ...ctx.quote,
+  };
+}
+
+/** Apply the container's applicable DEM/DET tariff, record it and post it to the owner (and Job ID). */
+export async function applyDetentionDemurrageTariff(tx, p, user) {
+  const ctx = await containerTariffContext(tx, p);
+  const c = ctx.container;
+  const quote = ctx.quote;
+  const owner = p.owner_id
+    ? await tx.one(`SELECT * FROM cntr_owners WHERE id=$1`, [Number(p.owner_id)])
+    : await tx.one(`SELECT * FROM cntr_owners WHERE partner_id=$1`, [c.owner_partner_id || -1]);
+  if (!owner) fail(422, 'container has no registered owner; pass owner_id');
+  const direction = upperOr(p.direction, 'TO_OWNER');
+  if (!['TO_OWNER', 'FROM_OWNER'].includes(direction)) fail(422, 'direction must be TO_OWNER or FROM_OWNER');
+
+  const n = await tx.val(`SELECT COUNT(*)::int FROM cntr_det_applications`);
+  const appliedNo = `DTA-${new Date().getFullYear()}-${String(Number(n) + 1).padStart(5, '0')}`;
+  const application = await tx.one(
+    `INSERT INTO cntr_det_applications(
+       applied_no, container_id, owner_id, shipment_id, office_id, charge_type, country_code, port_code,
+       container_type, free_days, start_date, end_date, total_days, chargeable_days, containers,
+       currency, total, slabs_used, status, notes, created_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,'QUOTED',$19,$20) RETURNING *`,
+    [
+      appliedNo, c.id, owner.id, p.shipment_id || c.shipment_id || null, p.office_id || c.current_office_id || null,
+      quote.charge_type, quote.country_code, quote.port_code, quote.container_type, quote.free_days,
+      ctx.dates.start_date, ctx.dates.end_date, quote.total_days, quote.chargeable_days, quote.containers,
+      quote.currency, quote.total, JSON.stringify(quote.slabs_used), p.notes ? String(p.notes) : null, user?.id || null,
+    ]
+  );
+  const base = {
+    application, quote,
+    container: { id: c.id, container_no: c.container_no },
+    owner: { id: owner.id, owner_code: owner.owner_code },
+  };
+  if (p.post === false) return { ...base, posted: false };
+  if (dec(quote.total) <= 0n) return { ...base, posted: false, reason: 'no chargeable days within free time' };
+
+  const chargeResult = await createOwnerCharge(tx, {
+    owner_id: owner.id,
+    container_id: c.id,
+    shipment_id: p.shipment_id || c.shipment_id,
+    office_id: p.office_id || c.current_office_id,
+    charge_type: quote.charge_type,
+    direction,
+    amount: quote.total,
+    currency: quote.currency,
+    charge_date: ctx.dates.end_date,
+    due_date: p.due_date,
+    reference_no: p.reference_no || `${appliedNo} · ${c.container_no}`,
+    charge_code: quote.charge_type === 'DEMURRAGE' ? 'DEM' : 'DET',
+    push_to_job: p.push_to_job !== false,
+    notes: `${appliedNo} · ${quote.country_code}/${quote.port_code} tariff · ${quote.free_days} free day(s) · ${quote.chargeable_days} chargeable day(s)${p.notes ? ` · ${p.notes}` : ''}`,
+  }, user);
+  const updated = await tx.one(
+    `UPDATE cntr_det_applications SET status='POSTED', charge_id=$2 WHERE id=$1 RETURNING *`,
+    [application.id, chargeResult.charge.id]
+  );
+  return { ...base, application: updated, owner: chargeResult.owner, charge: chargeResult, posted: true };
+}
+
+/** Register of every applied DEM/DET tariff with its slab breakdown and posted owner charge. */
+export async function listApplications(tx, q = {}) {
+  return tx.q(
+    `SELECT a.*, c.container_no, o.owner_code, s.job_no, fo.code office_code,
+            ch.status charge_status, ch.direction charge_direction, ch.amount charge_amount
+       FROM cntr_det_applications a
+       JOIN cntr_containers c ON c.id=a.container_id
+       LEFT JOIN cntr_owners o ON o.id=a.owner_id
+       LEFT JOIN shipments s ON s.id=a.shipment_id
+       LEFT JOIN offices fo ON fo.id=a.office_id
+       LEFT JOIN cntr_owner_charges ch ON ch.id=a.charge_id
+      WHERE ($1::bigint IS NULL OR a.container_id=$1)
+        AND ($2::text IS NULL OR a.status=$2)
+      ORDER BY a.id DESC LIMIT $3`,
+    [intOrNull(q.container_id), nullIf(q.status), Number(q.limit) || 100]
+  );
+}

@@ -1,17 +1,176 @@
-// Ops corrections + AI copilot orchestration (wraps ai_extract)
-import { dec, fmt, today, mulRate } from '../core/dec.mjs';
-import { fail, json } from '../core/db.mjs';
+// Ops corrections + AI copilot orchestration (wraps ai_extract).
+// Skills (natural-language command bar):
+//   nvocc_job_house_bill      — HBL / MBL, containers, charges and owner balances for a Job ID
+//   nvocc_container_tariff    — preview / apply the demurrage-detention slab tariff for a container
+//   nvocc_container_status    — live container status, movements and partner-change history
+//   nvocc_agent_stock         — container stock held per agent and branch
+//   nvocc_owner_containers    — owner container register with current status
+//   nvocc_owner_statement     — owner stock, open balances, charges and settlements
+//   nvocc_damage_repair       — damage & repair register with payer / collector roles
+//   SOA                       — sub-agent statement of account
+//   DRAFT_VENDOR_BILL         — draft a vendor bill for a Job ID (default)
+import { dec, fmt, today } from '../core/dec.mjs';
+import { fail } from '../core/db.mjs';
 import { emitEvent } from './events.mjs';
-import { nlParse } from './ai_extract.mjs';
-import { findPartnerByQuery } from './ai_extract.mjs';
+import { nlParse, findPartnerByQuery } from './ai_extract.mjs';
 
 export async function fixBestOpenItems(amount, sign, items, desc) {
   return [];
 }
 
-/** Natural-language command bar -> draft voucher (does not post). */
+const CONTAINER_RE = /\b([A-Z]{4}\d{7})\b/i;
+
+/** Natural-language command bar -> NVOCC / container skills, SOA or vendor-bill draft (nothing is posted for drafts). */
 export async function copilot(tx, text, user) {
   const nl = await nlParse(text);
+  const raw = String(text || '');
+  const lower = raw.toLowerCase();
+  const containerNo = (raw.match(CONTAINER_RE) || [])[1]?.toUpperCase() || null;
+  const dates = [...raw.matchAll(/\b(\d{4}-\d{2}-\d{2})\b/g)].map((m) => m[1]);
+  nl.container_no = containerNo;
+  nl.dates = dates;
+
+  // ---- NVOCC skill: demurrage / detention tariff for a container
+  if (containerNo && /(demurrage|detention|dem\/det|d&d|tariff|free\s*time|free\s*days)/i.test(lower)) {
+    const mod = await import('./detention_demurrage.mjs');
+    const mentionsDem = /demurrage|d&d|dem\/det/.test(lower);
+    const mentionsDet = /detention/.test(lower);
+    const chargeType = mentionsDem && !mentionsDet ? 'DEMURRAGE' : 'DETENTION';
+    const portMatch = raw.match(/\b(?:port|at|via)\s+([A-Za-z]{3,5})\b/i);
+    const countryMatch = raw.match(/\b(?:country|in)\s+([A-Za-z]{2})\b/i);
+    const params = {
+      container_no: containerNo, charge_type: chargeType, start_date: dates[0], end_date: dates[1], free_days: '',
+      port_code: portMatch ? portMatch[1].toUpperCase() : '', country_code: countryMatch ? countryMatch[1].toUpperCase() : '',
+    };
+    if (/\b(apply|post|charge|bill)\b/i.test(lower)) {
+      const res = await mod.applyDetentionDemurrageTariff(tx, params, user);
+      return {
+        intent: 'APPLY_CONTAINER_TARIFF', skill: 'nvocc_container_tariff', title: 'Apply container DEM/DET tariff',
+        message: `${res.application.applied_no}: ${res.quote.charge_type} tariff ${res.quote.country_code}/${res.quote.port_code} on ${containerNo} — ${res.quote.free_days} free day(s), ${res.quote.chargeable_days} chargeable day(s), total ${res.quote.total} ${res.quote.currency}. ${res.posted ? `Posted to owner ${res.owner.owner_code}.` : (res.reason || 'Quoted only — not posted.')}`,
+        params, application: res.application, quote: res.quote, charge: res.charge || null, posted: res.posted,
+      };
+    }
+    const preview = await mod.previewContainerTariff(tx, params);
+    return {
+      intent: 'PREVIEW_CONTAINER_TARIFF', skill: 'nvocc_container_tariff', title: 'Container DEM/DET tariff preview',
+      message: `${containerNo} → ${preview.country_code}/${preview.port_code} ${preview.charge_type} tariff: ${preview.free_days} free day(s), ${preview.chargeable_days} chargeable day(s), total ${preview.total} ${preview.currency}. Say "apply" to post it to the owner.`,
+      params, preview,
+    };
+  }
+
+  // ---- NVOCC skill: damage & repair register (never hijacks a bill-draft instruction for a job)
+  const wantsBillDraft = Boolean(nl.job_no) && /\b(post|bill|invoice|draft)\b/i.test(lower) && !containerNo;
+  if (/\bdamage\b|\brepair\b/i.test(lower) && !wantsBillDraft && (containerNo || /(report|register|record|summary|history)/i.test(lower))) {
+    const mod = await import('./container_damage.mjs');
+    const c = containerNo ? await tx.one(`SELECT * FROM cntr_containers WHERE container_no=$1`, [containerNo]) : null;
+    if (containerNo && !c) fail(404, `container ${containerNo} not found`);
+    const records = await mod.listDamageRepairs(tx, { container_id: c?.id, limit: 20 });
+    const summary = await mod.damageSummaryReport(tx);
+    return {
+      intent: 'DAMAGE_REPAIR', skill: 'nvocc_damage_repair', title: 'Damage & repair register',
+      message: `${records.length} damage/repair record(s)${containerNo ? ` for ${containerNo}` : ''} — cost total ${summary.by_owner.reduce((a, o) => a + o.cost_total, 0)}, revenue total ${summary.by_owner.reduce((a, o) => a + o.revenue_total, 0)}.`,
+      records, summary,
+    };
+  }
+
+  // ---- NVOCC skill: container status / movements / partner history
+  if (containerNo) {
+    const mod = await import('./containers.mjs');
+    const c = await tx.one(
+      `SELECT c.*, o.code office_code, d.code depot_code, a.code agent_code,
+              op.code owner_partner_code, s.job_no
+         FROM cntr_containers c
+         LEFT JOIN offices o ON o.id=c.current_office_id
+         LEFT JOIN cntr_depots d ON d.id=c.current_depot_id
+         LEFT JOIN partners a ON a.id=c.current_agent_id
+         LEFT JOIN partners op ON op.id=c.owner_partner_id
+         LEFT JOIN shipments s ON s.id=c.shipment_id
+        WHERE c.container_no=$1`,
+      [containerNo]
+    );
+    if (!c) fail(404, `container ${containerNo} not found`);
+    const history = await mod.listPartnerHistory(tx, { container_id: c.id, limit: 10 });
+    const movements = await tx.q(
+      `SELECT movement_type, move_date, reference_no, notes FROM cntr_movements WHERE container_id=$1 ORDER BY id DESC LIMIT 5`,
+      [c.id]
+    );
+    return {
+      intent: 'CONTAINER_STATUS', skill: 'nvocc_container_status', title: `Container ${containerNo}`,
+      message: `${containerNo} is ${c.status.replace(/_/g, ' ')} at ${c.office_code || '—'}${c.depot_code ? ` / ${c.depot_code}` : ''}; owner ${c.owner_partner_code || '—'}, holder ${c.agent_code || '—'}, job ${c.job_no || '—'}${c.owner_stock_since ? `, owner stock since ${String(c.owner_stock_since).slice(0, 10)}` : ''}.`,
+      container: c, movements, partner_history: history,
+    };
+  }
+
+  // ---- NVOCC skill: agent container stock
+  if (/\bagent\s+(container\s+)?stock\b|\bstock\s+by\s+agent\b/i.test(lower)) {
+    const mod = await import('./containers.mjs');
+    const agents = await mod.agentStockReport(tx);
+    return {
+      intent: 'AGENT_STOCK', skill: 'nvocc_agent_stock', title: 'Agent container stock',
+      message: `${agents.reduce((a, x) => a + x.total, 0)} container(s) held across ${agents.length} agent/branch row(s).`,
+      agents,
+    };
+  }
+
+  // ---- NVOCC skill: owner container register / owner stock
+  if (/\bowner\s+(container|stock)/i.test(lower)) {
+    const mod = await import('./containers.mjs');
+    const containers = await mod.listOwnerContainers(tx, { limit: 50 });
+    return {
+      intent: 'OWNER_CONTAINERS', skill: 'nvocc_owner_containers', title: 'Owner container register',
+      message: `${containers.length} owner container(s) with current status.`,
+      containers,
+    };
+  }
+
+  // ---- NVOCC skill: owner statement (container owner, not sub-agent SOA)
+  if (/\bowner\s+statement\b/i.test(lower)) {
+    const mod = await import('./container_owners.mjs');
+    const query = (raw.match(/owner\s+statement(?:\s+for)?\s+(.+)$/i) || [])[1]?.trim();
+    const partner = query ? await findPartnerByQuery(tx, query) : null;
+    const owner = partner
+      ? await tx.one(`SELECT * FROM cntr_owners WHERE partner_id=$1`, [partner.id])
+      : await tx.one(`SELECT * FROM cntr_owners WHERE owner_code=$1`, [String(query || '').toUpperCase()]);
+    if (!owner) fail(422, `Could not resolve container owner from: ${query || '(missing)'}`);
+    const statement = await mod.ownerStatement(tx, { owner_id: owner.id });
+    return {
+      intent: 'OWNER_STATEMENT', skill: 'nvocc_owner_statement', title: `Owner statement ${owner.owner_code}`,
+      message: `Owner ${owner.owner_code}: ${statement.stock.total} container(s) in the register; open balances ${JSON.stringify(statement.open_balances)}.`,
+      statement,
+    };
+  }
+
+  // ---- NVOCC skill: house bill / master bill / co-load view for a Job ID
+  if (nl.job_no && /(hbl|house\s*b\/?l|house\s*bill|nvocc|mbl|master\s*bill|consol|co-?load)/i.test(lower)) {
+    const s = await tx.one(
+      `SELECT s.*, p.name customer_name, o.code office_code
+         FROM shipments s JOIN partners p ON p.id=s.customer_id JOIN offices o ON o.id=s.office_id
+        WHERE s.job_no=$1`,
+      [nl.job_no]
+    );
+    if (!s) fail(422, `Shipment ${nl.job_no} not found`);
+    const containers = await tx.q(
+      `SELECT container_no, container_type, status, owner_partner_id, current_agent_id
+         FROM cntr_containers WHERE shipment_id=$1 ORDER BY container_no`,
+      [s.id]
+    );
+    const charges = await tx.q(
+      `SELECT layer, COALESCE(SUM(amount),0) total, COUNT(*)::int lines
+         FROM shipment_charges WHERE shipment_id=$1 AND status <> 'CANCELLED' GROUP BY layer ORDER BY layer`,
+      [s.id]
+    );
+    const ownerCharges = await tx.q(
+      `SELECT charge_type, direction, COALESCE(SUM(amount - settled_amount),0) open_balance, COUNT(*)::int lines
+         FROM cntr_owner_charges WHERE shipment_id=$1 GROUP BY charge_type, direction ORDER BY charge_type`,
+      [s.id]
+    );
+    return {
+      intent: 'NVOCC_JOB', skill: 'nvocc_job_house_bill', title: `NVOCC job ${s.job_no} — HBL / MBL`,
+      message: `${s.job_no} (${s.service_type}) for ${s.customer_name}: HBL ${s.hbl_no || '—'} / MBL ${s.mbl_no || '—'}, ${containers.length} container(s) linked, charges ${charges.map((c) => `${c.layer} ${c.total}`).join(', ') || '—'}.`,
+      shipment: s, containers, charges, owner_charges: ownerCharges,
+    };
+  }
+
   if (nl.action === 'SOA') {
     const name = (text.match(/(?:for|of)\s+(.*?)(?:\s+partner|\s+and\b|$)/i) || [])[1] || text;
     const p = await findPartnerByQuery(tx, name);

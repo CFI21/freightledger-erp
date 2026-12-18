@@ -25,6 +25,142 @@ const nullIf = (v) => (v === '' || v === undefined || v === null ? null : v);
 const intOrNull = (v) => (v === '' || v === undefined || v === null ? null : Number(v));
 const upperOr = (v, fallback) => (v ? String(v).toUpperCase() : fallback);
 
+/** Append a partner change (owner or agent) to the container's history when it actually changes. */
+async function recordPartnerChange(tx, { containerId, movementId, role, fromPartnerId, toPartnerId, notes }) {
+  const from = fromPartnerId || null;
+  const to = toPartnerId || null;
+  if (from === to) return null;
+  return tx.one(
+    `INSERT INTO cntr_partner_history(container_id, movement_id, role, from_partner_id, to_partner_id, notes)
+     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [containerId, movementId || null, role, from, to, nullIf(notes)]
+  );
+}
+
+/** Register the lessor in the owner register when only a partner was supplied. */
+export async function ensureOwner(tx, partnerId, user) {
+  if (!partnerId) return null;
+  const existing = await tx.one(`SELECT * FROM cntr_owners WHERE partner_id=$1`, [Number(partnerId)]);
+  if (existing) return existing;
+  const partner = await getPartner(tx, partnerId);
+  const code = `OWN-${partner.code}`;
+  const dup = await tx.one(`SELECT * FROM cntr_owners WHERE owner_code=$1`, [code]);
+  if (dup) return dup;
+  return tx.one(
+    `INSERT INTO cntr_owners(partner_id, owner_code, payment_terms, currency, daily_lease_rate, deposit_required, active, notes, created_by)
+     VALUES ($1,$2,$3,$4,0,0,TRUE,$5,$6) RETURNING *`,
+    [partner.id, code, Number(partner.payment_terms || 30), partner.currency || 'USD', 'Auto-registered from booking', user?.id || null]
+  );
+}
+
+/** Split a free-text container field ("MSCU1234567, TCLU7654321") into normalised container numbers. */
+export function parseContainerNumbers(...sources) {
+  const out = [];
+  for (const src of sources) {
+    for (const part of String(src || '').split(/[,;\/|\s]+/)) {
+      const no = part.trim().toUpperCase();
+      if (no && /^[A-Z]{2,5}\d{4,8}$/.test(no) && !out.includes(no)) out.push(no);
+    }
+  }
+  return out;
+}
+
+/**
+ * Register (or attach) a container to a Job ID from the booking flow.
+ * Creates the container master, ensures the lessor is in the owner register, records
+ * the initial owner / agent partner history and logs the gate-out movement that puts
+ * the container on the job (so the movements register is populated automatically).
+ */
+export async function attachContainerToJob(tx, p, user) {
+  const no = String(p.container_no || '').trim().toUpperCase();
+  if (!no) fail(422, 'container_no is required');
+  const shipment = await getShipment(tx, p.shipment_id || p.job_no);
+  const officeId = p.office_id || shipment.office_id;
+  const depot = p.current_depot_id || p.depot_id
+    ? await tx.one(`SELECT * FROM cntr_depots WHERE id=$1`, [Number(p.current_depot_id || p.depot_id)])
+    : null;
+  if ((p.current_depot_id || p.depot_id) && !depot) fail(404, 'depot not found');
+  const agent = p.current_agent_id ? await getPartner(tx, p.current_agent_id) : null;
+  const ownerPartner = p.owner_partner_id ? await getPartner(tx, p.owner_partner_id) : null;
+  if (ownerPartner) await ensureOwner(tx, ownerPartner.id, user);
+
+  const existing = await tx.one(`SELECT * FROM cntr_containers WHERE container_no=$1`, [no]);
+  if (existing) {
+    const updated = await tx.one(
+      `UPDATE cntr_containers
+          SET shipment_id=$2, current_office_id=COALESCE($3, current_office_id),
+              current_depot_id=COALESCE($4, current_depot_id), current_agent_id=COALESCE($5, current_agent_id),
+              owner_partner_id=COALESCE($6, owner_partner_id), free_until=COALESCE($7::date, free_until),
+              container_type=COALESCE($8, container_type), updated_at=now()
+        WHERE id=$1 RETURNING *`,
+      [existing.id, shipment.id, officeId, depot?.id || null, agent?.id || null, ownerPartner?.id || null, nullIf(p.free_until), nullIf(p.container_type)]
+    );
+    await recordPartnerChange(tx, { containerId: existing.id, role: 'OWNER', fromPartnerId: existing.owner_partner_id, toPartnerId: updated.owner_partner_id, notes: `Linked to job ${shipment.job_no}` });
+    await recordPartnerChange(tx, { containerId: existing.id, role: 'AGENT', fromPartnerId: existing.current_agent_id, toPartnerId: updated.current_agent_id, notes: `Linked to job ${shipment.job_no}` });
+    return { container: updated, created: false, movement: null };
+  }
+  const created = await tx.one(
+    `INSERT INTO cntr_containers(
+       container_no, container_type, owner_type, owner_partner_id, status, current_office_id,
+       current_depot_id, current_agent_id, shipment_id, last_location, free_until, notes, created_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+    [
+      no, upperOr(p.container_type, '40GP'), upperOr(p.owner_type, ownerPartner ? 'LEASED' : 'OWNED'),
+      ownerPartner?.id || null, upperOr(p.container_status, depot ? 'AT_DEPOT' : 'GATED_OUT'), officeId,
+      depot?.id || null, agent?.id || null, shipment.id, depot?.name || shipment.origin || null,
+      nullIf(p.free_until), nullIf(p.notes) || `Registered from booking ${shipment.job_no}`, user?.id || null,
+    ]
+  );
+  await recordPartnerChange(tx, { containerId: created.id, role: 'OWNER', fromPartnerId: null, toPartnerId: ownerPartner?.id, notes: `Registered from booking ${shipment.job_no}` });
+  await recordPartnerChange(tx, { containerId: created.id, role: 'AGENT', fromPartnerId: null, toPartnerId: agent?.id, notes: `Registered from booking ${shipment.job_no}` });
+
+  let container = created;
+  let movement = null;
+  if (p.record_movement !== false) {
+    const move = await postMovement(tx, {
+      container_id: created.id, movement_type: 'GATE_OUT',
+      move_date: p.move_date || new Date().toISOString().slice(0, 10),
+      from_office_id: officeId, to_office_id: officeId, from_depot_id: depot?.id || null,
+      shipment_id: shipment.id, reference_no: shipment.job_no,
+      notes: `Auto-registered from booking ${shipment.job_no}`,
+    }, user);
+    container = move.container;
+    movement = move.movement;
+  }
+  return { container, created: true, movement };
+}
+
+/**
+ * Ensure every container referenced on a Job ID (shipments.container_no) is registered in the
+ * container master, its lessor is in the owner register and its gate-out movement exists.
+ * Idempotent: only missing containers are created; returns the ones newly registered.
+ */
+export async function backfillContainerRegisters(tx, user) {
+  const rows = await tx.q(
+    `SELECT s.id shipment_id, s.job_no, s.office_id, s.container_no, s.container_type, s.status,
+            COALESCE(
+              (SELECT b.carrier_id FROM bookings b WHERE b.shipment_id=s.id AND b.carrier_id IS NOT NULL ORDER BY b.id DESC LIMIT 1),
+              (SELECT d.carrier_id FROM shipment_booking_details d WHERE d.shipment_id=s.id AND d.carrier_id IS NOT NULL LIMIT 1)
+            ) carrier_id
+       FROM shipments s
+      WHERE s.container_no IS NOT NULL AND btrim(s.container_no) <> ''
+      ORDER BY s.id`
+  );
+  const registered = [];
+  for (const row of rows) {
+    for (const no of parseContainerNumbers(row.container_no)) {
+      const exists = await tx.one(`SELECT id FROM cntr_containers WHERE container_no=$1`, [no]);
+      if (exists) continue;
+      const r = await attachContainerToJob(tx, {
+        container_no: no, container_type: row.container_type, shipment_id: row.shipment_id,
+        office_id: row.office_id, owner_partner_id: row.carrier_id || null,
+      }, user);
+      registered.push({ container_id: r.container.id, container_no: r.container.container_no, job_no: row.job_no, owner_id: r.container.owner_partner_id });
+    }
+  }
+  return registered;
+}
+
 async function findContainer(tx, p) {
   const c = p.container_id
     ? await tx.one(`SELECT * FROM cntr_containers WHERE id=$1`, [Number(p.container_id)])
@@ -62,16 +198,19 @@ export async function createDepot(tx, p, user) {
 export async function listContainers(tx, q = {}) {
   return tx.q(
     `SELECT c.*, o.code office_code, d.code depot_code, d.name depot_name,
-            a.code agent_code, a.name agent_name, s.job_no
+            a.code agent_code, a.name agent_name, s.job_no,
+            ow.code owner_code, ow.name owner_name
        FROM cntr_containers c
        LEFT JOIN offices o ON o.id=c.current_office_id
        LEFT JOIN cntr_depots d ON d.id=c.current_depot_id
        LEFT JOIN partners a ON a.id=c.current_agent_id
+       LEFT JOIN partners ow ON ow.id=c.owner_partner_id
        LEFT JOIN shipments s ON s.id=c.shipment_id
       WHERE ($1::int IS NULL OR c.current_office_id=$1)
         AND ($2::text IS NULL OR c.status=$2)
+        AND ($4::text IS NULL OR s.job_no=$4)
       ORDER BY c.id DESC LIMIT $3`,
-    [intOrNull(q.office_id), nullIf(q.status), Number(q.limit) || 100]
+    [intOrNull(q.office_id), nullIf(q.status), Number(q.limit) || 100, nullIf(q.job_no)]
   );
 }
 
@@ -94,7 +233,7 @@ export async function registerContainer(tx, p, user) {
   const agent = p.current_agent_id ? await getPartner(tx, p.current_agent_id) : null;
   const owner = p.owner_partner_id ? await getPartner(tx, p.owner_partner_id) : null;
 
-  return tx.one(
+  const created = await tx.one(
     `INSERT INTO cntr_containers(
        container_no, container_type, owner_type, owner_partner_id, status, current_office_id,
        current_depot_id, current_agent_id, shipment_id, last_location, seal_no, free_until, notes, created_by
@@ -105,6 +244,9 @@ export async function registerContainer(tx, p, user) {
       nullIf(p.last_location), nullIf(p.seal_no), nullIf(p.free_until), nullIf(p.notes), user?.id || null,
     ]
   );
+  await recordPartnerChange(tx, { containerId: created.id, role: 'OWNER', fromPartnerId: null, toPartnerId: owner?.id, notes: 'Container registered' });
+  await recordPartnerChange(tx, { containerId: created.id, role: 'AGENT', fromPartnerId: null, toPartnerId: agent?.id, notes: 'Container registered' });
+  return created;
 }
 
 // ---------------------------------------------------------------- MOVEMENTS
@@ -141,6 +283,7 @@ export async function postMovement(tx, p, user) {
   if ((p.from_depot_id && !fromDepot) || (p.to_depot_id && !toDepot)) fail(404, 'depot not found');
   const fromAgent = p.from_agent_id ? await getPartner(tx, p.from_agent_id) : null;
   const toAgent = p.to_agent_id ? await getPartner(tx, p.to_agent_id) : null;
+  const toOwner = p.to_owner_id || p.owner_partner_id ? await getPartner(tx, p.to_owner_id || p.owner_partner_id) : null;
   const shipment = p.shipment_id || p.job_no ? await getShipment(tx, p.shipment_id || p.job_no) : null;
 
   const fee = dec(p.fee_amount || 0);
@@ -176,22 +319,48 @@ export async function postMovement(tx, p, user) {
   );
 
   const newStatus = MOVEMENT_STATUS[type] || c.status;
+  const newAgentId = toAgent?.id || fromAgent?.id || c.current_agent_id || null;
+  const newOwnerId = toOwner?.id || c.owner_partner_id || null;
   const updated = await tx.one(
     `UPDATE cntr_containers
         SET status=$2, current_office_id=$3, current_depot_id=$4, current_agent_id=$5,
-            shipment_id=$6, last_location=$7, seal_no=$8, updated_at=now()
+            shipment_id=$6, last_location=$7, seal_no=$8, owner_partner_id=$9,
+            owner_stock_since = CASE WHEN $10::boolean THEN NULL ELSE owner_stock_since END,
+            updated_at=now()
       WHERE id=$1 RETURNING *`,
     [
       c.id, newStatus,
       toOffice?.id || fromOffice?.id || c.current_office_id,
       toDepot?.id || fromDepot?.id || c.current_depot_id,
-      toAgent?.id || fromAgent?.id || c.current_agent_id,
+      newAgentId,
       shipment?.id || c.shipment_id,
       nullIf(p.last_location) || toDepot?.name || fromDepot?.name || nullIf(p.reference_no) || c.last_location,
       nullIf(p.seal_no) || c.seal_no,
+      newOwnerId,
+      Boolean(toAgent?.id),
     ]
   );
-  return { movement, container: updated, charge: charge ? { id: charge.id, charge_code: charge.charge_code, amount: charge.amount } : null };
+
+  // Every movement that changes the holder or the owner leaves a partner-change record.
+  const moveNote = `${type.replace(/_/g, ' ')} movement${p.reference_no ? ` · ${p.reference_no}` : ''}`;
+  const partnerChanges = [];
+  const agentChange = await recordPartnerChange(tx, {
+    containerId: c.id, movementId: movement.id, role: 'AGENT',
+    fromPartnerId: c.current_agent_id, toPartnerId: updated.current_agent_id, notes: moveNote,
+  });
+  if (agentChange) partnerChanges.push(agentChange);
+  const ownerChange = await recordPartnerChange(tx, {
+    containerId: c.id, movementId: movement.id, role: 'OWNER',
+    fromPartnerId: c.owner_partner_id, toPartnerId: updated.owner_partner_id, notes: `${moveNote} · owner handover`,
+  });
+  if (ownerChange) partnerChanges.push(ownerChange);
+
+  return {
+    movement,
+    container: updated,
+    charge: charge ? { id: charge.id, charge_code: charge.charge_code, amount: charge.amount } : null,
+    partner_changes: partnerChanges,
+  };
 }
 
 // ---------------------------------------------------------------- AGENT TASKS
@@ -366,5 +535,36 @@ export async function movementStatusReport(tx) {
           WHERE m.container_id=c.id ORDER BY m.id DESC LIMIT 1
        ) lm ON TRUE
       ORDER BY c.id DESC`
+  );
+}
+
+/** Partner-change history: every owner / agent change caused by a movement or stock return. */
+export async function listPartnerHistory(tx, q = {}) {
+  return tx.q(
+    `SELECT h.*, c.container_no, m.movement_type, m.reference_no movement_ref,
+            fp.code from_partner_code, fp.name from_partner_name,
+            tp.code to_partner_code, tp.name to_partner_name
+       FROM cntr_partner_history h
+       JOIN cntr_containers c ON c.id=h.container_id
+       LEFT JOIN cntr_movements m ON m.id=h.movement_id
+       LEFT JOIN partners fp ON fp.id=h.from_partner_id
+       LEFT JOIN partners tp ON tp.id=h.to_partner_id
+      WHERE ($1::bigint IS NULL OR h.container_id=$1)
+        AND ($2::text IS NULL OR h.role=$2)
+      ORDER BY h.id DESC LIMIT $3`,
+    [intOrNull(q.container_id), nullIf(q.role), Number(q.limit) || 100]
+  );
+}
+
+/** Owner container register with current status, holder, branch, depot and last movement. */
+export async function listOwnerContainers(tx, q = {}) {
+  return tx.q(
+    `SELECT * FROM v_owner_containers
+      WHERE ($1::int IS NULL OR owner_partner_id=$1)
+        AND ($2::text IS NULL OR status=$2)
+        AND ($3::int IS NULL OR current_office_id=$3)
+      ORDER BY owner_code NULLS LAST, container_no
+      LIMIT $4`,
+    [intOrNull(q.owner_partner_id), nullIf(q.status), intOrNull(q.office_id), Number(q.limit) || 200]
   );
 }

@@ -242,29 +242,42 @@ await check('Playwright E2E: dashboard, shipment sheet and settlement matrix ren
   child.stderr.on('data', (d) => { serverLog += d.toString(); });
   try {
     let ready = false;
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 240; i++) {
       try { const r = await fetch(`http://127.0.0.1:${port}/api/health`); if (r.ok) { ready = true; break; } } catch { /* retry */ }
       await delay(250);
     }
     assert.equal(ready, true, `server did not start: ${serverLog.slice(0, 600)}`);
     const { chromium } = await import('playwright');
     const browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
-    const errors = [];
-    page.on('pageerror', (e) => errors.push(e.message));
-    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
-    await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
-    await page.locator('#view-dashboard').waitFor({ state: 'visible' });
-    assert.match(await page.locator('#view-dashboard').innerText(), /Financial Command Center/);
-    assert.match(await page.locator('#view-dashboard').innerText(), /Double-entry invariant: PASS/);
-    await page.keyboard.press('2');
-    await page.locator('#shipment-detail').waitFor({ state: 'visible' });
-    assert.match(await page.locator('#shipment-detail').innerText(), /LIVE MARGIN/i);
-    await page.keyboard.press('4');
-    await page.waitForTimeout(300);
-    assert.match(await page.locator('#view-settlement').innerText(), /Payment Settlement Matrix/);
-    assert.equal(errors.length, 0, errors.join(' | '));
-    await browser.close();
+    try {
+      const page = await browser.newPage({ viewport: { width: 1360, height: 900 } });
+      const errors = [];
+      page.on('pageerror', (e) => errors.push(e.message));
+      page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+      await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
+      await page.locator('#view-dashboard').waitFor({ state: 'visible' });
+      assert.match(await page.locator('#view-dashboard').innerText(), /Financial Command Center/);
+      assert.match(await page.locator('#view-dashboard').innerText(), /Double-entry invariant: PASS/);
+      await page.keyboard.press('2');
+      await page.locator('#shipment-detail').waitFor({ state: 'visible' });
+      await page.waitForFunction(() => /LIVE MARGIN/i.test(document.querySelector('#shipment-detail')?.innerText || ''), null, { timeout: 20000 });
+      assert.match(await page.locator('#shipment-detail').innerText(), /LIVE MARGIN/i);
+      // full shipment-sheet charge form: qty x unit rate auto-computes the amount and posts the charge
+      await page.locator('#chCode').selectOption('THC');
+      await page.locator('#chLayer').selectOption('SELL');
+      await page.locator('#chDesc').fill('E2E terminal handling');
+      await page.locator('#chQty').fill('2');
+      await page.locator('#chRate').fill('35');
+      assert.equal(await page.locator('#chAmount').inputValue(), '70.00');
+      await page.locator('#btnCharge').click();
+      await page.waitForFunction(() => /E2E terminal handling/.test(document.querySelector('#shipment-detail')?.innerText || ''), null, { timeout: 20000 });
+      await page.keyboard.press('4');
+      await page.waitForTimeout(300);
+      assert.match(await page.locator('#view-settlement').innerText(), /Payment Settlement Matrix/);
+      assert.equal(errors.length, 0, errors.join(' | '));
+    } finally {
+      await browser.close().catch(() => {});
+    }
   } finally {
     child.kill('SIGTERM');
   }

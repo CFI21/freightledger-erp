@@ -225,7 +225,7 @@ export async function returnToOwnerStock(tx, p, user) {
   const updated = await tx.one(
     `UPDATE cntr_containers
         SET status=$2, owner_stock_since=$3, current_depot_id=$4, current_office_id=$5,
-            last_location=$6, owner_partner_id=$7, shipment_id=NULL, updated_at=now()
+            last_location=$6, owner_partner_id=$7, current_agent_id=NULL, shipment_id=NULL, updated_at=now()
       WHERE id=$1 RETURNING *`,
     [
       c.id, condition === 'GOOD' ? 'AVAILABLE' : 'HOLD', returnDate,
@@ -234,6 +234,21 @@ export async function returnToOwnerStock(tx, p, user) {
       owner.partner_id,
     ]
   );
+  // Partner changes caused by the stock return: agent released, owner (re)assigned.
+  if (c.current_agent_id) {
+    await tx.run(
+      `INSERT INTO cntr_partner_history(container_id, role, from_partner_id, to_partner_id, notes)
+       VALUES ($1,'AGENT',$2,NULL,$3)`,
+      [c.id, c.current_agent_id, `Returned to owner stock · ${owner.owner_code}`]
+    );
+  }
+  if ((c.owner_partner_id || null) !== owner.partner_id) {
+    await tx.run(
+      `INSERT INTO cntr_partner_history(container_id, role, from_partner_id, to_partner_id, notes)
+       VALUES ($1,'OWNER',$2,$3,$4)`,
+      [c.id, c.owner_partner_id || null, owner.partner_id, `Owner stock return · ${owner.owner_code}`]
+    );
+  }
   return {
     container: updated,
     charge,

@@ -9,6 +9,7 @@ import { emitEvent, invoiceShipment, getJobCosting } from './services/events.mjs
 import { interOfficeCharge, interOfficeSettle, subAgentSoa, netSubAgentSoa } from './services/interoffice.mjs';
 import { approveVoucher } from './core/gl.mjs';
 import { postSettlement, applyAdvance } from './services/settlement.mjs';
+import { backfillContainerRegisters } from './services/containers.mjs';
 import { fmt } from './core/dec.mjs';
 
 export const DEMO = {
@@ -260,6 +261,10 @@ export async function seedAll(db, { verbose = true } = {}) {
     const c = await getJobCosting(tx, id);
     log('costing', c.job_no, 'rev', c.revenue_total, 'cost', c.cost_total, 'margin', c.margin, c.margin_pct + '%');
   }
+
+  // ---------------- Container registers: every booked container is auto-registered ----------------
+  const autoContainers = await backfillContainerRegisters(tx, operator);
+  log('containers auto-registered', JSON.stringify(autoContainers));
   return { seeded: true };
 }
 

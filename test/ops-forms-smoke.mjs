@@ -24,7 +24,7 @@ const log = (...a) => console.log('  ', ...a);
 let browser;
 try {
   let ready = false;
-  for (let i = 0; i < 120; i++) {
+  for (let i = 0; i < 240; i++) {
     try { const r = await fetch(`${base}/api/health`); if (r.ok) { ready = true; break; } } catch { /* retry */ }
     await delay(250);
   }
@@ -70,7 +70,13 @@ try {
     await clearToast();
     const before = errors.length;
     await page.locator('#modal-card [data-act="1"]').click();
-    await delay(450);
+    // Wait until the app either shows the result modal (after its refresh) or an error toast.
+    await page.waitForFunction(() => {
+      const h = document.querySelector('#modal-card h2')?.textContent || '';
+      const t = document.querySelector('#toast');
+      return h.includes('— result') || Boolean(t && !t.classList.contains('hidden') && t.classList.contains('error'));
+    }, null, { timeout: 20000 });
+    await delay(80);
     const heading = await page.locator('#modal-card h2').innerText().catch(() => '');
     const toast = await page.locator('#toast').innerText().catch(() => '');
     const isError = (await page.locator('#toast.error:not(.hidden)').count()) > 0 || /error/i.test(heading);
@@ -146,6 +152,17 @@ try {
     assert.match(text, /"booking_no"\s*:\s*"BK-/, `${mode} ${direction}: no booking number`);
   }
 
+  // Auto-registration: the booked SEA container is in the container register with owner + movement
+  const autoContainers = await (await fetch(`${base}/api/containers`)).json();
+  const autoC = autoContainers.containers.find((c) => c.container_no === 'MSCU1234567');
+  assert.ok(autoC, 'booked container MSCU1234567 was not auto-registered');
+  assert.ok(autoC.job_no, 'auto-registered container is not linked to its job');
+  const autoMovements = await (await fetch(`${base}/api/containers/movements?container_id=${autoC.id}`)).json();
+  assert.ok(autoMovements.movements.some((m) => m.movement_type === 'GATE_OUT'), 'auto-registered container has no gate-out movement');
+  const autoOwners = await (await fetch(`${base}/api/containers/owners`)).json();
+  assert.ok(autoOwners.owners.some((o) => o.owner_code === 'OWN-VEN-MSC'), 'booking carrier VEN-MSC was not auto-registered as container owner');
+  log('auto-registration: booking container, lessor owner and gate-out movement registered');
+
   // ---------------------------------------------------------------- logistics forms
   await page.locator('[data-optab="logistics"]').click();
   await openForm('opMilestone');
@@ -183,7 +200,7 @@ try {
   // ---------------------------------------------------------------- container management
   await page.keyboard.press('9');
   await page.locator('#view-containers').waitFor({ state: 'visible' });
-  assert.equal(await page.locator('[data-cntrtab]').count(), 7);
+  assert.equal(await page.locator('[data-cntrtab]').count(), 9);
   log('Container Management view opened via keyboard shortcut 9');
 
   await page.locator('[data-cntrtab="depots"]').click();
@@ -197,7 +214,7 @@ try {
   await openForm('cntrNew');
   await fill({
     container_no: `SMCU${stamp}`, container_type: '40HC', owner_type: 'LEASED', status: 'AT_DEPOT',
-    current_office_id: 1, current_depot_id: depotId, current_agent_id: 11, shipment_id: sid,
+    current_office_id: 1, current_depot_id: depotId, current_agent_id: '', shipment_id: sid,
     last_location: 'Jebel Ali CY', seal_no: `SL-${stamp}`, free_until: '2026-03-01', notes: `Smoke ${stamp}`,
   });
   const cntrRegisterResult = await submitForm('register container');
@@ -209,12 +226,16 @@ try {
   await fill({
     container_id: containerId, movement_type: 'GATE_OUT', move_date: '2026-02-17',
     from_office_id: 1, to_office_id: 2, from_depot_id: depotId, to_depot_id: '',
-    from_agent_id: '', to_agent_id: 11, shipment_id: sid, reference_no: `DO-${stamp}`,
+    from_agent_id: '', to_agent_id: 11, to_owner_id: '', shipment_id: sid, reference_no: `DO-${stamp}`,
     seal_no: `SL-${stamp}`, charge_code: 'THC', fee_amount: 60, last_location: 'Gated to agent',
   });
   const movementResult = await submitForm('gate-out movement');
   assert.match(movementResult, /"status"\s*:\s*"GATED_OUT"/);
   assert.match(movementResult, /"charge_code"\s*:\s*"THC"/);
+  assert.match(movementResult, /"partner_changes"/);
+  assert.match(movementResult, /"role"\s*:\s*"AGENT"/);
+  const agentStockAfterMove = await (await fetch(`${base}/api/containers/agent-stock`)).json();
+  assert.ok(agentStockAfterMove.agents.find((a) => a.agent_code === 'AG-DUBAI')?.total >= 1, 'agent stock report missing AG-DUBAI after movement');
 
   await page.locator('[data-cntrtab="tasks"]').click();
   await openForm('cntrTask');
@@ -235,10 +256,10 @@ try {
   // ---------------------------------------------------------------- container owners / refunds
   await page.locator('[data-cntrtab="owners"]').click();
   await openForm('cntrOwnerNew');
-  await fill({ partner_id: 6, owner_code: '', currency: 'USD', payment_terms: 30, daily_lease_rate: 25, deposit_required: 500, active: true, notes: `Smoke owner ${stamp}` });
+  await fill({ partner_id: 8, owner_code: '', currency: 'USD', payment_terms: 30, daily_lease_rate: 25, deposit_required: 500, active: true, notes: `Smoke owner ${stamp}` });
   const ownerRegisterResult = await submitForm('register container owner');
-  assert.match(ownerRegisterResult, /"owner_code"\s*:\s*"OWN-VEN-MSC"/);
-  const ownerId = (await (await fetch(`${base}/api/containers/owners`)).json()).owners[0].id;
+  assert.match(ownerRegisterResult, /"owner_code"\s*:\s*"OWN-VEN-EMIR"/);
+  const ownerId = (await (await fetch(`${base}/api/containers/owners`)).json()).owners.find((o) => o.owner_code === 'OWN-VEN-EMIR').id;
 
   await openForm('cntrOwnerCharge');
   await fill({
@@ -274,17 +295,30 @@ try {
   assert.match(statementResult, /"open_balances"/);
   assert.match(statementResult, /"stock"/);
 
+  // partner change history + live owner-container register
+  const history = await (await fetch(`${base}/api/containers/partner-history?container_id=${containerId}`)).json();
+  const histRoles = history.history.map((h) => `${h.role}:${h.from_partner_code || '∅'}→${h.to_partner_code || '∅'}`);
+  assert.ok(histRoles.includes('AGENT:∅→AG-DUBAI'), `movement agent assignment missing from history: ${histRoles.join(' | ')}`);
+  assert.ok(histRoles.includes('AGENT:AG-DUBAI→∅'), `agent release on owner-stock return missing from history: ${histRoles.join(' | ')}`);
+  assert.ok(histRoles.includes('OWNER:∅→VEN-EMIR'), `owner assignment missing from history: ${histRoles.join(' | ')}`);
+  const ownerContainers = await (await fetch(`${base}/api/containers/owner-containers`)).json();
+  const oc = ownerContainers.containers.find((c) => c.container_no === `SMCU${stamp}`);
+  assert.equal(oc?.owner_code, 'OWN-VEN-EMIR', 'owner container register missing owner');
+  assert.equal(oc?.agent_code, null, 'owner container register still shows an agent after stock return');
+  assert.equal(oc?.status, 'AVAILABLE', 'owner container register wrong status');
+  log('partner change history and owner container register updated by movement and stock return');
+
   await page.locator('[data-cntrtab="reports"]').click();
   const reportText = await page.locator('#view-containers').innerText();
   assert.match(reportText, /Agent stock report/i);
   assert.match(reportText, /Container owners report/i);
   assert.match(reportText, /Container movement status/i);
   const agentStock = await (await fetch(`${base}/api/containers/agent-stock`)).json();
-  assert.ok(agentStock.agents.find((a) => a.agent_code === 'AG-DUBAI')?.total >= 1, 'agent stock report missing AG-DUBAI');
+  assert.ok(!agentStock.agents.find((a) => a.agent_code === 'AG-DUBAI'), 'returned container still counted as agent stock');
   const movementStatus = await (await fetch(`${base}/api/containers/movement-status`)).json();
   const moved = movementStatus.containers.find((c) => c.container_no === `SMCU${stamp}`);
   assert.ok(moved?.owner_stock_since, 'movement status missing owner-stock date');
-  assert.equal(moved?.owner_partner_code, 'VEN-MSC', 'movement status missing owner');
+  assert.equal(moved?.owner_partner_code, 'VEN-EMIR', 'movement status missing owner');
   assert.equal(moved?.job_no, 'SHP-3007', 'movement status missing last job');
   log('container owners: charges, settlement, refund and owner-stock return posted per branch');
 
@@ -302,9 +336,151 @@ try {
   assert.ok(branches.branches.find((b) => b.code === 'HQ')?.movements_out >= 1, 'HQ movement-out count missing');
   log('container management: depot, container, movement and agent task posted per branch');
 
+  // ---------------------------------------------------------------- DEM/DET slabs
+  await page.locator('[data-cntrtab="det"]').click();
+  await openForm('cntrDetQuote');
+  await fill({ charge_type: 'DEMURRAGE', country_code: 'AE', port_code: 'JEA', container_type: 'ALL', free_days: 5, start_date: '2026-01-01', end_date: '2026-01-20', containers: 1 });
+  const detQuoteResult = await submitForm('demurrage quote by slab');
+  assert.match(detQuoteResult, /"chargeable_days"\s*:\s*15/);
+  assert.match(detQuoteResult, /"total"\s*:\s*"1800/);
+
+  await openForm('cntrDetCharge');
+  await fill({
+    charge_type: 'DEMURRAGE', country_code: 'AE', port_code: 'JEA', container_type: 'ALL', free_days: 15,
+    start_date: '2026-01-01', end_date: '2026-01-20', containers: 1,
+    container_id: containerId, owner_id: '', shipment_id: sid, direction: 'TO_OWNER',
+    due_date: '2026-03-05', reference_no: `DEM-${stamp}`, push_to_job: true, notes: `Smoke demurrage ${stamp}`,
+  });
+  const detChargeResult = await submitForm('post demurrage to owner');
+  assert.match(detChargeResult, /"chargeable_days"\s*:\s*5/);
+  assert.match(detChargeResult, /"total"\s*:\s*"400/);
+  assert.match(detChargeResult, /"charge_code"\s*:\s*"DEM"/);
+  assert.match(detChargeResult, /"layer"\s*:\s*"COST"/);
+  assert.match(detChargeResult, /"owner_code"\s*:\s*"OWN-VEN-EMIR"/);
+
+  // apply the applicable tariff to the container (country/port auto-resolved, free time from container)
+  await openForm('cntrDetPreview');
+  await fill({ container_id: containerId, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-04', free_days: '', country_code: '', port_code: '', containers: 1 });
+  const previewResult = await submitForm('preview container tariff');
+  assert.match(previewResult, /"country_code"\s*:\s*"AE"/);
+  assert.match(previewResult, /"port_code"\s*:\s*"JEA"/);
+  assert.match(previewResult, /"chargeable_days"\s*:\s*3/);
+  assert.match(previewResult, /"total"\s*:\s*"180/);
+
+  await openForm('cntrDetApply');
+  await fill({
+    container_id: containerId, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-04',
+    free_days: '', country_code: '', port_code: '', containers: 1, owner_id: '', shipment_id: sid, direction: 'TO_OWNER',
+    due_date: '2026-03-10', reference_no: `DTA-${stamp}`, push_to_job: true, notes: `Smoke applied tariff ${stamp}`,
+  });
+  const applyResult = await submitForm('apply container tariff');
+  assert.match(applyResult, /"applied_no"\s*:\s*"DTA-/);
+  assert.match(applyResult, /"port_code"\s*:\s*"JEA"/);
+  assert.match(applyResult, /"chargeable_days"\s*:\s*3/);
+  assert.match(applyResult, /"charge_code"\s*:\s*"DET"/);
+  assert.match(applyResult, /"layer"\s*:\s*"COST"/);
+  const detApps = await (await fetch(`${base}/api/containers/det-applications`)).json();
+  const applied = detApps.applications.find((a) => a.status === 'POSTED' && a.port_code === 'JEA' && a.charge_type === 'DETENTION');
+  assert.ok(applied, 'applied tariff register missing posted application');
+  assert.equal(Number(applied.chargeable_days), 3, 'applied tariff wrong chargeable days');
+  await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').includes('DTA-'), null, { timeout: 10000 });
+  assert.match(await page.locator('#view-containers').innerText(), /Applied tariff register/i);
+
+  await openForm('cntrDetSlab');
+  await fill({
+    country_code: 'AE', country_name: 'United Arab Emirates', port_code: 'AUH', port_name: 'Abu Dhabi',
+    applies_to: 'DETENTION', container_type: 'ALL', from_day: 1, to_day: 10, daily_rate: 45, currency: 'USD', active: true, notes: `Smoke slab ${stamp}`,
+  });
+  const slabResult = await submitForm('add detention slab');
+  assert.match(slabResult, /"port_code"\s*:\s*"AUH"/);
+  await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').includes('AUH'), null, { timeout: 10000 });
+  assert.match(await page.locator('#view-containers').innerText(), /AUH/);
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-det.png') });
+  log('DEM/DET: slab quote, owner charge, container tariff application and new port slab');
+
+  // ---------------------------------------------------------------- damage & repair
+  await page.locator('[data-cntrtab="damage"]').click();
+  await openForm('cntrDamageNew');
+  await fill({
+    container_id: containerId, owner_id: '', agent_partner_id: 11, shipment_id: sid, office_id: 2,
+    report_date: '2026-02-22', damage_type: 'DENT', severity: 'MAJOR', description: `Smoke dent ${stamp}`,
+    location: 'Jebel Ali CY', status: 'REPORTED', repair_vendor: 'Smoke Workshop', currency: 'USD',
+    cost_amount: 200, revenue_amount: 260, payer_role: 'COMPANY', collector_role: 'COMPANY', notes: `Smoke damage ${stamp}`,
+  });
+  const damageResult = await submitForm('record damage repair');
+  assert.match(damageResult, /"record_no"\s*:\s*"DR-/);
+  assert.match(damageResult, /"payer_role"\s*:\s*"COMPANY"/);
+
+  await page.locator('.dmgPost').first().click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  const damagePostResult = await submitForm('post damage cost and revenue');
+  assert.match(damagePostResult, /"status"\s*:\s*"SETTLED"/);
+  assert.match(damagePostResult, /"charge_code"\s*:\s*"REP"/);
+  assert.match(damagePostResult, /"layer"\s*:\s*"COST"/);
+  assert.match(damagePostResult, /"layer"\s*:\s*"SELL"/);
+
+  await openForm('cntrDamageNew');
+  await fill({
+    container_id: containerId, owner_id: '', agent_partner_id: 11, shipment_id: sid, office_id: 2,
+    report_date: '2026-02-23', damage_type: 'BROKEN_LOCK', severity: 'MINOR', description: `Agent lock damage ${stamp}`,
+    location: 'Jebel Ali CY', status: 'REPORTED', repair_vendor: '', currency: 'USD',
+    cost_amount: 150, revenue_amount: 150, payer_role: 'AGENT', collector_role: 'OWNER', notes: `Agent pays owner ${stamp}`,
+  });
+  const agentDamageResult = await submitForm('record agent damage');
+  assert.match(agentDamageResult, /"payer_role"\s*:\s*"AGENT"/);
+  assert.match(agentDamageResult, /"collector_role"\s*:\s*"OWNER"/);
+
+  await page.locator('.dmgPost').first().click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  const agentPostResult = await submitForm('post agent damage to owner');
+  assert.match(agentPostResult, /"direction"\s*:\s*"TO_OWNER"/);
+  assert.match(agentPostResult, /"agent_code"\s*:\s*"AG-DUBAI"/);
+  const damageSummary = await (await fetch(`${base}/api/containers/damage-summary`)).json();
+  const ownerDamage = damageSummary.by_owner.find((o) => o.owner_code === 'OWN-VEN-EMIR');
+  assert.ok(ownerDamage?.records >= 2, 'damage summary missing owner records');
+  assert.ok(ownerDamage?.revenue_collected_by_owner >= 150, 'damage summary missing owner-collected revenue');
+  const agentDamage = damageSummary.by_agent.find((a) => a.agent_code === 'AG-DUBAI');
+  assert.ok(agentDamage?.recovered_from_agent >= 150, 'damage summary missing agent recovery');
+  const damageTabText = await page.locator('#view-containers').innerText();
+  assert.match(damageTabText, /Cost & revenue by owner/i);
+  assert.match(damageTabText, /Cost & revenue by agent/i);
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-damage.png') });
+  log('damage & repair: company cost/revenue posted to Job ID, agent-paid damage charged to owner');
+
+  // ---------------------------------------------------------------- AI copilot NVOCC skills
+  const skill = async (text) => {
+    const r = await fetch(`${base}/api/ai/draft`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    const body = await r.text();
+    assert.equal(r.status, 200, `copilot skill failed for "${text}": ${body}`);
+    return JSON.parse(body);
+  };
+  const sStatus = await skill(`status of SMCU${stamp}`);
+  assert.equal(sStatus.skill, 'nvocc_container_status');
+  assert.equal(sStatus.container.container_no, `SMCU${stamp}`);
+  const sTariff = await skill(`detention tariff for SMCU${stamp} at JEA from 2026-03-02 to 2026-03-04`);
+  assert.equal(sTariff.skill, 'nvocc_container_tariff');
+  assert.equal(sTariff.preview.port_code, 'JEA');
+  assert.match(sTariff.message, /180/);
+  const sStock = await skill('agent stock');
+  assert.equal(sStock.skill, 'nvocc_agent_stock');
+  const sOwner = await skill('owner statement VEN-MSC');
+  assert.equal(sOwner.skill, 'nvocc_owner_statement');
+  assert.equal(sOwner.statement.owner.owner_code, 'OWN-VEN-MSC');
+  const sHbl = await skill('HBL SHP-3007');
+  assert.equal(sHbl.skill, 'nvocc_job_house_bill');
+  assert.equal(sHbl.shipment.job_no, 'SHP-3007');
+  const sDamage = await skill(`damage report SMCU${stamp}`);
+  assert.equal(sDamage.skill, 'nvocc_damage_repair');
+  assert.ok(sDamage.records.length >= 2, 'copilot damage skill missing records');
+  log('AI copilot NVOCC skills: container status, tariff preview, agent stock, owner statement, HBL job and damage register');
+
   await page.locator('[data-cntrtab="containers"]').click();
   await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/containers.png') });
   await page.locator('[data-cntrtab="movements"]').click();
+  const movementsText = await page.locator('#view-containers').innerText();
+  assert.match(movementsText, /Partner change history/i);
+  assert.match(movementsText, /AG-DUBAI/);
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-movements.png') });
   await openForm('cntrMove');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/container-form.png') });
   await closeModal();
@@ -409,7 +585,7 @@ try {
   await openForm('opTradeDoc');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/trade-document-form.png') });
   await closeModal();
-  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-form.png, container-owners.png and container-reports.png');
+  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-movements.png, container-form.png, container-owners.png, container-reports.png, container-det.png and container-damage.png');
 
   const health = await (await fetch(`${base}/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);

@@ -5,6 +5,7 @@ import { createPostedVoucher, createDraftVoucher, reverseVoucher, submitVoucher,
 import { getOffice, getPartner, getShipment, idempotent } from '../core/masters.mjs';
 import { checkCredit, assertCreditOk, computeCreditExposure } from '../core/credit.mjs';
 import { emitEvent } from './events.mjs';
+import { attachContainerToJob, parseContainerNumbers, postMovement } from './containers.mjs';
 
 // ---------------------------------------------------------------- QUOTES
 export async function createQuote(tx, p, user) {
@@ -80,6 +81,29 @@ export async function addShipmentCharge(tx, shipmentIdOrJob, c, user) {
 }
 
 /** Booking with the Credit Control Gate. */
+/**
+ * Auto-register every container referenced on the job (booking container field + shipment master)
+ * into the container register, owner register and partner history. Safe to call repeatedly.
+ */
+async function registerJobContainers(tx, shipment, p, user) {
+  const nos = parseContainerNumbers(p?.container_no, shipment?.container_no);
+  const out = [];
+  for (const no of nos) {
+    const r = await attachContainerToJob(tx, {
+      container_no: no,
+      container_type: p?.container_type || shipment?.container_type || null,
+      shipment_id: shipment.id,
+      office_id: shipment.office_id,
+      owner_partner_id: p?.owner_partner_id || p?.carrier_id || null,
+      current_agent_id: p?.current_agent_id || p?.agent_id || null,
+      free_until: p?.free_until || null,
+      notes: p?.notes || null,
+    }, user);
+    out.push({ id: r.container.id, container_no: r.container.container_no, status: r.container.status, created: r.created });
+  }
+  return out;
+}
+
 export async function createBooking(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id);
   const customer = await getPartner(tx, s.customer_id);
@@ -100,8 +124,9 @@ export async function createBooking(tx, p, user) {
     [p.booking_no || `BK-${String(Number(n) + 1).padStart(5, '0')}`, s.id, p.carrier_id || null, p.booking_date || today(), p.mbl_no || s.mbl_no, p.container_no || s.container_no, p.goods_desc || null, p.gross_weight || null, p.volume_cbm || null, json(exposure)]
   );
   if (p.mbl_no || p.container_no) await tx.run(`UPDATE shipments SET mbl_no=COALESCE($2, mbl_no), container_no=COALESCE($3, container_no), updated_at=now() WHERE id=$1`, [s.id, p.mbl_no || null, p.container_no || null]);
+  const containers = await registerJobContainers(tx, { ...s, container_no: p.container_no || s.container_no, container_type: p.container_type || s.container_type }, p, user);
   await emitEvent(tx, { event_type: 'BOOKING', shipment_id: s.id, office_id: s.office_id, payload: { booking_no: b.booking_no }, user });
-  return { booking: b, credit: exposure };
+  return { booking: b, credit: exposure, containers };
 }
 
 /**
@@ -221,6 +246,10 @@ export async function createFreightBooking(tx, p, user) {
     booking_date: bookingDate,
     mbl_no: p.mbl_no || null,
     container_no: mode === 'SEA' ? p.container_no || null : null,
+    container_type: mode === 'SEA' ? p.container_type || null : null,
+    owner_partner_id: p.owner_partner_id || carrierId || null,
+    current_agent_id: p.agent_id || p.current_agent_id || null,
+    free_until: p.free_until || null,
     goods_desc: p.cargo_desc || null,
     gross_weight: p.gross_weight || null,
     volume_cbm: p.volume_cbm || null,
@@ -234,6 +263,7 @@ export async function createFreightBooking(tx, p, user) {
     details,
     credit: booked.credit,
     wm_receipt: wmReceiptRow ? { id: wmReceiptRow.id, receipt_no: wmReceiptRow.receipt_no } : null,
+    containers: booked.containers || [],
     charges: charges.map((c) => ({ id: c.id, charge_code: c.charge_code, layer: c.layer, amount: c.amount, status: c.status })),
   };
 }
@@ -642,10 +672,25 @@ export async function postContainerOperation(tx, p, user) {
     source_type: 'MANUAL',
   }, user);
   await tx.run(`UPDATE wh_operations SET billed=TRUE WHERE id=$1`, [op.id]);
+  // Register the job's containers and log the stuffing/destuffing movement on each one.
+  const registered = await registerJobContainers(tx, s, p, user);
+  const linked = await tx.q(`SELECT id, container_no, status FROM cntr_containers WHERE shipment_id=$1 ORDER BY id`, [s.id]);
+  const movementType = opType === 'STUFFING' ? 'LOADING' : 'DISCHARGE';
+  const movements = [];
+  for (const c of linked) {
+    const mv = await postMovement(tx, {
+      container_id: c.id, movement_type: movementType, move_date: executedAt,
+      from_office_id: s.office_id, to_office_id: s.office_id, shipment_id: s.id,
+      reference_no: `OP-${op.id}`, notes: `${opType} operation ${op.id} · ${containers} container(s)`,
+    }, user);
+    movements.push({ id: mv.movement.id, container_no: c.container_no, movement_type: movementType, status: mv.container.status });
+  }
   return {
     operation: op,
     charge: { id: charge.id, charge_code: charge.charge_code, amount: charge.amount, status: charge.status },
     total: fmt(total),
+    containers: registered,
+    movements,
   };
 }
 
@@ -674,10 +719,12 @@ export async function updateShippingDocuments(tx, p, user) {
      p.container_no || null, p.etd || null, p.eta || null, p.incoterm || null]
   );
   const updated = await getShipment(tx, s.id);
+  const containers = await registerJobContainers(tx, updated, { container_no: p.container_no || null, container_type: p.container_type || null }, user);
   return {
     shipment_id: s.id,
     job_no: s.job_no,
     documents: Object.fromEntries(fields.map((f) => [f, updated[f] ?? null])),
+    containers,
   };
 }
 

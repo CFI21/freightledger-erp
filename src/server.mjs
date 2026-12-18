@@ -26,12 +26,20 @@ import {
 import {
   listContainers, registerContainer, listDepots, createDepot,
   listMovements, postMovement, listTasks, createTask, setTaskStatus, branchSummary,
-  agentStockReport, movementStatusReport,
+  agentStockReport, movementStatusReport, listPartnerHistory, listOwnerContainers,
+  attachContainerToJob, backfillContainerRegisters,
 } from './services/containers.mjs';
 import {
   listOwners, registerOwner, listOwnerCharges, createOwnerCharge,
   settleOwnerCharges, returnToOwnerStock, ownerStatement,
 } from './services/container_owners.mjs';
+import {
+  listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
+  previewContainerTariff, applyDetentionDemurrageTariff, listApplications,
+} from './services/detention_demurrage.mjs';
+import {
+  listDamageRepairs, createDamageRepair, postDamageRepair, damageSummaryReport,
+} from './services/container_damage.mjs';
 import { emitEvent, invoiceShipment, getJobCosting } from './services/events.mjs';
 import { previewSettlement, postSettlement, applyAdvance } from './services/settlement.mjs';
 import {
@@ -60,6 +68,14 @@ try {
   await db.tx(async (tx) => { await seedAll(tx, { verbose: false }); });
 } catch (e) {
   console.warn('[seed] skipped:', e.message);
+}
+
+// Auto-register any container referenced on a booked job that is not yet in the container register.
+try {
+  const added = await db.tx(async (tx) => backfillContainerRegisters(tx, { id: 1, username: 'admin', role: 'ADMIN' }));
+  if (added.length) console.log(`[containers] auto-registered ${added.length} container(s) from job bookings`);
+} catch (e) {
+  console.warn('[containers] backfill skipped:', e.message);
 }
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'warn' }, bodyLimit: 30 * 1024 * 1024 });
@@ -185,6 +201,7 @@ GET('/api/shipments/:id', async (tx, b, q) => {
     milestones: await tx.q('SELECT * FROM shipment_milestones WHERE shipment_id=$1 ORDER BY occurred_at, id', [s.id]),
     events: await tx.q('SELECT * FROM shipment_events WHERE shipment_id=$1 ORDER BY id DESC LIMIT 50', [s.id]),
     bookings: await tx.q('SELECT * FROM bookings WHERE shipment_id=$1 ORDER BY id', [s.id]),
+    containers: await listContainers(tx, { job_no: s.job_no, limit: 100 }),
     vouchers: await tx.q(`SELECT id, voucher_no, voucher_type, status, currency, description, posted_at FROM journal_vouchers WHERE shipment_id=$1 ORDER BY id`, [s.id]),
     open_items: await tx.q(`SELECT * FROM open_items WHERE shipment_id=$1 ORDER BY id`, [s.id]),
   };
@@ -320,6 +337,27 @@ POST('/api/containers/owner-stock-return', async (tx, b, q, user) => returnToOwn
 GET('/api/containers/owner-statement', async (tx, b, q) => ownerStatement(tx, q));
 GET('/api/containers/agent-stock', async (tx) => ({ agents: await agentStockReport(tx) }));
 GET('/api/containers/movement-status', async (tx) => ({ containers: await movementStatusReport(tx) }));
+GET('/api/containers/partner-history', async (tx, b, q) => ({ history: await listPartnerHistory(tx, q) }));
+GET('/api/containers/owner-containers', async (tx, b, q) => ({ containers: await listOwnerContainers(tx, q) }));
+POST('/api/containers/attach', async (tx, b, q, user) => attachContainerToJob(tx, b, user));
+POST('/api/containers/backfill', async (tx, b, q, user) => ({ registered: await backfillContainerRegisters(tx, user) }));
+
+// ---------------------------------------------------------------- DAMAGE & REPAIR
+GET('/api/containers/damage-repairs', async (tx, b, q) => ({ records: await listDamageRepairs(tx, q) }));
+POST('/api/containers/damage-repairs', async (tx, b, q, user) => createDamageRepair(tx, b, user));
+POST('/api/containers/damage-repairs/:id/post', async (tx, b, q, user) => postDamageRepair(tx, q.id, b, user));
+GET('/api/containers/damage-summary', async (tx) => damageSummaryReport(tx));
+
+// ---------------------------------------------------------------- DEMURRAGE / DETENTION SLABS
+GET('/api/containers/det-slabs', async (tx, b, q) => ({
+  slabs: await listSlabs(tx, q), locations: await listSlabLocations(tx),
+}));
+POST('/api/containers/det-slabs', async (tx, b, q) => createSlab(tx, b));
+POST('/api/containers/det-quote', async (tx, b, q) => quoteDetentionDemurrage(tx, b));
+POST('/api/containers/det-owner-charge', async (tx, b, q, user) => postOwnerDetentionDemurrage(tx, b, user));
+POST('/api/containers/det-preview', async (tx, b, q) => previewContainerTariff(tx, b));
+POST('/api/containers/det-apply', async (tx, b, q, user) => applyDetentionDemurrageTariff(tx, b, user));
+GET('/api/containers/det-applications', async (tx, b, q) => ({ applications: await listApplications(tx, q) }));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS
 POST('/api/wms/receipts', async (tx, b, q, user) => wmsReceipt(tx, b, user));
