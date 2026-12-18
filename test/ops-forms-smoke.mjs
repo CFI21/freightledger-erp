@@ -180,6 +180,75 @@ try {
   }
   log('trade documents: all 4 types issued against one Job ID');
 
+  // ---------------------------------------------------------------- container management
+  await page.keyboard.press('9');
+  await page.locator('#view-containers').waitFor({ state: 'visible' });
+  assert.equal(await page.locator('[data-cntrtab]').count(), 5);
+  log('Container Management view opened via keyboard shortcut 9');
+
+  await page.locator('[data-cntrtab="depots"]').click();
+  await openForm('cntrDepot');
+  await fill({ office_id: 2, code: `CY-${stamp}`, name: `Smoke Depot ${stamp}`, address: 'Jebel Ali Free Zone', contact: 'depot@smoke.test' });
+  const depotResult = await submitForm('create depot');
+  assert.match(depotResult, new RegExp(`"code"\\s*:\\s*"CY-${stamp}"`));
+  const depotId = (await (await fetch(`${base}/api/containers/depots`)).json()).depots[0].id;
+
+  await page.locator('[data-cntrtab="containers"]').click();
+  await openForm('cntrNew');
+  await fill({
+    container_no: `SMCU${stamp}`, container_type: '40HC', owner_type: 'LEASED', status: 'AT_DEPOT',
+    current_office_id: 1, current_depot_id: depotId, current_agent_id: 11, shipment_id: sid,
+    last_location: 'Jebel Ali CY', seal_no: `SL-${stamp}`, free_until: '2026-03-01', notes: `Smoke ${stamp}`,
+  });
+  const cntrRegisterResult = await submitForm('register container');
+  assert.match(cntrRegisterResult, new RegExp(`"container_no"\\s*:\\s*"SMCU${stamp}"`));
+  const containerId = (await (await fetch(`${base}/api/containers`)).json()).containers[0].id;
+
+  await page.locator('[data-cntrtab="movements"]').click();
+  await openForm('cntrMove');
+  await fill({
+    container_id: containerId, movement_type: 'GATE_OUT', move_date: '2026-02-17',
+    from_office_id: 1, to_office_id: 2, from_depot_id: depotId, to_depot_id: '',
+    from_agent_id: '', to_agent_id: 11, shipment_id: sid, reference_no: `DO-${stamp}`,
+    seal_no: `SL-${stamp}`, charge_code: 'THC', fee_amount: 60, last_location: 'Gated to agent',
+  });
+  const movementResult = await submitForm('gate-out movement');
+  assert.match(movementResult, /"status"\s*:\s*"GATED_OUT"/);
+  assert.match(movementResult, /"charge_code"\s*:\s*"THC"/);
+
+  await page.locator('[data-cntrtab="tasks"]').click();
+  await openForm('cntrTask');
+  await fill({
+    container_id: containerId, office_id: 2, agent_id: 11, task_type: 'DELIVERY', status: 'ASSIGNED',
+    due_date: '2026-02-22', shipment_id: sid, reference_no: `TASK-${stamp}`,
+    charge_code: 'TRK', fee_amount: 45, notes: `Smoke task ${stamp}`,
+  });
+  const taskResult = await submitForm('assign agent task');
+  assert.match(taskResult, /"task_no"\s*:\s*"CT-/);
+
+  await page.locator('.taskAct[data-status="DONE"]').first().click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  const completeResult = await submitForm('complete agent task');
+  assert.match(completeResult, /"status"\s*:\s*"DONE"/);
+  assert.match(completeResult, /"charge_code"\s*:\s*"TRK"/);
+
+  await page.locator('[data-cntrtab="branches"]').click();
+  const branchText = await page.locator('#view-containers').innerText();
+  assert.match(branchText, /Branch summary|Movements in|Tasks open/i);
+  const branches = await (await fetch(`${base}/api/containers/branch-summary`)).json();
+  assert.ok(branches.branches.find((b) => b.code === 'JEA')?.containers >= 1, 'JEA branch container count missing');
+  assert.ok(branches.branches.find((b) => b.code === 'JEA')?.tasks_done >= 1, 'JEA completed task missing');
+  assert.ok(branches.branches.find((b) => b.code === 'HQ')?.movements_out >= 1, 'HQ movement-out count missing');
+  log('container management: depot, container, movement and agent task posted per branch');
+
+  await page.locator('[data-cntrtab="containers"]').click();
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/containers.png') });
+  await page.locator('[data-cntrtab="movements"]').click();
+  await openForm('cntrMove');
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/container-form.png') });
+  await closeModal();
+  await page.keyboard.press('8');
+
   // ---------------------------------------------------------------- quote lifecycle
   await page.locator('[data-optab="quotes"]').click();
   await openForm('opCreateQuote');
@@ -279,7 +348,7 @@ try {
   await openForm('opTradeDoc');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/trade-document-form.png') });
   await closeModal();
-  log('saved preview/operations.png, operations-form.png, logistics.png and trade-document-form.png');
+  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png and container-form.png');
 
   const health = await (await fetch(`${base}/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);

@@ -14,6 +14,7 @@ const state = {
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
+  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
@@ -121,6 +122,11 @@ async function refresh() {
     get('/api/bookings?limit=50').then((d) => state.bookings = d.bookings).catch(() => { state.bookings = []; }),
     get('/api/logistics/container-operations?limit=50').then((d) => state.containerOps = d.operations).catch(() => { state.containerOps = []; }),
     get('/api/logistics/trade-documents?limit=50').then((d) => state.tradeDocs = d.documents).catch(() => { state.tradeDocs = []; }),
+    get('/api/containers?limit=100').then((d) => state.cntrContainers = d.containers).catch(() => { state.cntrContainers = []; }),
+    get('/api/containers/movements?limit=100').then((d) => state.cntrMovements = d.movements).catch(() => { state.cntrMovements = []; }),
+    get('/api/containers/depots?limit=100').then((d) => state.cntrDepots = d.depots).catch(() => { state.cntrDepots = []; }),
+    get('/api/containers/tasks?limit=100').then((d) => state.cntrTasks = d.tasks).catch(() => { state.cntrTasks = []; }),
+    get('/api/containers/branch-summary').then((d) => state.cntrBranches = d.branches).catch(() => { state.cntrBranches = []; }),
   ];
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
@@ -145,7 +151,8 @@ $('#userFilter').onchange = (e) => { state.user = e.target.value; toast(`Acting 
 
 function render() {
   ({ dashboard: renderDashboard, shipments: renderShipments, voucher: renderVoucher, settlement: renderSettlement,
-     bank: renderBank, reports: renderReports, governance: renderGovernance, operations: renderOperations }[state.view] || (() => {}))();
+     bank: renderBank, reports: renderReports, governance: renderGovernance, operations: renderOperations,
+     containers: renderContainers }[state.view] || (() => {}))();
 }
 
 // ---------------------------------------------------------------- DASHBOARD
@@ -973,6 +980,134 @@ function renderOperations() {
   }
 }
 
+// ---------------------------------------------------------------- CONTAINER MANAGEMENT
+const cntrOpts = () => state.cntrContainers.map((c) => [c.id, `${c.container_no} · ${c.status}`]);
+const cntrDepotOpts = () => [['', '— none —'], ...state.cntrDepots.map((d) => [d.id, `${d.code} · ${d.name}`])];
+const cntrAgentOpts = () => [['', '— none —'], ...state.meta.partners.filter((p) => p.partner_type !== 'CUSTOMER').map((p) => [p.id, `${p.code} — ${p.name}`])];
+const cntrChargeOpts = () => [['', '— none —'], ...state.meta.charge_codes.map((c) => [c.code, `${c.code} — ${c.description}`])];
+const shipmentWithNone = () => [['', '— unlinked —'], ...shipmentOpts()];
+
+function renderContainers() {
+  const tabs = [
+    ['containers', 'Containers'], ['movements', 'Movements'], ['depots', 'Depots'],
+    ['tasks', 'Agent tasks'], ['branches', 'Branch summary'],
+  ];
+  const t = state.containerTab;
+  let body = '';
+  if (t === 'containers') {
+    body = `<div class="grid ops">
+      ${opCard('cntrNew', 'Register container', 'Master record with type, owner, status, branch, depot, agent and Job ID.', 'Register container')}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Container register</h3><div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Branch</th><th>Depot</th><th>Agent</th><th>Job</th><th>Last location</th><th>Free until</th></tr></thead><tbody>
+      ${state.cntrContainers.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status.replace(/_/g, ' '))}</span></td><td>${esc(c.office_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.last_location || '—')}</td><td>${esc(c.free_until ? String(c.free_until).slice(0, 10) : '—')}</td></tr>`).join('') || '<tr><td colspan="9">No containers registered yet</td></tr>'}</tbody></table></div></div>`;
+  } else if (t === 'movements') {
+    body = `<div class="grid ops">
+      ${opCard('cntrMove', 'Post movement', 'Gate in/out, loading, discharge, transfer, depot, agent handover, empty return and customs events.', 'Post movement')}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Movement ledger</h3><div class="scroll"><table><thead><tr><th>Date</th><th>Container</th><th>Type</th><th>Branch flow</th><th>Depot flow</th><th>Agent flow</th><th>Job</th><th class="num">Fee</th><th>Reference</th></tr></thead><tbody>
+      ${state.cntrMovements.map((m) => `<tr><td>${esc(String(m.move_date).slice(0, 16).replace('T', ' '))}</td><td><b>${esc(m.container_no)}</b></td><td>${esc(m.movement_type.replace(/_/g, ' '))}</td><td>${esc(m.from_office_code || '—')} → ${esc(m.to_office_code || '—')}</td><td>${esc(m.from_depot_code || '—')} → ${esc(m.to_depot_code || '—')}</td><td>${esc(m.from_agent_code || '—')} → ${esc(m.to_agent_code || '—')}</td><td>${esc(m.job_no || '—')}</td><td class="num">${esc(money(m.fee_amount))}</td><td>${esc(m.reference_no || '—')}</td></tr>`).join('') || '<tr><td colspan="9">No movements posted yet</td></tr>'}</tbody></table></div></div>`;
+  } else if (t === 'depots') {
+    body = `<div class="grid ops">
+      ${opCard('cntrDepot', 'Add depot', 'Register a CY/CFS depot under a branch with contact details.', 'Add depot')}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Depot network</h3><div class="scroll"><table><thead><tr><th>Code</th><th>Name</th><th>Branch</th><th>Address</th><th>Contact</th><th>Active</th></tr></thead><tbody>
+      ${state.cntrDepots.map((d) => `<tr><td><b>${esc(d.code)}</b></td><td>${esc(d.name)}</td><td>${esc(d.office_code)}</td><td>${esc(d.address || '—')}</td><td>${esc(d.contact || '—')}</td><td>${d.active ? '✓' : '—'}</td></tr>`).join('') || '<tr><td colspan="6">No depots registered yet</td></tr>'}</tbody></table></div></div>`;
+  } else if (t === 'tasks') {
+    body = `<div class="grid ops">
+      ${opCard('cntrTask', 'Assign agent task', 'Pickup, delivery, stuffing, customs, empty return, inspection and more — per branch and agent.', 'Assign task')}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Agent task board</h3><div class="scroll"><table><thead><tr><th>Task</th><th>Container</th><th>Job</th><th>Branch</th><th>Agent</th><th>Type</th><th>Status</th><th>Due</th><th class="num">Fee</th><th>Actions</th></tr></thead><tbody>
+      ${state.cntrTasks.map((x) => `<tr>
+        <td><b>${esc(x.task_no)}</b></td><td>${esc(x.container_no)}</td><td>${esc(x.job_no || '—')}</td><td>${esc(x.office_code || '—')}</td><td>${esc(x.agent_code || '—')}</td><td>${esc(x.task_type.replace(/_/g, ' '))}</td>
+        <td><span class="pill ${esc(x.status.toLowerCase())}">${esc(x.status.replace(/_/g, ' '))}</span></td><td>${esc(x.due_date || '—')}</td><td class="num">${esc(money(x.fee_amount))}</td>
+        <td class="actions">${x.status === 'DONE' || x.status === 'CANCELLED' ? '—' : `<button class="btn quiet taskAct" data-id="${x.id}" data-status="IN_PROGRESS">Start</button><button class="btn taskAct" data-id="${x.id}" data-status="DONE">Complete</button>`}</td></tr>`).join('') || '<tr><td colspan="10">No agent tasks assigned yet</td></tr>'}</tbody></table></div></div>`;
+  } else {
+    body = `<div class="card"><h3>Movements and tasks by branch</h3><div class="scroll"><table><thead><tr><th>Branch</th><th class="num">Containers</th><th class="num">Movements in</th><th class="num">Movements out</th><th class="num">Depots</th><th class="num">Tasks open</th><th class="num">Tasks done</th><th>Container status</th></tr></thead><tbody>
+      ${state.cntrBranches.map((b) => `<tr><td><b>${esc(b.code)}</b> ${esc(b.name)}</td><td class="num">${b.containers}</td><td class="num">${b.movements_in}</td><td class="num">${b.movements_out}</td><td class="num">${b.depots}</td><td class="num">${b.tasks_open}</td><td class="num">${b.tasks_done}</td><td>${esc(Object.entries(b.container_status).map(([k, v]) => `${k.replace(/_/g, ' ')} ${v}`).join(' · ') || '—')}</td></tr>`).join('') || '<tr><td colspan="8">No branch data</td></tr>'}</tbody></table></div></div>`;
+  }
+  $('#view-containers').innerHTML = `
+    <div class="page-head"><div><h1>Container Management</h1><p>Depot network, container movements and agent tasks — consolidated per branch and posted to the Job ID</p></div></div>
+    <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${t === k ? 'active' : ''}" data-cntrtab="${k}">${esc(l)}</button>`).join('')}</div>
+    ${body}`;
+  $$('[data-cntrtab]').forEach((b) => b.onclick = () => { state.containerTab = b.dataset.cntrtab; renderContainers(); });
+  const bind = (id, fn) => { const el = $(`#${id}`); if (el) el.onclick = fn; };
+
+  if (t === 'containers') bind('cntrNew', () => formModal('Register container', [
+    { id: 'container_no', label: 'Container no', placeholder: 'MSCU1234567' },
+    { id: 'container_type', label: 'Type', type: 'select', options: [['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['45HC', '45HC'], ['20RF', '20RF'], ['40RF', '40RF'], ['LCL', 'LCL'], ['OTHER', 'OTHER']] },
+    { id: 'owner_type', label: 'Owner', type: 'select', options: [['LEASED', 'Leased'], ['OWNED', 'Owned'], ['CUSTOMER', 'Customer']] },
+    { id: 'owner_partner_id', label: 'Owner partner', type: 'select', options: [['', '— none —'], ...state.meta.partners.map((p) => [p.id, `${p.code} — ${p.name}`])] },
+    { id: 'status', label: 'Status', type: 'select', options: ['AVAILABLE', 'AT_DEPOT', 'GATED_OUT', 'IN_TRANSIT', 'AT_CUSTOMS', 'AT_FACILITY', 'EMPTY_RETURNED', 'HOLD', 'DAMAGED', 'RETIRED'].map((v) => [v, v.replace(/_/g, ' ')]) },
+    { id: 'current_office_id', label: 'Branch', type: 'select', options: officeOpts() },
+    { id: 'current_depot_id', label: 'Depot', type: 'select', options: cntrDepotOpts() },
+    { id: 'current_agent_id', label: 'Agent / holder', type: 'select', options: cntrAgentOpts() },
+    { id: 'shipment_id', label: 'Job', type: 'select', options: shipmentWithNone() },
+    { id: 'last_location', label: 'Last location' },
+    { id: 'seal_no', label: 'Seal no' },
+    { id: 'free_until', label: 'Free until', type: 'date' },
+    { id: 'notes', label: 'Notes', type: 'textarea' },
+  ], (b) => post('/api/containers', b), 'Register container'));
+
+  if (t === 'movements') bind('cntrMove', () => formModal('Post container movement', [
+    { id: 'container_id', label: 'Container', type: 'select', options: cntrOpts() },
+    { id: 'movement_type', label: 'Movement', type: 'select', options: ['GATE_IN', 'GATE_OUT', 'LOADING', 'DISCHARGE', 'TRANSFER', 'DEPOT_IN', 'DEPOT_OUT', 'AGENT_HANDOVER', 'EMPTY_RETURN', 'CUSTOMS_HOLD', 'RELEASE', 'INSPECTION'].map((v) => [v, v.replace(/_/g, ' ')]) },
+    { id: 'move_date', label: 'Date', type: 'date', value: TODAY() },
+    { id: 'from_office_id', label: 'From branch', type: 'select', options: [['', '— none —'], ...officeOpts()] },
+    { id: 'to_office_id', label: 'To branch', type: 'select', options: [['', '— none —'], ...officeOpts()] },
+    { id: 'from_depot_id', label: 'From depot', type: 'select', options: cntrDepotOpts() },
+    { id: 'to_depot_id', label: 'To depot', type: 'select', options: cntrDepotOpts() },
+    { id: 'from_agent_id', label: 'From agent', type: 'select', options: cntrAgentOpts() },
+    { id: 'to_agent_id', label: 'To agent', type: 'select', options: cntrAgentOpts() },
+    { id: 'shipment_id', label: 'Job', type: 'select', options: shipmentWithNone() },
+    { id: 'reference_no', label: 'Reference / DO / BL' },
+    { id: 'seal_no', label: 'Seal no' },
+    { id: 'charge_code', label: 'Charge code', type: 'select', options: cntrChargeOpts() },
+    { id: 'fee_amount', label: 'Fee (job currency)', type: 'number', value: 0 },
+    { id: 'last_location', label: 'Last location' },
+    { id: 'notes', label: 'Notes', type: 'textarea' },
+  ], (b) => post('/api/containers/movements', b), 'Post movement'));
+
+  if (t === 'depots') bind('cntrDepot', () => formModal('Add depot', [
+    { id: 'office_id', label: 'Branch', type: 'select', options: officeOpts() },
+    { id: 'code', label: 'Depot code', placeholder: 'JEA-CY1' },
+    { id: 'name', label: 'Depot name' },
+    { id: 'address', label: 'Address' },
+    { id: 'contact', label: 'Contact' },
+    { id: 'active', label: 'Active', type: 'checkbox', value: true },
+  ], (b) => post('/api/containers/depots', b), 'Add depot'));
+
+  if (t === 'tasks') {
+    bind('cntrTask', () => formModal('Assign agent task', [
+      { id: 'container_id', label: 'Container', type: 'select', options: cntrOpts() },
+      { id: 'office_id', label: 'Branch', type: 'select', options: officeOpts() },
+      { id: 'agent_id', label: 'Agent', type: 'select', options: cntrAgentOpts().filter(([v]) => v !== '') },
+      { id: 'task_type', label: 'Task', type: 'select', options: ['PICKUP', 'DELIVERY', 'STUFFING', 'DESTUFFING', 'CUSTOMS_CLEARANCE', 'EMPTY_RETURN', 'INSPECTION', 'REPAIR', 'DOCUMENTATION'].map((v) => [v, v.replace(/_/g, ' ')]) },
+      { id: 'status', label: 'Status', type: 'select', options: [['OPEN', 'Open'], ['ASSIGNED', 'Assigned'], ['IN_PROGRESS', 'In progress']] },
+      { id: 'due_date', label: 'Due date', type: 'date' },
+      { id: 'shipment_id', label: 'Job', type: 'select', options: shipmentWithNone() },
+      { id: 'reference_no', label: 'Reference' },
+      { id: 'charge_code', label: 'Charge code', type: 'select', options: cntrChargeOpts() },
+      { id: 'fee_amount', label: 'Fee if completed', type: 'number', value: 0 },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+    ], (b) => post('/api/containers/tasks', b), 'Assign task'));
+
+    $$('.taskAct').forEach((b) => b.onclick = async () => {
+      const id = b.dataset.id, status = b.dataset.status;
+      if (status === 'DONE') {
+        const task = state.cntrTasks.find((x) => x.id === Number(id)) || {};
+        formModal(`Complete task ${task.task_no || ''}`, [
+          { id: 'fee_amount', label: 'Fee (job currency)', type: 'number', value: task.fee_amount || 0 },
+          { id: 'charge_code', label: 'Charge code', type: 'select', options: cntrChargeOpts(), value: task.charge_code || 'OPT' },
+          { id: 'notes', label: 'Completion notes', type: 'textarea', value: task.notes || '' },
+        ], (body) => post(`/api/containers/tasks/${id}/status`, { ...body, status: 'DONE' }), 'Complete task');
+        return;
+      }
+      try { const r = await post(`/api/containers/tasks/${id}/status`, { status }); resultModal('Task updated', r); await refresh(); }
+      catch (e) { toast(e.message, 'error'); }
+    });
+  }
+}
+
 // ---------------------------------------------------------------- COMMAND BAR / KEYS
 async function runCommand() {
   const input = $('#cmd'), status = $('#cmd-status'), text = input.value.trim();
@@ -1006,7 +1141,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { closeModal(); document.activeElement?.blur?.(); return; }
   if (typing || !$('#modal').classList.contains('hidden')) return;
   if (e.key === '/') { e.preventDefault(); $('#cmd').focus(); return; }
-  if (/^[1-8]$/.test(e.key)) { setView(['dashboard', 'shipments', 'voucher', 'settlement', 'bank', 'reports', 'governance', 'operations'][Number(e.key) - 1]); return; }
+  if (/^[1-9]$/.test(e.key)) { setView(['dashboard', 'shipments', 'voucher', 'settlement', 'bank', 'reports', 'governance', 'operations', 'containers'][Number(e.key) - 1]); return; }
   if (e.key.toLowerCase() === 'r') { refresh(); return; }
   if (state.view === 'shipments' && (e.key === 'j' || e.key === 'k')) {
     e.preventDefault();

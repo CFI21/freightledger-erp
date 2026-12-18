@@ -23,6 +23,10 @@ import {
   postLogisticsMilestone, postContainerOperation, updateShippingDocuments,
   createTradeDocument, listTradeDocuments,
 } from './services/ops.mjs';
+import {
+  listContainers, registerContainer, listDepots, createDepot,
+  listMovements, postMovement, listTasks, createTask, setTaskStatus, branchSummary,
+} from './services/containers.mjs';
 import { emitEvent, invoiceShipment, getJobCosting } from './services/events.mjs';
 import { previewSettlement, postSettlement, applyAdvance } from './services/settlement.mjs';
 import {
@@ -288,6 +292,18 @@ POST('/api/logistics/trade-documents', async (tx, b, q, user) => createTradeDocu
 GET('/api/logistics/trade-documents', async (tx, b, q) => ({
   documents: await listTradeDocuments(tx, num(q.limit, 100)),
 }));
+
+// ---------------------------------------------------------------- CONTAINER MANAGEMENT
+POST('/api/containers/depots', async (tx, b, q, user) => createDepot(tx, b, user));
+GET('/api/containers/depots', async (tx, b, q) => ({ depots: await listDepots(tx, q) }));
+POST('/api/containers', async (tx, b, q, user) => registerContainer(tx, b, user));
+GET('/api/containers', async (tx, b, q) => ({ containers: await listContainers(tx, q) }));
+POST('/api/containers/movements', async (tx, b, q, user) => postMovement(tx, b, user));
+GET('/api/containers/movements', async (tx, b, q) => ({ movements: await listMovements(tx, q) }));
+POST('/api/containers/tasks', async (tx, b, q, user) => createTask(tx, b, user));
+GET('/api/containers/tasks', async (tx, b, q) => ({ tasks: await listTasks(tx, q) }));
+POST('/api/containers/tasks/:id/status', async (tx, b, q, user) => setTaskStatus(tx, q.id, b, user));
+GET('/api/containers/branch-summary', async (tx) => ({ branches: await branchSummary(tx) }));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS
 POST('/api/wms/receipts', async (tx, b, q, user) => wmsReceipt(tx, b, user));

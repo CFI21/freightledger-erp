@@ -1,0 +1,310 @@
+// Container management: depot network, container master, movement ledger and agent tasks.
+// Every movement/task can push a billable charge to the same Job ID used by the GL spine.
+import { dec, fmt } from '../core/dec.mjs';
+import { fail } from '../core/db.mjs';
+import { getOffice, getPartner, getShipment } from '../core/masters.mjs';
+import { addShipmentCharge } from './ops.mjs';
+
+const CONTAINER_TYPES = ['20GP', '40GP', '40HC', '45HC', '20RF', '40RF', 'LCL', 'OTHER'];
+const CONTAINER_STATUSES = ['AVAILABLE', 'AT_DEPOT', 'GATED_OUT', 'IN_TRANSIT', 'AT_CUSTOMS', 'AT_FACILITY', 'EMPTY_RETURNED', 'HOLD', 'DAMAGED', 'RETIRED'];
+const MOVEMENT_TYPES = ['GATE_IN', 'GATE_OUT', 'LOADING', 'DISCHARGE', 'TRANSFER', 'DEPOT_IN', 'DEPOT_OUT', 'AGENT_HANDOVER', 'EMPTY_RETURN', 'CUSTOMS_HOLD', 'RELEASE', 'INSPECTION'];
+const MOVEMENT_STATUS = {
+  GATE_IN: 'AT_DEPOT', DEPOT_IN: 'AT_DEPOT', GATE_OUT: 'GATED_OUT', DEPOT_OUT: 'GATED_OUT',
+  LOADING: 'IN_TRANSIT', TRANSFER: 'IN_TRANSIT', AGENT_HANDOVER: 'IN_TRANSIT',
+  DISCHARGE: 'AT_FACILITY', EMPTY_RETURN: 'EMPTY_RETURNED', CUSTOMS_HOLD: 'AT_CUSTOMS',
+  RELEASE: 'AVAILABLE', INSPECTION: 'HOLD',
+};
+const MOVEMENT_CHARGE = {
+  GATE_OUT: 'THC', DEPOT_OUT: 'THC', LOADING: 'THC', EMPTY_RETURN: 'THC',
+  TRANSFER: 'TRK', AGENT_HANDOVER: 'TRK', CUSTOMS_HOLD: 'CLR', RELEASE: 'CLR',
+  GATE_IN: 'THC', DEPOT_IN: 'THC', DISCHARGE: 'THC', INSPECTION: 'OPT',
+};
+const TASK_TYPES = ['PICKUP', 'DELIVERY', 'STUFFING', 'DESTUFFING', 'CUSTOMS_CLEARANCE', 'EMPTY_RETURN', 'INSPECTION', 'REPAIR', 'DOCUMENTATION'];
+const TASK_STATUSES = ['OPEN', 'ASSIGNED', 'IN_PROGRESS', 'DONE', 'BLOCKED', 'CANCELLED'];
+const nullIf = (v) => (v === '' || v === undefined || v === null ? null : v);
+const intOrNull = (v) => (v === '' || v === undefined || v === null ? null : Number(v));
+const upperOr = (v, fallback) => (v ? String(v).toUpperCase() : fallback);
+
+async function findContainer(tx, p) {
+  const c = p.container_id
+    ? await tx.one(`SELECT * FROM cntr_containers WHERE id=$1`, [Number(p.container_id)])
+    : await tx.one(`SELECT * FROM cntr_containers WHERE container_no=$1`, [String(p.container_no || '').toUpperCase()]);
+  if (!c) fail(404, 'container not found');
+  return c;
+}
+
+// ---------------------------------------------------------------- DEPOTS
+export async function listDepots(tx, q = {}) {
+  return tx.q(
+    `SELECT d.*, o.code office_code, o.name office_name FROM cntr_depots d
+       JOIN offices o ON o.id=d.office_id
+      WHERE ($1::int IS NULL OR d.office_id=$1)
+      ORDER BY d.id DESC LIMIT $2`,
+    [intOrNull(q.office_id), Number(q.limit) || 100]
+  );
+}
+
+export async function createDepot(tx, p, user) {
+  const office = await getOffice(tx, p.office_id);
+  const code = String(p.code || '').trim().toUpperCase();
+  const name = String(p.name || '').trim();
+  if (!code || !name) fail(422, 'depot code and name are required');
+  const exists = await tx.one(`SELECT id FROM cntr_depots WHERE code=$1`, [code]);
+  if (exists) fail(409, `depot ${code} already exists`);
+  return tx.one(
+    `INSERT INTO cntr_depots(office_id, code, name, address, contact, active)
+     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [office.id, code, name, nullIf(p.address), nullIf(p.contact), p.active !== false]
+  );
+}
+
+// ---------------------------------------------------------------- CONTAINER MASTER
+export async function listContainers(tx, q = {}) {
+  return tx.q(
+    `SELECT c.*, o.code office_code, d.code depot_code, d.name depot_name,
+            a.code agent_code, a.name agent_name, s.job_no
+       FROM cntr_containers c
+       LEFT JOIN offices o ON o.id=c.current_office_id
+       LEFT JOIN cntr_depots d ON d.id=c.current_depot_id
+       LEFT JOIN partners a ON a.id=c.current_agent_id
+       LEFT JOIN shipments s ON s.id=c.shipment_id
+      WHERE ($1::int IS NULL OR c.current_office_id=$1)
+        AND ($2::text IS NULL OR c.status=$2)
+      ORDER BY c.id DESC LIMIT $3`,
+    [intOrNull(q.office_id), nullIf(q.status), Number(q.limit) || 100]
+  );
+}
+
+export async function registerContainer(tx, p, user) {
+  const no = String(p.container_no || '').trim().toUpperCase();
+  if (!no) fail(422, 'container_no is required');
+  const type = upperOr(p.container_type, '40GP');
+  if (!CONTAINER_TYPES.includes(type)) fail(422, `container_type must be one of ${CONTAINER_TYPES.join(', ')}`);
+  const status = upperOr(p.status, 'AVAILABLE');
+  if (!CONTAINER_STATUSES.includes(status)) fail(422, `invalid container status ${status}`);
+  const dup = await tx.one(`SELECT id FROM cntr_containers WHERE container_no=$1`, [no]);
+  if (dup) fail(409, `container ${no} already registered`);
+
+  const shipment = p.shipment_id || p.job_no ? await getShipment(tx, p.shipment_id || p.job_no) : null;
+  let office = null;
+  if (p.current_office_id) office = await getOffice(tx, p.current_office_id);
+  else if (shipment) office = await getOffice(tx, shipment.office_id);
+  const depot = p.current_depot_id ? await tx.one(`SELECT * FROM cntr_depots WHERE id=$1`, [Number(p.current_depot_id)]) : null;
+  if (p.current_depot_id && !depot) fail(404, 'depot not found');
+  const agent = p.current_agent_id ? await getPartner(tx, p.current_agent_id) : null;
+  const owner = p.owner_partner_id ? await getPartner(tx, p.owner_partner_id) : null;
+
+  return tx.one(
+    `INSERT INTO cntr_containers(
+       container_no, container_type, owner_type, owner_partner_id, status, current_office_id,
+       current_depot_id, current_agent_id, shipment_id, last_location, seal_no, free_until, notes, created_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+    [
+      no, type, upperOr(p.owner_type, 'LEASED'), owner?.id || null, status,
+      office?.id || null, depot?.id || null, agent?.id || null, shipment?.id || null,
+      nullIf(p.last_location), nullIf(p.seal_no), nullIf(p.free_until), nullIf(p.notes), user?.id || null,
+    ]
+  );
+}
+
+// ---------------------------------------------------------------- MOVEMENTS
+export async function listMovements(tx, q = {}) {
+  return tx.q(
+    `SELECT m.*, c.container_no, s.job_no,
+            fo.code from_office_code, tfo.code to_office_code,
+            fd.code from_depot_code, td.code to_depot_code,
+            fa.code from_agent_code, ta.code to_agent_code
+       FROM cntr_movements m
+       JOIN cntr_containers c ON c.id=m.container_id
+       LEFT JOIN shipments s ON s.id=m.shipment_id
+       LEFT JOIN offices fo ON fo.id=m.from_office_id
+       LEFT JOIN offices tfo ON tfo.id=m.to_office_id
+       LEFT JOIN cntr_depots fd ON fd.id=m.from_depot_id
+       LEFT JOIN cntr_depots td ON td.id=m.to_depot_id
+       LEFT JOIN partners fa ON fa.id=m.from_agent_id
+       LEFT JOIN partners ta ON ta.id=m.to_agent_id
+      WHERE ($1::bigint IS NULL OR m.container_id=$1)
+        AND ($2::int IS NULL OR m.from_office_id=$2 OR m.to_office_id=$2)
+      ORDER BY m.id DESC LIMIT $3`,
+    [intOrNull(q.container_id), intOrNull(q.office_id), Number(q.limit) || 100]
+  );
+}
+
+export async function postMovement(tx, p, user) {
+  const c = await findContainer(tx, p);
+  const type = upperOr(p.movement_type, '');
+  if (!MOVEMENT_TYPES.includes(type)) fail(422, `movement_type must be one of ${MOVEMENT_TYPES.join(', ')}`);
+  const fromOffice = p.from_office_id ? await getOffice(tx, p.from_office_id) : null;
+  const toOffice = p.to_office_id ? await getOffice(tx, p.to_office_id) : null;
+  const fromDepot = p.from_depot_id ? await tx.one(`SELECT * FROM cntr_depots WHERE id=$1`, [Number(p.from_depot_id)]) : null;
+  const toDepot = p.to_depot_id ? await tx.one(`SELECT * FROM cntr_depots WHERE id=$1`, [Number(p.to_depot_id)]) : null;
+  if ((p.from_depot_id && !fromDepot) || (p.to_depot_id && !toDepot)) fail(404, 'depot not found');
+  const fromAgent = p.from_agent_id ? await getPartner(tx, p.from_agent_id) : null;
+  const toAgent = p.to_agent_id ? await getPartner(tx, p.to_agent_id) : null;
+  const shipment = p.shipment_id || p.job_no ? await getShipment(tx, p.shipment_id || p.job_no) : null;
+
+  const fee = dec(p.fee_amount || 0);
+  if (fee < 0n) fail(422, 'fee_amount cannot be negative');
+  const chargeCode = upperOr(p.charge_code, MOVEMENT_CHARGE[type] || 'OPT');
+  let charge = null;
+  if (fee > 0n && (shipment || c.shipment_id)) {
+    const job = shipment || await getShipment(tx, c.shipment_id);
+    charge = await addShipmentCharge(tx, job.id, {
+      charge_code: chargeCode,
+      layer: 'SELL',
+      qty: 1,
+      unit_rate: fee,
+      description: `${type.replace(/_/g, ' ')} ${c.container_no} · ${job.job_no}`,
+      source_type: 'MANUAL',
+    }, user);
+  }
+
+  const moveDate = p.move_date ? `${String(p.move_date).slice(0, 19).replace('T', ' ')}` : null;
+  const movement = await tx.one(
+    `INSERT INTO cntr_movements(
+       container_id, movement_type, move_date, from_office_id, to_office_id,
+       from_depot_id, to_depot_id, from_agent_id, to_agent_id, shipment_id,
+       reference_no, seal_no, charge_code, fee_amount, charge_id, notes, created_by
+     ) VALUES ($1,$2,COALESCE($3::timestamp, now()),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+     RETURNING *`,
+    [
+      c.id, type, moveDate, fromOffice?.id || null, toOffice?.id || null,
+      fromDepot?.id || null, toDepot?.id || null, fromAgent?.id || null, toAgent?.id || null,
+      shipment?.id || c.shipment_id || null, nullIf(p.reference_no),
+      nullIf(p.seal_no) || c.seal_no, chargeCode, fmt(fee), charge?.id || null, nullIf(p.notes), user?.id || null,
+    ]
+  );
+
+  const newStatus = MOVEMENT_STATUS[type] || c.status;
+  const updated = await tx.one(
+    `UPDATE cntr_containers
+        SET status=$2, current_office_id=$3, current_depot_id=$4, current_agent_id=$5,
+            shipment_id=$6, last_location=$7, seal_no=$8, updated_at=now()
+      WHERE id=$1 RETURNING *`,
+    [
+      c.id, newStatus,
+      toOffice?.id || fromOffice?.id || c.current_office_id,
+      toDepot?.id || fromDepot?.id || c.current_depot_id,
+      toAgent?.id || fromAgent?.id || c.current_agent_id,
+      shipment?.id || c.shipment_id,
+      nullIf(p.last_location) || toDepot?.name || fromDepot?.name || nullIf(p.reference_no) || c.last_location,
+      nullIf(p.seal_no) || c.seal_no,
+    ]
+  );
+  return { movement, container: updated, charge: charge ? { id: charge.id, charge_code: charge.charge_code, amount: charge.amount } : null };
+}
+
+// ---------------------------------------------------------------- AGENT TASKS
+export async function listTasks(tx, q = {}) {
+  return tx.q(
+    `SELECT t.*, c.container_no, s.job_no, o.code office_code,
+            a.code agent_code, a.name agent_name
+       FROM cntr_agent_tasks t
+       JOIN cntr_containers c ON c.id=t.container_id
+       LEFT JOIN shipments s ON s.id=t.shipment_id
+       LEFT JOIN offices o ON o.id=t.office_id
+       LEFT JOIN partners a ON a.id=t.agent_id
+      WHERE ($1::int IS NULL OR t.office_id=$1)
+        AND ($2::int IS NULL OR t.agent_id=$2)
+        AND ($3::text IS NULL OR t.status=$3)
+      ORDER BY t.id DESC LIMIT $4`,
+    [intOrNull(q.office_id), intOrNull(q.agent_id), nullIf(q.status), Number(q.limit) || 100]
+  );
+}
+
+export async function createTask(tx, p, user) {
+  const c = await findContainer(tx, p);
+  const agent = await getPartner(tx, p.agent_id);
+  const type = upperOr(p.task_type, '');
+  if (!TASK_TYPES.includes(type)) fail(422, `task_type must be one of ${TASK_TYPES.join(', ')}`);
+  const status = upperOr(p.status, 'OPEN');
+  if (!TASK_STATUSES.includes(status)) fail(422, `invalid task status ${status}`);
+  const office = p.office_id ? await getOffice(tx, p.office_id) : (c.current_office_id ? await getOffice(tx, c.current_office_id) : null);
+  if (!office) fail(422, 'task office_id is required (container has no branch)');
+  const shipment = p.shipment_id || p.job_no ? await getShipment(tx, p.shipment_id || p.job_no) : null;
+  const n = await tx.val(`SELECT COUNT(*)::int FROM cntr_agent_tasks`);
+  const taskNo = `CT-${new Date().getFullYear()}-${String(Number(n) + 1).padStart(5, '0')}`;
+  return tx.one(
+    `INSERT INTO cntr_agent_tasks(
+       task_no, container_id, office_id, agent_id, task_type, status, due_date,
+       shipment_id, reference_no, charge_code, fee_amount, notes, created_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+    [
+      taskNo, c.id, office.id, agent.id, type, status, nullIf(p.due_date),
+      shipment?.id || c.shipment_id || null, nullIf(p.reference_no),
+      upperOr(p.charge_code, null) || 'OPT', fmt(dec(p.fee_amount || 0)), nullIf(p.notes), user?.id || null,
+    ]
+  );
+}
+
+export async function setTaskStatus(tx, id, p, user) {
+  const t = await tx.one(`SELECT * FROM cntr_agent_tasks WHERE id=$1`, [Number(id)]);
+  if (!t) fail(404, 'agent task not found');
+  const status = upperOr(p.status, '');
+  if (!TASK_STATUSES.includes(status)) fail(422, `invalid task status ${status}`);
+  let charge = null;
+  let fee = dec(p.fee_amount ?? t.fee_amount ?? 0);
+  if (fee < 0n) fail(422, 'fee_amount cannot be negative');
+  const chargeCode = upperOr(p.charge_code, t.charge_code) || 'OPT';
+  if (status === 'DONE' && fee > 0n && t.shipment_id) {
+    charge = await addShipmentCharge(tx, t.shipment_id, {
+      charge_code: chargeCode,
+      layer: 'SELL',
+      qty: 1,
+      unit_rate: fee,
+      description: `${t.task_type.replace(/_/g, ' ')} ${t.task_no}`,
+      source_type: 'MANUAL',
+    }, user);
+  }
+  const task = await tx.one(
+    `UPDATE cntr_agent_tasks
+        SET status=$2, completed_at=$3, fee_amount=$4, charge_code=$5, charge_id=$6, notes=COALESCE($7,notes)
+      WHERE id=$1 RETURNING *`,
+    [
+      t.id, status, status === 'DONE' ? new Date().toISOString() : null,
+      fmt(fee), chargeCode, charge?.id || t.charge_id, nullIf(p.notes),
+    ]
+  );
+  return { task, charge: charge ? { id: charge.id, charge_code: charge.charge_code, amount: charge.amount } : null };
+}
+
+// ---------------------------------------------------------------- BRANCH SUMMARY
+export async function branchSummary(tx) {
+  const offices = await tx.q(`SELECT id, code, name, kind FROM offices ORDER BY id`);
+  const containers = await tx.q(
+    `SELECT current_office_id office_id, status, COUNT(*)::int n
+       FROM cntr_containers WHERE current_office_id IS NOT NULL
+      GROUP BY current_office_id, status`
+  );
+  const moves = await tx.q(
+    `SELECT office_id, direction, COUNT(*)::int n FROM (
+        SELECT from_office_id office_id, 'OUT' direction FROM cntr_movements WHERE from_office_id IS NOT NULL
+        UNION ALL
+        SELECT to_office_id office_id, 'IN' direction FROM cntr_movements WHERE to_office_id IS NOT NULL
+     ) x GROUP BY office_id, direction`
+  );
+  const tasks = await tx.q(
+    `SELECT office_id, status, COUNT(*)::int n FROM cntr_agent_tasks GROUP BY office_id, status`
+  );
+  const depots = await tx.q(`SELECT office_id, COUNT(*)::int n FROM cntr_depots GROUP BY office_id`);
+  const by = (rows) => {
+    const m = new Map();
+    for (const r of rows) {
+      if (!m.has(Number(r.office_id))) m.set(Number(r.office_id), {});
+      m.get(Number(r.office_id))[r.status || r.direction] = Number(r.n);
+    }
+    return m;
+  };
+  const cm = by(containers), mm = by(moves), tm = by(tasks), dm = by(depots);
+  return offices.map((o) => ({
+    ...o,
+    containers: Object.values(cm.get(o.id) || {}).reduce((a, b) => a + b, 0),
+    container_status: cm.get(o.id) || {},
+    movements_in: (mm.get(o.id) || {}).IN || 0,
+    movements_out: (mm.get(o.id) || {}).OUT || 0,
+    depots: (dm.get(o.id) || {}).n || 0,
+    tasks_open: Object.entries(tm.get(o.id) || {}).reduce((a, [k, v]) => a + (k === 'DONE' || k === 'CANCELLED' ? 0 : v), 0),
+    tasks_done: (tm.get(o.id) || {}).DONE || 0,
+    task_status: tm.get(o.id) || {},
+  }));
+}

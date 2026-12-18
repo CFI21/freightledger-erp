@@ -23,7 +23,7 @@ Useful environment variables:
 
 ### Step 1 — Unified schema + Logistics CoA
 - `src/db/schema.sql` — organisations, partners, shipments/charges, WMS, fleet/HR, GL, settlements, event outbox, AI documents, bank reconciliation, audit/governance.
-- `src/db/booking_ext.sql`, `src/db/booking_modes.sql`, `src/db/trade_documents.sql` — additive migrations for job-mode metadata (SEA/AIR/LOGISTICS/WM/CUSTOMS), import/export flow and trade documents. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
+- `src/db/booking_ext.sql`, `src/db/booking_modes.sql`, `src/db/trade_documents.sql`, `src/db/container_management.sql` — additive migrations for job-mode metadata (SEA/AIR/LOGISTICS/WM/CUSTOMS), import/export flow, trade documents and container management. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
 - `NUMERIC(18,4)` money and `NUMERIC(18,8)` FX; deferred DB constraint triggers enforce balanced vouchers in voucher, transaction and base currency.
 - `src/db/coa_seed.sql` — 54 accounts across Assets / Liabilities / Revenue / COGS / expenses, charge-code → revenue/cost account mapping, free-time slabs.
 
@@ -49,7 +49,8 @@ Useful environment variables:
   - **AI voucher entry** — document viewer beside the confidence-scored extraction grid.
   - **Settlement matrix** — open AR/AP, deductions, advance application, preview/post.
   - **Bank reconciliation**, **financial reports**, **governance/audit**.
-  - Shortcuts: `⌘K`/`/` command bar, `1`–`8` views, `J/K` shipment navigation, `Enter` open, `R` refresh.
+  - **Container Management** — depot network, container master, movement ledger, agent task board and per-branch summary. Container fees and completed agent tasks post billable charges to the same Job ID.
+  - Shortcuts: `⌘K`/`/` command bar, `1`–`9` views, `J/K` shipment navigation, `Enter` open, `R` refresh.
 
 ### Freight booking creation
 
@@ -66,6 +67,17 @@ Useful environment variables:
 - `POST /api/logistics/trade-documents` — issue a customs declaration, packing list, manifest or delivery order. Document numbers auto-generate if left blank. An optional fee posts a billable SELL charge (`CLR` for declarations, `DOC` for the others) to the same Job ID; a `CLEARED` declaration also records the customs-cleared milestone.
 - `GET /api/logistics/trade-documents` — the document register.
 
+### Container management
+
+Dedicated view (`9`) with five tabs: Containers, Movements, Depots, Agent tasks and Branch summary.
+
+- `POST /api/containers/depots`, `GET /api/containers/depots` — branch-owned CY/CFS depot register.
+- `POST /api/containers`, `GET /api/containers` — container master (type, owner, status, branch, depot, agent, Job ID, free-time date).
+- `POST /api/containers/movements`, `GET /api/containers/movements` — gate in/out, loading, discharge, transfer, depot moves, agent handover, empty return, customs hold/release and inspection. Each movement updates the container's live branch/depot/agent/status and can post a billable SELL charge to the Job ID.
+- `POST /api/containers/tasks`, `GET /api/containers/tasks` — agent tasks (pickup, delivery, stuffing, customs, empty return, inspection, repair, documentation) by branch and agent.
+- `POST /api/containers/tasks/:id/status` — assign/start/complete/cancel; completing with a fee posts the charge to the Job ID.
+- `GET /api/containers/branch-summary` — container counts, movements in/out, depots and open/done tasks per branch.
+
 ## Reports
 
 Trial Balance, P&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Aging, Sub-Agent SOA, Inter-Office Reconciliation, Tax/VAT register and HQ Consolidation. All filterable by office, shipment, currency and date.
@@ -74,7 +86,7 @@ Trial Balance, P&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Agin
 
 ```bash
 npm test           # 16 ledger/API/browser acceptance checks
-npm run smoke:ops  # browser smoke test of every Operations form, incl. all 4 booking types
+npm run smoke:ops  # browser smoke test of every Operations form, trade documents and container management
 ```
 
 Runs 16 acceptance checks on an in-memory PostgreSQL: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, bank reconciliation, AI extraction/NL parsing, plus a Playwright E2E smoke test of the UI.
