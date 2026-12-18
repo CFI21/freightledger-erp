@@ -9,6 +9,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = path.resolve(__dirname, '../../data/pgdb_working');
 
 const SCHEMA_FILES = ['schema.sql', 'coa_seed.sql', 'logic.sql', 'logic_margin.sql', 'logic_views.sql'];
+// Additive migrations run after schema bootstrap. They use IF NOT EXISTS so they
+// never rebuild or wipe an existing database when new modules are introduced.
+const MIGRATION_FILES = ['booking_ext.sql'];
 function sig() {
   const h = createHash('sha1');
   for (const f of SCHEMA_FILES) h.update(fs.readFileSync(path.join(__dirname, f)));
@@ -17,6 +20,9 @@ function sig() {
 
 async function loadSchema(client) {
   for (const f of SCHEMA_FILES) await client.exec(fs.readFileSync(path.join(__dirname, f), 'utf8'));
+}
+async function loadMigrations(client) {
+  for (const f of MIGRATION_FILES) await client.exec(fs.readFileSync(path.join(__dirname, f), 'utf8'));
 }
 
 async function ensureSchema(client) {
@@ -43,6 +49,7 @@ export async function openDb(dbDir = DATA_DIR) {
   await client.waitReady;
   await client.exec('SET search_path TO app, public');
   await ensureSchema(client);
+  await loadMigrations(client);
   return { client };
 }
 
@@ -52,5 +59,6 @@ export async function openMemoryDb() {
   await client.waitReady;
   await client.exec('CREATE SCHEMA IF NOT EXISTS app');
   await loadSchema(client);
+  await loadMigrations(client);
   return { client };
 }

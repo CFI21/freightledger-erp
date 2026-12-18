@@ -82,13 +82,20 @@ try {
   };
 
   // ---------------------------------------------------------------- navigation
+  await page.keyboard.press('2');
+  await page.locator('#shipment-detail').waitFor({ state: 'visible' });
+  await page.locator('#newBooking').click();
+  await page.locator('#view-operations').waitFor({ state: 'visible' });
+  assert.match(await page.locator('[data-optab="bookings"]').getAttribute('class'), /active/);
+  log('shipment sheet shortcut opened the SEA/AIR booking form');
   await page.keyboard.press('8');
   await page.locator('#view-operations').waitFor({ state: 'visible' });
   assert.match(await page.locator('#view-operations').innerText(), /Operations Forms/);
-  assert.equal(await page.locator('[data-optab]').count(), 6);
+  assert.equal(await page.locator('[data-optab]').count(), 7);
   log('Operations view opened via keyboard shortcut 8');
 
   const tabs = [
+    ['bookings', ['opSeaExport', 'opSeaImport', 'opAirExport', 'opAirImport']],
     ['quotes', ['opCreateQuote']],
     ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
     ['fleet', ['opFleet', 'opPayroll', 'opCreditNote']],
@@ -109,6 +116,30 @@ try {
   const sid = shipments.shipments[0].id;
   const job = shipments.shipments[0].job_no;
   const stamp = Date.now().toString().slice(-7);
+
+  // ---------------------------------------------------------------- SEA/AIR bookings
+  await page.locator('[data-optab="bookings"]').click();
+  const bookingCases = [
+    ['opSeaExport', 'SEA', 'EXPORT', 'OCEAN_FCL', { vessel_flight: 'MSC AURORA', voyage: 'V-118', mbl_no: `MBL-S-${stamp}`, hbl_no: `HBL-S-${stamp}`, container_no: 'MSCU1234567', container_type: '40HC', pol: 'Jebel Ali', pod: 'Rotterdam', est_sell_freight: 1200, est_buy_freight: 800 }],
+    ['opSeaImport', 'SEA', 'IMPORT', 'OCEAN_LCL', { vessel_flight: 'MAERSK SENTOSA', voyage: 'V-219', mbl_no: `MBL-I-${stamp}`, hbl_no: `HBL-I-${stamp}`, pol: 'Singapore', pod: 'Jebel Ali', est_sell_freight: 900, est_buy_freight: 620 }],
+    ['opAirExport', 'AIR', 'EXPORT', 'AIR', { vessel_flight: 'EK-202', mbl_no: `MAWB-E-${stamp}`, hbl_no: `HAWB-E-${stamp}`, awb_no: `AWB-E-${stamp}`, pol: 'DXB', pod: 'AMS', chargeable_weight: 450, est_sell_freight: 700, est_buy_freight: 480 }],
+    ['opAirImport', 'AIR', 'IMPORT', 'AIR', { vessel_flight: 'SQ-494', mbl_no: `MAWB-I-${stamp}`, hbl_no: `HAWB-I-${stamp}`, awb_no: `AWB-I-${stamp}`, pol: 'SIN', pod: 'DXB', chargeable_weight: 320, est_sell_freight: 650, est_buy_freight: 410 }],
+  ];
+  for (const [button, mode, direction, serviceType, extra] of bookingCases) {
+    await openForm(button);
+    await fill({
+      customer_id: 1, office_id: 1, service_type: serviceType,
+      shipper: `Shipper ${mode} ${direction}`, consignee: `Consignee ${stamp}`,
+      carrier_id: '', pol: extra.pol, pod: extra.pod, cargo_desc: `Smoke ${mode} ${direction} ${stamp}`,
+      packages: 12, gross_weight: 900, volume_cbm: 18, incoterm: 'FOB',
+      currency: 'USD', fx_rate: 1, est_sell_local: 50, est_buy_local: 20,
+      booking_date: '2026-02-10', override: true, notes: `Smoke ${stamp}`,
+      ...extra,
+    });
+    const text = await submitForm(`${mode} ${direction} booking`);
+    assert.match(text, /"job_no"\s*:\s*"(S|A)[EI]-/, `${mode} ${direction}: no generated job number`);
+    assert.match(text, /"booking_no"\s*:\s*"BK-/, `${mode} ${direction}: no booking number`);
+  }
 
   // ---------------------------------------------------------------- quote lifecycle
   await page.locator('[data-optab="quotes"]').click();
@@ -199,9 +230,9 @@ try {
 
   assert.deepEqual(errors, [], `browser errors: ${errors.join(' | ')}`);
 
-  await page.locator('[data-optab="quotes"]').click();
+  await page.locator('[data-optab="bookings"]').click();
   await page.locator('#view-operations').screenshot({ path: path.join(ROOT, 'preview/operations.png') });
-  await openForm('opCreateQuote');
+  await openForm('opSeaExport');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/operations-form.png') });
   await closeModal();
   log('saved preview/operations.png and preview/operations-form.png');

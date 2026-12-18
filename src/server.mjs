@@ -19,7 +19,7 @@ import {
 import {
   createQuote, acceptQuote, createShipment, addShipmentCharge, createBooking, releaseDo,
   wmsReceipt, wmsStorageQuote, wmsPostStorage, demurrageQuote, postFleetTrip, postPayroll,
-  postCreditNote, fxRevaluation, anomalies, autoReconcile, parseBankStatement,
+  postCreditNote, fxRevaluation, anomalies, autoReconcile, parseBankStatement, createFreightBooking,
 } from './services/ops.mjs';
 import { emitEvent, invoiceShipment, getJobCosting } from './services/events.mjs';
 import { previewSettlement, postSettlement, applyAdvance } from './services/settlement.mjs';
@@ -179,6 +179,20 @@ GET('/api/shipments/:id', async (tx, b, q) => {
   };
 });
 POST('/api/shipments', async (tx, b, q, user) => createShipment(tx, b, user));
+POST('/api/bookings/freight', async (tx, b, q, user) => createFreightBooking(tx, b, user));
+GET('/api/bookings', async (tx, b, q) => ({
+  bookings: await tx.q(
+    `SELECT b.id, b.booking_no, b.booking_date, b.status, b.gross_weight, b.volume_cbm,
+            s.id AS shipment_id, s.job_no, s.service_type, s.origin, s.destination, s.etd, s.eta,
+            p.name AS customer_name, d.mode, d.direction, d.vessel_flight,
+            (SELECT SUM(sc.amount) FROM shipment_charges sc WHERE sc.shipment_id=s.id AND sc.layer='SELL' AND sc.charge_type='ESTIMATED') AS est_sell
+       FROM bookings b
+       JOIN shipments s ON s.id=b.shipment_id
+       JOIN partners p ON p.id=s.customer_id
+       LEFT JOIN shipment_booking_details d ON d.shipment_id=s.id
+      ORDER BY b.id DESC LIMIT $1`, [num(q.limit, 100)]
+  ),
+}));
 POST('/api/shipments/:id/charges', async (tx, b, q, user) => addShipmentCharge(tx, q.id, b, user));
 POST('/api/shipments/:id/invoice', async (tx, b, q, user) => invoiceShipment(tx, q.id, user, b));
 POST('/api/shipments/:id/bookings', async (tx, b, q, user) => createBooking(tx, { ...b, shipment_id: q.id }, user));

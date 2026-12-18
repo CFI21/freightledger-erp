@@ -13,7 +13,7 @@ const state = {
   view: 'dashboard', user: 'admin', office: '', currency: '', from: '', to: '',
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
-  vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], operationsTab: 'quotes',
+  vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], operationsTab: 'bookings',
 };
 
 async function request(url, opts = {}) {
@@ -109,6 +109,7 @@ async function refresh() {
     get('/api/reports/shipment-profitability' + filterQuery()).then((d) => state.profitability = d.shipments),
     get('/api/quotes?limit=50').then((d) => state.quotes = d.quotes),
     get('/api/wms/receipts?limit=50').then((d) => state.receipts = d.receipts),
+    get('/api/bookings?limit=50').then((d) => state.bookings = d.bookings).catch(() => { state.bookings = []; }),
   ];
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
@@ -175,6 +176,11 @@ function renderDashboard() {
 // ---------------------------------------------------------------- SHIPMENTS
 function renderShipments() {
   if (!state.shipments.length) return;
+  if (state.selectedShipment) {
+    const i = state.shipments.findIndex((s) => s.job_no === state.selectedShipment);
+    if (i >= 0) state.shipmentIndex = i;
+    state.selectedShipment = null;
+  }
   state.shipmentIndex = Math.min(state.shipmentIndex, state.shipments.length - 1);
   const list = state.shipments.map((s, i) => `
     <div class="ship-row ${i === state.shipmentIndex ? 'active' : ''}" data-i="${i}" data-job="${esc(s.job_no)}">
@@ -184,7 +190,7 @@ function renderShipments() {
   const selected = state.shipments[state.shipmentIndex];
   $('#view-shipments').innerHTML = `
     <div class="page-head"><div><h1>Operational Shipment Sheet</h1><p>Estimated → Accrued → Actual revenue & cost on one Job ID spine</p></div>
-      <div class="actions"><button class="btn quiet" id="newShipment">+ New shipment</button><button class="btn" id="openShipment">Open ${esc(selected.job_no)} ↵</button></div></div>
+      <div class="actions"><button class="btn quiet" id="newShipment">+ New shipment</button><button class="btn quiet" id="newBooking">+ SEA/AIR booking</button><button class="btn" id="openShipment">Open ${esc(selected.job_no)} ↵</button></div></div>
     <div class="grid split">
       <div class="card ship-list"><h2>Jobs <span class="delta">J/K to move</span></h2><div class="scroll">${list}</div></div>
       <div id="shipment-detail" class="card"><div class="spinner"></div> Loading ${esc(selected.job_no)}…</div>
@@ -192,6 +198,7 @@ function renderShipments() {
   $$('.ship-row').forEach((r) => r.onclick = () => { state.shipmentIndex = Number(r.dataset.i); renderShipments(); loadShipment(r.dataset.job); });
   $('#openShipment').onclick = () => loadShipment(selected.job_no);
   $('#newShipment').onclick = newShipmentDialog;
+  $('#newBooking').onclick = () => { state.operationsTab = 'bookings'; setView('operations'); };
   loadShipment(selected.job_no);
 }
 async function loadShipment(idOrJob) {
@@ -521,14 +528,68 @@ const chargeOpts = () => state.meta.charge_codes.map((c) => [c.code, `${c.code} 
 const ccyOpts = () => [['USD', 'USD'], ['AED', 'AED'], ['EUR', 'EUR']];
 const opCard = (id, title, desc, label) => `<div class="card op-card"><h3>${esc(title)}</h3><p>${esc(desc)}</p><button class="btn" id="${id}">${esc(label)}</button></div>`;
 
+/** Shared SEA/AIR × IMPORT/EXPORT booking form — posts one transactional Job ID + booking. */
+function freightBookingForm(mode, direction) {
+  const sea = mode === 'SEA';
+  const title = `${sea ? 'Sea' : 'Air'} ${direction.toLowerCase()} booking`;
+  const fields = [
+    { id: 'customer_id', label: 'Customer', type: 'select', options: customerOpts() },
+    { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
+    { id: 'service_type', label: 'Service', type: 'select', options: sea ? [['OCEAN_FCL', 'FCL'], ['OCEAN_LCL', 'LCL']] : [['AIR', 'Air freight']] },
+    { id: 'shipper', label: 'Shipper' },
+    { id: 'consignee', label: 'Consignee' },
+    { id: 'notify_party', label: 'Notify party' },
+    { id: 'carrier_id', label: sea ? 'Carrier / line' : 'Airline', type: 'select', options: [['', '— none —'], ...vendorOpts()] },
+    { id: 'pol', label: direction === 'EXPORT' ? 'Loading port / airport (POL)' : 'Origin port / airport (POL)' },
+    { id: 'pod', label: direction === 'EXPORT' ? 'Discharge port / airport (POD)' : 'Destination port / airport (POD)' },
+    { id: 'etd', label: sea ? 'ETD' : 'Flight date', type: 'date' },
+    { id: 'eta', label: 'ETA', type: 'date' },
+    { id: 'vessel_flight', label: sea ? 'Vessel' : 'Flight no' },
+    { id: 'voyage', label: sea ? 'Voyage' : 'Routing' },
+    { id: 'mbl_no', label: sea ? 'MBL no' : 'MAWB no' },
+    { id: 'hbl_no', label: sea ? 'HBL no' : 'HAWB no' },
+  ];
+  if (!sea) fields.push({ id: 'awb_no', label: 'AWB no' });
+  if (sea) fields.push(
+    { id: 'container_no', label: 'Container no' },
+    { id: 'container_type', label: 'Container type', type: 'select', options: [['', '— none —'], ['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['LCL', 'LCL']] }
+  );
+  fields.push(
+    { id: 'packages', label: 'Packages', type: 'number', value: 0 },
+    { id: 'gross_weight', label: 'Gross weight (kg)', type: 'number', value: 0 },
+    { id: 'chargeable_weight', label: 'Chargeable weight (kg)', type: 'number', value: 0 },
+    { id: 'volume_cbm', label: 'Volume (CBM)', type: 'number', value: 0 },
+    { id: 'cargo_desc', label: 'Cargo description' },
+    { id: 'incoterm', label: 'Incoterm', type: 'select', options: [['', '— none —'], ['EXW', 'EXW'], ['FCA', 'FCA'], ['FOB', 'FOB'], ['CIF', 'CIF'], ['DAP', 'DAP'], ['DDP', 'DDP']] },
+    { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+    { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
+    { id: 'est_sell_freight', label: sea ? 'Est. sell ocean freight' : 'Est. sell air freight', type: 'number', value: 0 },
+    { id: 'est_buy_freight', label: sea ? 'Est. buy ocean freight' : 'Est. buy air freight', type: 'number', value: 0 },
+    { id: 'est_sell_local', label: 'Est. sell local charges', type: 'number', value: 0 },
+    { id: 'est_buy_local', label: 'Est. buy local charges', type: 'number', value: 0 },
+    { id: 'booking_date', label: 'Booking date', type: 'date', value: TODAY() },
+    { id: 'override', label: 'Manager credit override', type: 'checkbox' },
+    { id: 'notes', label: 'Notes', type: 'textarea' }
+  );
+  formModal(title, fields, (b) => post('/api/bookings/freight', { ...b, mode, direction }), 'Create booking');
+}
+
 function renderOperations() {
   const tabs = [
-    ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
+    ['bookings', 'SEA / AIR Bookings'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
     ['adjustments', 'Vouchers & FX'], ['interoffice', 'Inter-Office'], ['agents', 'Sub-Agents'],
   ];
   const t = state.operationsTab;
   let body = '';
-  if (t === 'quotes') {
+  if (t === 'bookings') {
+    body = `<div class="grid ops">
+      ${opCard('opSeaExport', 'Sea export booking', 'FCL/LCL export job: shipper, carrier, POL/POD, vessel, MBL/HBL and estimates.', 'New sea export')}
+      ${opCard('opSeaImport', 'Sea import booking', 'FCL/LCL import job: overseas origin, consignee, vessel and landed-cost estimates.', 'New sea import')}
+      ${opCard('opAirExport', 'Air export booking', 'Export air waybill: flight, MAWB/HAWB, airports, chargeable weight and estimates.', 'New air export')}
+      ${opCard('opAirImport', 'Air import booking', 'Import air waybill: origin airport, consignee, flight, AWB and estimates.', 'New air import')}
+    </div><div class="card" style="margin-top:14px"><h3>Booking register</h3><div class="scroll"><table><thead><tr><th>Booking</th><th>Job</th><th>Mode</th><th>Direction</th><th>Route</th><th class="num">Est. sell</th><th>Status</th><th></th></tr></thead><tbody>
+      ${state.bookings.map((b) => `<tr><td>${esc(b.booking_no)}</td><td><b>${esc(b.job_no)}</b></td><td>${esc(b.mode || (String(b.service_type).startsWith('OCEAN') ? 'SEA' : b.service_type === 'AIR' ? 'AIR' : '—'))}</td><td>${esc(b.direction || '—')}</td><td>${esc(b.origin || '—')} → ${esc(b.destination || '—')}</td><td class="num">${esc(money(b.est_sell))}</td><td><span class="pill ${esc(b.status)}">${esc(b.status)}</span></td><td class="actions"><button class="btn quiet openBooking" data-job="${esc(b.job_no)}">Open job</button></td></tr>`).join('') || '<tr><td colspan="8">No bookings yet — create one above</td></tr>'}</tbody></table></div></div>`;
+  } else if (t === 'quotes') {
     body = `<div class="grid ops">
       ${opCard('opCreateQuote', 'Create quote', 'CRM quote with live credit control check.', 'New quote')}
       <div class="card"><h3>Quote register</h3><div class="scroll"><table><thead><tr><th>No</th><th>Customer</th><th class="num">Est. sell</th><th>Status</th><th></th></tr></thead><tbody>
@@ -573,6 +634,13 @@ function renderOperations() {
   $$('[data-optab]').forEach((b) => b.onclick = () => { state.operationsTab = b.dataset.optab; renderOperations(); });
   const bind = (id, fn) => { const el = $(`#${id}`); if (el) el.onclick = fn; };
 
+  if (t === 'bookings') {
+    bind('opSeaExport', () => freightBookingForm('SEA', 'EXPORT'));
+    bind('opSeaImport', () => freightBookingForm('SEA', 'IMPORT'));
+    bind('opAirExport', () => freightBookingForm('AIR', 'EXPORT'));
+    bind('opAirImport', () => freightBookingForm('AIR', 'IMPORT'));
+    $$('.openBooking').forEach((b) => b.onclick = () => { state.selectedShipment = b.dataset.job; setView('shipments'); });
+  }
   if (t === 'quotes') {
     bind('opCreateQuote', () => formModal('Create quote', [
       { id: 'customer_id', label: 'Customer', type: 'select', options: customerOpts() },

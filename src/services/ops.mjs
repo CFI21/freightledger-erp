@@ -104,6 +104,117 @@ export async function createBooking(tx, p, user) {
   return { booking: b, credit: exposure };
 }
 
+/**
+ * SEA / AIR × IMPORT / EXPORT booking creation in one transaction:
+ *   shipment (Job ID) + freight estimate lines + booking (credit gate) + BOOKING milestone.
+ * Direction and mode-specific reference data live in shipment_booking_details.
+ */
+export async function createFreightBooking(tx, p, user) {
+  const mode = String(p.mode || '').toUpperCase();
+  const direction = String(p.direction || '').toUpperCase();
+  if (!['SEA', 'AIR'].includes(mode)) fail(422, 'mode must be SEA or AIR');
+  if (!['IMPORT', 'EXPORT'].includes(direction)) fail(422, 'direction must be IMPORT or EXPORT');
+  const serviceType = p.service_type || (mode === 'SEA' ? 'OCEAN_FCL' : 'AIR');
+  if (mode === 'AIR' && serviceType !== 'AIR') fail(422, 'air bookings require AIR service type');
+  if (mode === 'SEA' && !['OCEAN_FCL', 'OCEAN_LCL'].includes(serviceType)) fail(422, 'sea bookings require OCEAN_FCL or OCEAN_LCL');
+
+  const customer = await getPartner(tx, p.customer_id);
+  const office = await getOffice(tx, p.office_id || customer.office_id || 1);
+  const carrierId = p.carrier_id || null;
+  const bookingDate = p.booking_date || today();
+  const ym = String(bookingDate).replace(/-/g, '').slice(0, 6);
+  const prefix = `${mode === 'SEA' ? 'S' : 'A'}${direction === 'EXPORT' ? 'E' : 'I'}`;
+  const n = await tx.val(`SELECT COUNT(*)::int FROM shipments WHERE job_no LIKE $1`, [`${prefix}-${ym}-%`]);
+  const jobNo = p.job_no || `${prefix}-${ym}-${String(n + 1).padStart(4, '0')}`;
+  const ccy = p.currency || 'USD';
+  const fx = fmtRate(p.fx_rate || '1');
+  const numeric = (v) => (v === '' || v == null ? null : fmt(dec(v)));
+
+  const s = await createShipment(tx, {
+    job_no: jobNo,
+    office_id: office.id,
+    customer_id: customer.id,
+    service_type: serviceType,
+    status: 'BOOKED',
+    origin: p.pol || p.origin || null,
+    destination: p.pod || p.destination || null,
+    mbl_no: p.mbl_no || null,
+    hbl_no: p.hbl_no || null,
+    container_no: mode === 'SEA' ? p.container_no || null : null,
+    container_type: mode === 'SEA' ? p.container_type || null : null,
+    awb_no: mode === 'AIR' ? p.awb_no || p.mbl_no || null : null,
+    vessel: mode === 'SEA' ? p.vessel_flight || null : null,
+    pol: p.pol || null,
+    pod: p.pod || null,
+    etd: p.etd || null,
+    eta: p.eta || null,
+    incoterm: p.incoterm || null,
+    currency: ccy,
+    fx_rate: fx,
+    exchange_rate_cust: fx,
+  }, user);
+
+  const details = await tx.one(
+    `INSERT INTO shipment_booking_details(
+       shipment_id, mode, direction, shipper, consignee, notify_party, carrier_id, vessel_flight,
+       voyage, mbl_no, hbl_no, awb_no, hawb_no, container_no, container_type, packages,
+       gross_weight, chargeable_weight, volume_cbm, pickup_place, delivery_place, cargo_desc,
+       booking_date, etd, eta, incoterm, notes, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
+     RETURNING *`,
+    [s.id, mode, direction, p.shipper || null, p.consignee || null, p.notify_party || null, carrierId,
+     p.vessel_flight || null, p.voyage || null, p.mbl_no || null, p.hbl_no || null,
+     mode === 'AIR' ? p.awb_no || p.mbl_no || null : null, mode === 'AIR' ? p.hawb_no || p.hbl_no || null : null,
+     mode === 'SEA' ? p.container_no || null : null, mode === 'SEA' ? p.container_type || null : null,
+     p.packages == null || p.packages === '' ? null : Number(p.packages),
+     numeric(p.gross_weight), numeric(p.chargeable_weight), numeric(p.volume_cbm),
+     p.pickup_place || null, p.delivery_place || null, p.cargo_desc || null,
+     bookingDate, p.etd || null, p.eta || null, p.incoterm || null, p.notes || null, user?.id || null]
+  );
+
+  const charges = [];
+  const freightCode = mode === 'SEA' ? 'OFR' : 'AFR';
+  const freightLabel = mode === 'SEA' ? 'Ocean freight' : 'Air freight';
+  const estimateLines = [
+    ['SELL', freightCode, p.est_sell_freight, `${freightLabel} sell`],
+    ['COST', freightCode, p.est_buy_freight, `${freightLabel} buy`],
+    ['SELL', 'THC', p.est_sell_local, 'Local handling sell'],
+    ['COST', 'THC', p.est_buy_local, 'Local handling buy'],
+  ];
+  for (const [layer, chargeCode, amount, description] of estimateLines) {
+    if (dec(amount || 0) <= 0n) continue;
+    charges.push(await addShipmentCharge(tx, s.id, {
+      charge_code: chargeCode,
+      layer,
+      amount,
+      description,
+      vendor_id: layer === 'COST' ? carrierId : null,
+      source_type: 'MANUAL',
+    }, user));
+  }
+
+  const booked = await createBooking(tx, {
+    shipment_id: s.id,
+    carrier_id: carrierId,
+    booking_date: bookingDate,
+    mbl_no: p.mbl_no || null,
+    container_no: mode === 'SEA' ? p.container_no || null : null,
+    goods_desc: p.cargo_desc || null,
+    gross_weight: p.gross_weight || null,
+    volume_cbm: p.volume_cbm || null,
+    new_exposure: '0', // estimated sell lines are already in unbilled WIP
+    override: p.override,
+  }, user);
+
+  return {
+    shipment: { id: s.id, job_no: s.job_no, service_type: s.service_type, status: 'BOOKED' },
+    booking: booked.booking,
+    details,
+    credit: booked.credit,
+    charges: charges.map((c) => ({ id: c.id, charge_code: c.charge_code, layer: c.layer, amount: c.amount, status: c.status })),
+  };
+}
+
 /** Credit gate for Delivery Order release. */
 export async function releaseDo(tx, shipmentIdOrJob, user, opts = {}) {
   const s = await getShipment(tx, shipmentIdOrJob);
