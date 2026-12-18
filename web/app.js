@@ -14,7 +14,7 @@ const state = {
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
-  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], containerTab: 'containers',
+  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrMovementStatus: [], containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
@@ -127,6 +127,10 @@ async function refresh() {
     get('/api/containers/depots?limit=100').then((d) => state.cntrDepots = d.depots).catch(() => { state.cntrDepots = []; }),
     get('/api/containers/tasks?limit=100').then((d) => state.cntrTasks = d.tasks).catch(() => { state.cntrTasks = []; }),
     get('/api/containers/branch-summary').then((d) => state.cntrBranches = d.branches).catch(() => { state.cntrBranches = []; }),
+    get('/api/containers/owners?limit=100').then((d) => state.cntrOwners = d.owners).catch(() => { state.cntrOwners = []; }),
+    get('/api/containers/owner-charges?limit=100').then((d) => state.cntrOwnerCharges = d.charges).catch(() => { state.cntrOwnerCharges = []; }),
+    get('/api/containers/agent-stock').then((d) => state.cntrAgentStock = d.agents).catch(() => { state.cntrAgentStock = []; }),
+    get('/api/containers/movement-status').then((d) => state.cntrMovementStatus = d.containers).catch(() => { state.cntrMovementStatus = []; }),
   ];
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
@@ -984,13 +988,15 @@ function renderOperations() {
 const cntrOpts = () => state.cntrContainers.map((c) => [c.id, `${c.container_no} · ${c.status}`]);
 const cntrDepotOpts = () => [['', '— none —'], ...state.cntrDepots.map((d) => [d.id, `${d.code} · ${d.name}`])];
 const cntrAgentOpts = () => [['', '— none —'], ...state.meta.partners.filter((p) => p.partner_type !== 'CUSTOMER').map((p) => [p.id, `${p.code} — ${p.name}`])];
+const ownerOpts = () => state.cntrOwners.map((o) => [o.id, `${o.owner_code} · ${o.partner_name}`]);
 const cntrChargeOpts = () => [['', '— none —'], ...state.meta.charge_codes.map((c) => [c.code, `${c.code} — ${c.description}`])];
 const shipmentWithNone = () => [['', '— unlinked —'], ...shipmentOpts()];
 
 function renderContainers() {
   const tabs = [
     ['containers', 'Containers'], ['movements', 'Movements'], ['depots', 'Depots'],
-    ['tasks', 'Agent tasks'], ['branches', 'Branch summary'],
+    ['tasks', 'Agent tasks'], ['owners', 'Owners & refunds'], ['branches', 'Branch summary'],
+    ['reports', 'Reports'],
   ];
   const t = state.containerTab;
   let body = '';
@@ -1021,9 +1027,28 @@ function renderContainers() {
         <td><b>${esc(x.task_no)}</b></td><td>${esc(x.container_no)}</td><td>${esc(x.job_no || '—')}</td><td>${esc(x.office_code || '—')}</td><td>${esc(x.agent_code || '—')}</td><td>${esc(x.task_type.replace(/_/g, ' '))}</td>
         <td><span class="pill ${esc(x.status.toLowerCase())}">${esc(x.status.replace(/_/g, ' '))}</span></td><td>${esc(x.due_date || '—')}</td><td class="num">${esc(money(x.fee_amount))}</td>
         <td class="actions">${x.status === 'DONE' || x.status === 'CANCELLED' ? '—' : `<button class="btn quiet taskAct" data-id="${x.id}" data-status="IN_PROGRESS">Start</button><button class="btn taskAct" data-id="${x.id}" data-status="DONE">Complete</button>`}</td></tr>`).join('') || '<tr><td colspan="10">No agent tasks assigned yet</td></tr>'}</tbody></table></div></div>`;
-  } else {
+  } else if (t === 'branches') {
     body = `<div class="card"><h3>Movements and tasks by branch</h3><div class="scroll"><table><thead><tr><th>Branch</th><th class="num">Containers</th><th class="num">Movements in</th><th class="num">Movements out</th><th class="num">Depots</th><th class="num">Tasks open</th><th class="num">Tasks done</th><th>Container status</th></tr></thead><tbody>
       ${state.cntrBranches.map((b) => `<tr><td><b>${esc(b.code)}</b> ${esc(b.name)}</td><td class="num">${b.containers}</td><td class="num">${b.movements_in}</td><td class="num">${b.movements_out}</td><td class="num">${b.depots}</td><td class="num">${b.tasks_open}</td><td class="num">${b.tasks_done}</td><td>${esc(Object.entries(b.container_status).map(([k, v]) => `${k.replace(/_/g, ' ')} ${v}`).join(' · ') || '—')}</td></tr>`).join('') || '<tr><td colspan="8">No branch data</td></tr>'}</tbody></table></div></div>`;
+  } else if (t === 'owners') {
+    body = `<div class="grid ops">
+      ${opCard('cntrOwnerNew', 'Register owner', 'Lessor / owner master with lease rate, deposit and payment terms.', 'Register owner')}
+      ${opCard('cntrOwnerCharge', 'Add owner charge', 'Lease, detention, damage, refund and other owner charges, optionally pushed to the Job ID.', 'Add charge')}
+      ${opCard('cntrOwnerSettle', 'Settle / refund', 'Allocate a payment to an owner or receive a refund from an owner.', 'Post settlement')}
+      ${opCard('cntrOwnerReturn', 'Return to owner stock', 'Close the job link, move the container into owner stock and post the refund or damage charge.', 'Return to stock')}
+      ${opCard('cntrOwnerStatement', 'Owner statement', 'Stock, open balances, charges and settlements for one owner.', 'View statement')}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Container owners</h3><div class="scroll"><table><thead><tr><th>Code</th><th>Partner</th><th>Currency</th><th class="num">Lease/day</th><th class="num">Deposit</th><th class="num">Containers</th><th class="num">In stock</th><th class="num">Payable open</th><th class="num">Refundable open</th></tr></thead><tbody>
+      ${state.cntrOwners.map((o) => `<tr><td><b>${esc(o.owner_code)}</b></td><td>${esc(o.partner_code)} — ${esc(o.partner_name)}</td><td>${esc(o.currency)}</td><td class="num">${esc(money(o.daily_lease_rate))}</td><td class="num">${esc(money(o.deposit_required))}</td><td class="num">${o.containers}</td><td class="num">${o.in_stock}</td><td class="num">${esc(money(o.payable_open))}</td><td class="num">${esc(money(o.refundable_open))}</td></tr>`).join('') || '<tr><td colspan="9">No owners registered yet</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Owner charges & refunds</h3><div class="scroll"><table><thead><tr><th>Date</th><th>Owner</th><th>Container</th><th>Job</th><th>Type</th><th>Direction</th><th class="num">Amount</th><th>Status</th><th class="num">Settled</th><th>Reference</th></tr></thead><tbody>
+      ${state.cntrOwnerCharges.map((c) => `<tr><td>${esc(String(c.charge_date).slice(0, 10))}</td><td>${esc(c.owner_code)}</td><td>${esc(c.container_no || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.charge_type.replace(/_/g, ' '))}</td><td><span class="pill ${esc(c.direction.toLowerCase())}">${esc(c.direction.replace(/_/g, ' '))}</span></td><td class="num">${esc(money(c.amount, c.currency))}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status)}</span></td><td class="num">${esc(money(c.settled_amount))}</td><td>${esc(c.reference_no || '—')}</td></tr>`).join('') || '<tr><td colspan="10">No owner charges yet</td></tr>'}</tbody></table></div></div>`;
+  } else {
+    body = `<div class="card"><h3>Agent stock report</h3><div class="scroll"><table><thead><tr><th>Agent</th><th>Branch</th><th class="num">Containers held</th><th>Status breakdown</th></tr></thead><tbody>
+      ${state.cntrAgentStock.map((a) => `<tr><td><b>${esc(a.agent_code)}</b> ${esc(a.agent_name)}</td><td>${esc(a.office_code)}</td><td class="num">${a.total}</td><td>${esc(Object.entries(a.by_status).map(([k, v]) => `${k.replace(/_/g, ' ')} ${v}`).join(' · '))}</td></tr>`).join('') || '<tr><td colspan="4">No agent stock yet</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Container owners report</h3><div class="scroll"><table><thead><tr><th>Owner</th><th>Partner</th><th class="num">Containers</th><th class="num">In stock</th><th class="num">Payable open</th><th class="num">Refundable open</th></tr></thead><tbody>
+      ${state.cntrOwners.map((o) => `<tr><td><b>${esc(o.owner_code)}</b></td><td>${esc(o.partner_code)} — ${esc(o.partner_name)}</td><td class="num">${o.containers}</td><td class="num">${o.in_stock}</td><td class="num">${esc(money(o.payable_open))}</td><td class="num">${esc(money(o.refundable_open))}</td></tr>`).join('') || '<tr><td colspan="6">No owners yet</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Container movement status</h3><div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Branch</th><th>Depot</th><th>Agent</th><th>Owner</th><th>Job</th><th>Last movement</th><th>Last at</th><th>Owner stock</th></tr></thead><tbody>
+      ${state.cntrMovementStatus.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status.replace(/_/g, ' '))}</span></td><td>${esc(c.office_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.owner_partner_code || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.last_movement ? c.last_movement.replace(/_/g, ' ') : '—')}</td><td>${esc(c.last_movement_at ? String(c.last_movement_at).slice(0, 16).replace('T', ' ') : '—')}</td><td>${esc(c.owner_stock_since ? String(c.owner_stock_since).slice(0, 10) : '—')}</td></tr>`).join('') || '<tr><td colspan="11">No container status yet</td></tr>'}</tbody></table></div></div>`;
   }
   $('#view-containers').innerHTML = `
     <div class="page-head"><div><h1>Container Management</h1><p>Depot network, container movements and agent tasks — consolidated per branch and posted to the Job ID</p></div></div>
@@ -1075,6 +1100,65 @@ function renderContainers() {
     { id: 'contact', label: 'Contact' },
     { id: 'active', label: 'Active', type: 'checkbox', value: true },
   ], (b) => post('/api/containers/depots', b), 'Add depot'));
+
+  if (t === 'owners') {
+    bind('cntrOwnerNew', () => formModal('Register container owner', [
+      { id: 'partner_id', label: 'Owner partner', type: 'select', options: cntrAgentOpts().filter(([v]) => v !== '') },
+      { id: 'owner_code', label: 'Owner code (blank = auto)', placeholder: 'OWN-MSC' },
+      { id: 'currency', label: 'Settlement currency', type: 'select', options: ccyOpts() },
+      { id: 'payment_terms', label: 'Payment terms (days)', type: 'number', value: 30 },
+      { id: 'daily_lease_rate', label: 'Daily lease rate', type: 'number', value: 0 },
+      { id: 'deposit_required', label: 'Deposit required', type: 'number', value: 0 },
+      { id: 'active', label: 'Active', type: 'checkbox', value: true },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+    ], (b) => post('/api/containers/owners', b), 'Register owner'));
+
+    bind('cntrOwnerCharge', () => formModal('Add owner charge / refund', [
+      { id: 'owner_id', label: 'Owner', type: 'select', options: ownerOpts() },
+      { id: 'container_id', label: 'Container', type: 'select', options: cntrOpts() },
+      { id: 'shipment_id', label: 'Job', type: 'select', options: shipmentWithNone() },
+      { id: 'office_id', label: 'Branch', type: 'select', options: officeOpts() },
+      { id: 'charge_type', label: 'Charge type', type: 'select', options: ['LEASE_RENT', 'DETENTION', 'DEMURRAGE', 'DAMAGE', 'REPAIR', 'CLEANING', 'LOST_SEAL', 'STORAGE', 'HANDLING', 'DEPOSIT', 'REFUND', 'OTHER'].map((v) => [v, v.replace(/_/g, ' ')]) },
+      { id: 'direction', label: 'Direction', type: 'select', options: [['TO_OWNER', 'Payable / refundable TO owner'], ['FROM_OWNER', 'Refundable FROM owner to us']] },
+      { id: 'amount', label: 'Amount', type: 'number', value: 0 },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'charge_date', label: 'Charge date', type: 'date', value: TODAY() },
+      { id: 'due_date', label: 'Due date', type: 'date' },
+      { id: 'reference_no', label: 'Reference' },
+      { id: 'charge_code', label: 'Job charge code', type: 'select', options: cntrChargeOpts() },
+      { id: 'push_to_job', label: 'Post to Job ID', type: 'checkbox', value: true },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+    ], (b) => post('/api/containers/owner-charges', b), 'Add charge'));
+
+    bind('cntrOwnerSettle', () => formModal('Settle / refund owner charges', [
+      { id: 'owner_id', label: 'Owner', type: 'select', options: ownerOpts() },
+      { id: 'direction', label: 'Direction', type: 'select', options: [['TO_OWNER', 'Pay TO owner'], ['FROM_OWNER', 'Receive refund FROM owner']] },
+      { id: 'amount', label: 'Settlement amount', type: 'number', value: 0 },
+      { id: 'settlement_date', label: 'Date', type: 'date', value: TODAY() },
+      { id: 'charge_ids', label: 'Charge IDs (blank = all open)', placeholder: 'e.g. 1,2,3' },
+      { id: 'office_id', label: 'Branch', type: 'select', options: officeOpts() },
+      { id: 'reference_no', label: 'Payment / refund ref' },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+    ], (b) => post('/api/containers/owner-settlements', b), 'Post settlement'));
+
+    bind('cntrOwnerReturn', () => formModal('Return container to owner stock', [
+      { id: 'container_id', label: 'Container', type: 'select', options: cntrOpts() },
+      { id: 'owner_id', label: 'Owner (blank = from container)', type: 'select', options: [['', '— from container —'], ...ownerOpts()] },
+      { id: 'office_id', label: 'Branch', type: 'select', options: officeOpts() },
+      { id: 'depot_id', label: 'Depot / yard', type: 'select', options: cntrDepotOpts() },
+      { id: 'return_date', label: 'Return date', type: 'date', value: TODAY() },
+      { id: 'condition', label: 'Condition', type: 'select', options: [['GOOD', 'Good — deposit refund'], ['DAMAGED', 'Damaged — charge to owner job']] },
+      { id: 'direction', label: 'Refund direction', type: 'select', options: [['FROM_OWNER', 'Owner refunds us'], ['TO_OWNER', 'We pay owner']] },
+      { id: 'amount', label: 'Refund / damage amount', type: 'number', value: 0 },
+      { id: 'reference_no', label: 'Return reference' },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+    ], (b) => post('/api/containers/owner-stock-return', b), 'Return to stock'));
+
+    bind('cntrOwnerStatement', () => formModal('Owner statement', [
+      { id: 'owner_id', label: 'Owner', type: 'select', options: ownerOpts() },
+    ], (b) => get(`/api/containers/owner-statement?owner_id=${encodeURIComponent(b.owner_id)}`), 'View statement'));
+  }
 
   if (t === 'tasks') {
     bind('cntrTask', () => formModal('Assign agent task', [

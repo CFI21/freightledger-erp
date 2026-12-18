@@ -26,7 +26,12 @@ import {
 import {
   listContainers, registerContainer, listDepots, createDepot,
   listMovements, postMovement, listTasks, createTask, setTaskStatus, branchSummary,
+  agentStockReport, movementStatusReport,
 } from './services/containers.mjs';
+import {
+  listOwners, registerOwner, listOwnerCharges, createOwnerCharge,
+  settleOwnerCharges, returnToOwnerStock, ownerStatement,
+} from './services/container_owners.mjs';
 import { emitEvent, invoiceShipment, getJobCosting } from './services/events.mjs';
 import { previewSettlement, postSettlement, applyAdvance } from './services/settlement.mjs';
 import {
@@ -304,6 +309,17 @@ POST('/api/containers/tasks', async (tx, b, q, user) => createTask(tx, b, user))
 GET('/api/containers/tasks', async (tx, b, q) => ({ tasks: await listTasks(tx, q) }));
 POST('/api/containers/tasks/:id/status', async (tx, b, q, user) => setTaskStatus(tx, q.id, b, user));
 GET('/api/containers/branch-summary', async (tx) => ({ branches: await branchSummary(tx) }));
+
+// ---------------------------------------------------------------- CONTAINER OWNERS / REFUNDS
+POST('/api/containers/owners', async (tx, b, q, user) => registerOwner(tx, b, user));
+GET('/api/containers/owners', async (tx, b, q) => ({ owners: await listOwners(tx, q) }));
+POST('/api/containers/owner-charges', async (tx, b, q, user) => createOwnerCharge(tx, b, user));
+GET('/api/containers/owner-charges', async (tx, b, q) => ({ charges: await listOwnerCharges(tx, q) }));
+POST('/api/containers/owner-settlements', async (tx, b, q, user) => settleOwnerCharges(tx, b, user));
+POST('/api/containers/owner-stock-return', async (tx, b, q, user) => returnToOwnerStock(tx, b, user));
+GET('/api/containers/owner-statement', async (tx, b, q) => ownerStatement(tx, q));
+GET('/api/containers/agent-stock', async (tx) => ({ agents: await agentStockReport(tx) }));
+GET('/api/containers/movement-status', async (tx) => ({ containers: await movementStatusReport(tx) }));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS
 POST('/api/wms/receipts', async (tx, b, q, user) => wmsReceipt(tx, b, user));

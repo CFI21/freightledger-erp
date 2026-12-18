@@ -23,7 +23,7 @@ Useful environment variables:
 
 ### Step 1 — Unified schema + Logistics CoA
 - `src/db/schema.sql` — organisations, partners, shipments/charges, WMS, fleet/HR, GL, settlements, event outbox, AI documents, bank reconciliation, audit/governance.
-- `src/db/booking_ext.sql`, `src/db/booking_modes.sql`, `src/db/trade_documents.sql`, `src/db/container_management.sql` — additive migrations for job-mode metadata (SEA/AIR/LOGISTICS/WM/CUSTOMS), import/export flow, trade documents and container management. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
+- `src/db/booking_ext.sql`, `src/db/booking_modes.sql`, `src/db/trade_documents.sql`, `src/db/container_management.sql`, `src/db/container_owner.sql` — additive migrations for job-mode metadata, import/export flow, trade documents, container management and container owners/refunds. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
 - `NUMERIC(18,4)` money and `NUMERIC(18,8)` FX; deferred DB constraint triggers enforce balanced vouchers in voucher, transaction and base currency.
 - `src/db/coa_seed.sql` — 54 accounts across Assets / Liabilities / Revenue / COGS / expenses, charge-code → revenue/cost account mapping, free-time slabs.
 
@@ -49,7 +49,7 @@ Useful environment variables:
   - **AI voucher entry** — document viewer beside the confidence-scored extraction grid.
   - **Settlement matrix** — open AR/AP, deductions, advance application, preview/post.
   - **Bank reconciliation**, **financial reports**, **governance/audit**.
-  - **Container Management** — depot network, container master, movement ledger, agent task board and per-branch summary. Container fees and completed agent tasks post billable charges to the same Job ID.
+  - **Container Management** — depot network, container master, movement ledger, agent task board, per-branch summary, Owners & refunds, and Reports (agent stock, owners, movement status). Container fees, owner charges and completed agent tasks post billable charges to the same Job ID.
   - Shortcuts: `⌘K`/`/` command bar, `1`–`9` views, `J/K` shipment navigation, `Enter` open, `R` refresh.
 
 ### Freight booking creation
@@ -78,6 +78,16 @@ Dedicated view (`9`) with five tabs: Containers, Movements, Depots, Agent tasks 
 - `POST /api/containers/tasks/:id/status` — assign/start/complete/cancel; completing with a fee posts the charge to the Job ID.
 - `GET /api/containers/branch-summary` — container counts, movements in/out, depots and open/done tasks per branch.
 
+**Container owners, refunds and stock:**
+
+- `POST/GET /api/containers/owners` — lessor register with lease rate, deposit, currency and payment terms.
+- `POST/GET /api/containers/owner-charges` — lease, detention, demurrage, damage, repair, cleaning, seal, storage, handling, deposit and refund charges. `TO_OWNER` posts a COST line to the Job ID; `FROM_OWNER` posts a SELL/recovery line.
+- `POST /api/containers/owner-settlements` — allocates a payment/refund across open owner charges (full or partial) and records settlement lines.
+- `POST /api/containers/owner-stock-return` — returns a container into owner stock, clears the job link, posts the deposit refund or damage charge and stamps `owner_stock_since`.
+- `GET /api/containers/owner-statement` — per-owner stock, open balances, charges and settlements.
+- `GET /api/containers/agent-stock` — containers held per agent/branch with status breakdown.
+- `GET /api/containers/movement-status` — every container's live status, branch/depot/agent/owner and last movement, retaining the last Job ID after owner-stock return.
+
 ## Reports
 
 Trial Balance, P&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Aging, Sub-Agent SOA, Inter-Office Reconciliation, Tax/VAT register and HQ Consolidation. All filterable by office, shipment, currency and date.
@@ -86,7 +96,7 @@ Trial Balance, P&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Agin
 
 ```bash
 npm test           # 16 ledger/API/browser acceptance checks
-npm run smoke:ops  # browser smoke test of every Operations form, trade documents and container management
+npm run smoke:ops  # browser smoke test of every form, trade documents, container management, owner refunds and reports
 ```
 
 Runs 16 acceptance checks on an in-memory PostgreSQL: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, bank reconciliation, AI extraction/NL parsing, plus a Playwright E2E smoke test of the UI.

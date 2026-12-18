@@ -308,3 +308,63 @@ export async function branchSummary(tx) {
     task_status: tm.get(o.id) || {},
   }));
 }
+
+/** Per-agent container stock: who is holding what, in which branch, in which status. */
+export async function agentStockReport(tx) {
+  const rows = await tx.q(
+    `SELECT p.id agent_id, p.code agent_code, p.name agent_name,
+            o.id office_id, o.code office_code, c.status,
+            COUNT(*)::int qty
+       FROM cntr_containers c
+       JOIN partners p ON p.id=c.current_agent_id
+       LEFT JOIN offices o ON o.id=c.current_office_id
+      GROUP BY p.id, p.code, p.name, o.id, o.code, c.status
+      ORDER BY p.code, o.code, c.status`
+  );
+  const byAgent = new Map();
+  for (const r of rows) {
+    const key = `${r.agent_id}:${r.office_id || 0}`;
+    if (!byAgent.has(key)) byAgent.set(key, {
+      agent_id: r.agent_id, agent_code: r.agent_code, agent_name: r.agent_name,
+      office_id: r.office_id, office_code: r.office_code || '—', total: 0, by_status: {},
+    });
+    const a = byAgent.get(key);
+    a.total += Number(r.qty);
+    a.by_status[r.status] = Number(r.qty);
+  }
+  return [...byAgent.values()];
+}
+
+/** Live container status with its latest movement for a movement-status report. */
+export async function movementStatusReport(tx) {
+  return tx.q(
+    `SELECT c.id, c.container_no, c.container_type, c.status, c.owner_type,
+            c.current_office_id, c.current_depot_id, c.current_agent_id, c.shipment_id,
+            c.last_location, c.owner_stock_since, c.updated_at,
+            o.code office_code, p.code owner_partner_code,
+            d.code depot_code, ag.code agent_code,
+            COALESCE(s.job_no, lj.job_no) job_no,
+            lm.movement_type last_movement, lm.move_date last_movement_at,
+            lm.from_office_code, lm.to_office_code
+       FROM cntr_containers c
+       LEFT JOIN offices o ON o.id=c.current_office_id
+       LEFT JOIN partners p ON p.id=c.owner_partner_id
+       LEFT JOIN cntr_depots d ON d.id=c.current_depot_id
+       LEFT JOIN partners ag ON ag.id=c.current_agent_id
+       LEFT JOIN shipments s ON s.id=c.shipment_id
+       LEFT JOIN LATERAL (
+         SELECT s2.job_no FROM cntr_owner_charges oc
+           JOIN shipments s2 ON s2.id=oc.shipment_id
+          WHERE oc.container_id=c.id ORDER BY oc.id DESC LIMIT 1
+       ) lj ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT m.movement_type, m.move_date,
+                fo.code from_office_code, tfo.code to_office_code
+           FROM cntr_movements m
+           LEFT JOIN offices fo ON fo.id=m.from_office_id
+           LEFT JOIN offices tfo ON tfo.id=m.to_office_id
+          WHERE m.container_id=c.id ORDER BY m.id DESC LIMIT 1
+       ) lm ON TRUE
+      ORDER BY c.id DESC`
+  );
+}

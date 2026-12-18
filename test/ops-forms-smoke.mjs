@@ -183,7 +183,7 @@ try {
   // ---------------------------------------------------------------- container management
   await page.keyboard.press('9');
   await page.locator('#view-containers').waitFor({ state: 'visible' });
-  assert.equal(await page.locator('[data-cntrtab]').count(), 5);
+  assert.equal(await page.locator('[data-cntrtab]').count(), 7);
   log('Container Management view opened via keyboard shortcut 9');
 
   await page.locator('[data-cntrtab="depots"]').click();
@@ -231,6 +231,67 @@ try {
   const completeResult = await submitForm('complete agent task');
   assert.match(completeResult, /"status"\s*:\s*"DONE"/);
   assert.match(completeResult, /"charge_code"\s*:\s*"TRK"/);
+
+  // ---------------------------------------------------------------- container owners / refunds
+  await page.locator('[data-cntrtab="owners"]').click();
+  await openForm('cntrOwnerNew');
+  await fill({ partner_id: 6, owner_code: '', currency: 'USD', payment_terms: 30, daily_lease_rate: 25, deposit_required: 500, active: true, notes: `Smoke owner ${stamp}` });
+  const ownerRegisterResult = await submitForm('register container owner');
+  assert.match(ownerRegisterResult, /"owner_code"\s*:\s*"OWN-VEN-MSC"/);
+  const ownerId = (await (await fetch(`${base}/api/containers/owners`)).json()).owners[0].id;
+
+  await openForm('cntrOwnerCharge');
+  await fill({
+    owner_id: ownerId, container_id: containerId, shipment_id: sid, office_id: 1,
+    charge_type: 'LEASE_RENT', direction: 'TO_OWNER', amount: 150, currency: 'USD',
+    charge_date: '2026-02-18', due_date: '2026-03-20', reference_no: `LEASE-${stamp}`,
+    charge_code: 'STOR', push_to_job: true, notes: `Smoke lease ${stamp}`,
+  });
+  const ownerChargeResult = await submitForm('add owner charge');
+  assert.match(ownerChargeResult, /"layer"\s*:\s*"COST"/);
+  assert.match(ownerChargeResult, /"charge_code"\s*:\s*"STOR"/);
+
+  await openForm('cntrOwnerSettle');
+  await fill({ owner_id: ownerId, direction: 'TO_OWNER', amount: 100, settlement_date: '2026-02-19', charge_ids: '', office_id: 1, reference_no: `OWN-PAY-${stamp}`, currency: 'USD' });
+  const settleResult = await submitForm('settle owner charges');
+  assert.match(settleResult, /"settlement_no"\s*:\s*"OS-/);
+
+  await openForm('cntrOwnerReturn');
+  await fill({
+    container_id: containerId, owner_id: ownerId, office_id: 2, depot_id: depotId,
+    return_date: '2026-02-20', condition: 'GOOD', direction: 'FROM_OWNER', amount: 75,
+    reference_no: `RET-${stamp}`, notes: `Smoke return ${stamp}`,
+  });
+  const returnResult = await submitForm('return to owner stock');
+  assert.match(returnResult, /"status"\s*:\s*"AVAILABLE"/);
+  assert.match(returnResult, /"direction"\s*:\s*"FROM_OWNER"/);
+  const ownersAfterReturn = await (await fetch(`${base}/api/containers/owners`)).json();
+  assert.ok(ownersAfterReturn.owners.find((o) => o.id === ownerId)?.in_stock >= 1, 'owner stock count not updated');
+
+  await openForm('cntrOwnerStatement');
+  await fill({ owner_id: ownerId });
+  const statementResult = await submitForm('owner statement');
+  assert.match(statementResult, /"open_balances"/);
+  assert.match(statementResult, /"stock"/);
+
+  await page.locator('[data-cntrtab="reports"]').click();
+  const reportText = await page.locator('#view-containers').innerText();
+  assert.match(reportText, /Agent stock report/i);
+  assert.match(reportText, /Container owners report/i);
+  assert.match(reportText, /Container movement status/i);
+  const agentStock = await (await fetch(`${base}/api/containers/agent-stock`)).json();
+  assert.ok(agentStock.agents.find((a) => a.agent_code === 'AG-DUBAI')?.total >= 1, 'agent stock report missing AG-DUBAI');
+  const movementStatus = await (await fetch(`${base}/api/containers/movement-status`)).json();
+  const moved = movementStatus.containers.find((c) => c.container_no === `SMCU${stamp}`);
+  assert.ok(moved?.owner_stock_since, 'movement status missing owner-stock date');
+  assert.equal(moved?.owner_partner_code, 'VEN-MSC', 'movement status missing owner');
+  assert.equal(moved?.job_no, 'SHP-3007', 'movement status missing last job');
+  log('container owners: charges, settlement, refund and owner-stock return posted per branch');
+
+  await page.locator('[data-cntrtab="owners"]').click();
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-owners.png') });
+  await page.locator('[data-cntrtab="reports"]').click();
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-reports.png') });
 
   await page.locator('[data-cntrtab="branches"]').click();
   const branchText = await page.locator('#view-containers').innerText();
@@ -348,7 +409,7 @@ try {
   await openForm('opTradeDoc');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/trade-document-form.png') });
   await closeModal();
-  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png and container-form.png');
+  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-form.png, container-owners.png and container-reports.png');
 
   const health = await (await fetch(`${base}/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);
