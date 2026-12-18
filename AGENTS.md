@@ -100,6 +100,7 @@ erp/
 7. `demurrage_detention.sql` — `cntr_det_slabs` (seeded AE/JEA, NL/ROT, SG/SIN, US/LAX), DEM/DET cost account `5110`
 8. `detention_tariff_apply.sql` — `cntr_det_slabs.unlocode`, `cntr_det_applications`
 9. `container_damage_repair.sql` — `cntr_damage_repairs`, charge code `REP`
+10. `det_customer_billing.sql` — `bill_to`, `customer_id`, `customer_charge_id`, `customer_amount`, `customer_currency` on `cntr_det_applications`
 
 `openDb()` runs `ensureSchema()` (core schema) then all migrations on every start; `openMemoryDb()` runs them for tests.
 
@@ -115,7 +116,7 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - Logistics: `/api/logistics/milestones`, `/container-operations`, `/documents`, `/trade-documents`
 - Containers: `/api/containers` (+ `?job_no=`, `?office_id=`, `?status=`), `/depots`, `/movements`, `/tasks`, `/tasks/:id/status`, `/branch-summary`, `/attach`, `/backfill`
 - Owners: `/api/containers/owners`, `/owner-charges`, `/owner-settlements`, `/owner-stock-return`, `/owner-statement`, `/agent-stock`, `/movement-status`, `/partner-history`, `/owner-containers`
-- DEM/DET: `/api/containers/det-slabs`, `/det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply`, `/det-applications`
+- DEM/DET: `/api/containers/det-slabs`, `/det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply`, `/det-applications`, `/det-applications/:id/invoice`
 - Damage: `/api/containers/damage-repairs`, `/damage-repairs/:id/post`, `/damage-summary`
 - WMS / fleet / payroll / FX / bank / reports / dashboard / anomalies
 - AI: `/api/ai/extract`, `/api/ai/documents`, `/api/ai/draft` (copilot), `/api/ai/confirm`, `/api/ai/parse-command`
@@ -127,7 +128,7 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - Charges: `addShipmentCharge(tx, shipmentIdOrJob, { charge_code, layer: 'SELL'|'COST', qty, unit_rate | amount, description, vendor_id, source_type }, user)` defaults `charge_type` to `ESTIMATED`.
 - Owner charges (`container_owners.mjs`): `TO_OWNER` = money owed to owner -> job COST line; `FROM_OWNER` = recovery/refund from owner -> job SELL line. Optional `push_to_job`.
 - **Auto-registration**: `attachContainerToJob(tx, { container_no, shipment_id, container_type, owner_partner_id, current_agent_id, ... }, user)` creates/links the container, calls `ensureOwner` (`OWN-<partner code>`), records OWNER/AGENT history and (by default) posts a `GATE_OUT` movement. It is called from `createBooking`, `createFreightBooking`, `updateShippingDocuments`, `postContainerOperation` (via `registerJobContainers`) and `backfillContainerRegisters` (seed end + server start). Container numbers are parsed with `parseContainerNumbers` (`/^[A-Z]{2,5}\d{4,8}$/`).
-- DEM/DET apply: `previewContainerTariff` / `applyDetentionDemurrageTariff` resolve country/port from explicit input -> job `pol`/`pod` UN/LOCODE -> single port of country, and free time from the container `free_until` (or request). Dates may come back from PGlite as JS `Date` — always normalise with `dateOnly()`.
+- DEM/DET apply: `previewContainerTariff` / `applyDetentionDemurrageTariff` resolve country/port from explicit input -> job `pol`/`pod` UN/LOCODE -> single port of country, and free time from the container `free_until` (or request). Dates may come back from PGlite as JS `Date` — always normalise with `dateOnly()`. `bill_to` is `OWNER` (default: owner charge COST/SELL, optional push to Job ID), `CUSTOMER` (SELL `DEM`/`DET` WIP charge on the Job ID) or `BOTH`. `shipment_id` may be an id or Job number and is always resolved to the numeric id. `invoiceDetentionApplication` (`POST /api/containers/det-applications/:id/invoice`) bills only the customer leg via `invoiceShipment({ charge_ids, skip_outlays: true })`.
 - Damage/repair: payer/collector roles `OWNER | AGENT | COMPANY`; COMPANY -> `REP` COST/SELL on the job; OWNER -> owner charge (`REPAIR` FROM_OWNER / `DAMAGE` TO_OWNER); AGENT -> agent receivable/payable. Posting sets status `SETTLED`.
 
 ## 8. Frontend conventions (`web/app.js`)

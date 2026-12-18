@@ -1,6 +1,6 @@
 # ROADMAP.md — FreightLedger ERP
 
-> Last updated: **2026-12-18** (commit `6a43301`). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
+> Last updated: **2026-12-18** (commit `b84879a`). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
 > Working rules and conventions: `AGENTS.md`. Status snapshot: `PROGRESS.md`.
 
 ## Phase 0 — Foundation & accounting core — SHIPPED
@@ -38,10 +38,11 @@
 - [x] Copilot NVOCC skills: container status, tariff preview/apply, agent stock, owner containers, owner statement, job HBL, damage register
 - [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
 
-## Phase 3 — NVOCC billing depth — NEXT (planned)
+## Phase 3 — NVOCC billing depth — IN PROGRESS
 
-- [ ] **Customer-side DEM/DET billing** — apply the same slab engine to bill the consignee/customer (`SELL` on the Job ID) in addition to the owner-side cost, with a single application producing both legs and a customer detention invoice.
-  - Acceptance: `POST /api/containers/det-apply` supports `bill_to: 'CUSTOMER' | 'OWNER' | 'BOTH'`; customer leg posts a `DET`/`DEM` SELL charge; smoke test covers it.
+- [x] **Customer-side DEM/DET billing** — shipped in `b84879a`. `POST /api/containers/det-apply` accepts `bill_to: 'OWNER' | 'CUSTOMER' | 'BOTH'`; the customer leg posts a `DEM`/`DET` SELL charge (WIP) on the Job ID; `POST /api/containers/det-applications/:id/invoice` (UI **Invoice customer**) bills only that charge with VAT/margin guard; copilot understands "bill customer"/"bill both". Smoke test covers BOTH + invoice + copilot customer apply.
+- [ ] **Customer DEM/DET FX conversion** — when the slab currency differs from the Job currency, convert the customer leg with the job's FX rate (currently the tariff amount is posted in Job currency, same as owner-charge push-to-job) and show both amounts on the application.
+  - Acceptance: application stores `customer_amount` in job currency + tariff currency total; invoice totals match converted amounts.
 - [ ] **Lease accrual automation** — accrue daily lease rent per owner from `daily_lease_rate` and container holding period; expose "lease accrued vs charged" in owner statement.
   - Acceptance: a period job generates lease charges for containers held by an agent; idempotent per container/period.
 - [ ] **Free-time expiry alerts / dashboard** — list containers whose `free_until` is within N days or overdue, with estimated exposure using the applicable slabs.

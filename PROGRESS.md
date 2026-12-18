@@ -1,6 +1,6 @@
 # PROGRESS.md — FreightLedger ERP
 
-> Status snapshot: **2026-12-18** · branch `main` · latest commit `6a43301` (pushed to `CFI21/freightledger-erp`)
+> Status snapshot: **2026-12-18** · branch `main` · latest commit `b84879a` (pushed to `CFI21/freightledger-erp`)
 > Verification: `npm test` **16/16 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
@@ -17,6 +17,8 @@
 | 7 | Container Management view (`9`): depots, container master, movements, agent tasks, branch summary | `7b31b0b` | Movement/task fees post billable charges to the Job ID |
 | 8 | Container owners: owner register, owner charges/refunds, settlements, stock return, statement, agent stock, movement status reports | `ec1ad5b` | `TO_OWNER` -> COST job line, `FROM_OWNER` -> SELL job line |
 | 9 | NVOCC extension round (see §2) | `6a43301` | Partner history, DEM/DET slabs + apply engine, damage/repair, copilot skills, full shipment charge form, auto-registration, docs |
+| 10 | Customer-side DEM/DET billing on tariff applications | `b84879a` | `bill_to: OWNER / CUSTOMER / BOTH`, customer SELL `DEM`/`DET` on Job ID, customer invoice endpoint + UI action, copilot "bill customer" |
+| 11 | Project docs: `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md` | `1ea4fb2` | Working guide, status board, roadmap |
 
 ## 2. Feature status (latest round — commit `6a43301`)
 
@@ -30,8 +32,21 @@
 - Migration `src/db/demurrage_detention.sql`: `cntr_det_slabs` (country, port, applies_to DEMURRAGE/DETENTION, container type, day range, daily rate, currency, active), seeded for AE/JEA, NL/ROT, SG/SIN, US/LAX; DEM/DET cost account `5110`.
 - Migration `src/db/detention_tariff_apply.sql`: `cntr_det_slabs.unlocode`, `cntr_det_applications` (`DTA-YYYY-00001`, QUOTED/POSTED/CANCELLED, slabs_used JSONB, charge_id).
 - Service `src/services/detention_demurrage.mjs`: slab register, quote (free days then day-by-day slabs × containers), post owner charge (`TO_OWNER` COST / `FROM_OWNER` SELL, optional push to job), `previewContainerTariff`, `applyDetentionDemurrageTariff` (resolves country/port from explicit input -> job POL/POD UN/LOCODE -> single port of country; free time from container `free_until`; posts DEM/DET owner charge and marks POSTED), `listApplications`.
-- API: `GET/POST /api/containers/det-slabs`, `POST /det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply`, `GET /det-applications`.
+- API: `GET/POST /api/containers/det-slabs`, `POST /det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply`, `GET /det-applications`, `POST /det-applications/:id/invoice` (see §2.8).
 - UI: DEM/DET tab with Apply tariff, Preview, Quote, Post to owner, Add slab cards, "Applied tariff register" and slab register (with UN/LOCODE).
+
+### 2.8 Customer-side DEM/DET billing (Phase 3, item 1) — DONE (`b84879a`)
+- Migration `src/db/det_customer_billing.sql`: adds `bill_to` (default `OWNER`), `customer_id`, `customer_charge_id`, `customer_amount`, `customer_currency` to `cntr_det_applications`.
+- `applyDetentionDemurrageTariff` accepts `bill_to: OWNER | CUSTOMER | BOTH`:
+  - `OWNER` (default, backward compatible): owner charge `TO_OWNER` COST / `FROM_OWNER` SELL, optional push to Job ID.
+  - `CUSTOMER`: posts a SELL `DEM`/`DET` charge (WIP) on the Job ID for the job's customer; no owner charge.
+  - `BOTH`: one application produces both legs (owner cost + customer SELL).
+  - `shipment_id` may be an id or Job number and is always resolved to the numeric id; customer billing requires a Job ID.
+- `POST /api/containers/det-applications/:id/invoice` → `invoiceDetentionApplication`: issues the AR invoice for **only** the customer leg (`charge_ids` + `skip_outlays: true` on `invoiceShipment`), respecting VAT, margin guard and manager override; the register shows the customer charge as `INVOICED`.
+- `GET /api/containers/det-applications` now returns customer code/name, customer charge code/amount/status.
+- UI: `bill_to` selector in the Apply tariff form; applied tariff register shows **Bill to**, **Customer charge** and an **Invoice customer** action (`.detInvoice`, opens a small override form); card description updated.
+- Copilot `nvocc_container_tariff`: understands "bill customer" / "bill both" (and optional `for SHP-xxxx`), returns `bill_to`, `charge` (owner leg, nullable) and `customer_charge`.
+- Verified: smoke applies `BOTH` (DET 180 owner COST + customer SELL DET 180 WIP), invoices the customer leg (`INV-`, subtotal 180, charge becomes INVOICED, no unbilled DET sell left on the job), and copilot "apply detention tariff … for SHP-3007 and bill customer" posts a customer-only application (SELL DET 120). `npm test` 16/16.
 
 ### 2.3 Damage & repair with payer / collector roles — DONE
 - Migration `src/db/container_damage_repair.sql`: `cntr_damage_repairs` (`DR-YYYY-00001`, damage type, severity, vendor, cost/revenue, payer_role, collector_role, linked charge ids, status) + charge code `REP` (revenue 4140 / cost 5160).
@@ -83,7 +98,7 @@ Notes from the last round of fixes:
 - `dateOnly()` handles PGlite `DATE` values returned as JS `Date` (free-time resolution in tariff preview/apply).
 - Backfill query does not reference a non-existent `shipment_booking_details.id`.
 - Smoke registers its own test owner against `VEN-EMIR` because `VEN-MSC` is auto-registered as owner from seeded bookings.
-- E2E waits for the shipment sheet content (`LIVE MARGIN`) and closes Chromium in `finally` (prevents Windows hangs on failure).
+- E2E waits for the shipment sheet content (`LIVE MARGIN`) and closes Chromium in `finally` (prevents Windows hangs on failure); it now also waits for the settlement matrix content instead of a fixed 300 ms sleep.
 
 ## 5. Open questions — answered
 
@@ -97,7 +112,7 @@ Notes from the last round of fixes:
 ## 6. Known gaps / not implemented yet
 
 - No explicit `NVOCC_FCL` / `NVOCC_LCL` service types (deliberately deferred; see `ROADMAP.md`).
-- DEM/DET is posted against the container owner (`TO_OWNER` / `FROM_OWNER`); customer-facing detention/demurrage invoicing (billing the consignee directly from the slab engine) is not built yet.
+- DEM/DET customer billing posts the tariff amount in the Job currency without FX conversion when the slab currency differs (same convention as owner-charge push-to-job); no customer-side payment tracking beyond the standard AR open item.
 - Tariff slabs are seeded for 4 ports (AE/JEA, NL/ROT, SG/SIN, US/LAX); more ports/countries are added through the form or SQL.
 - No lease accrual automation (daily lease rate is stored on the owner, not accrued daily).
 - No auth/RBAC beyond the `X-User` header demo switch; single-process PGlite (no server PostgreSQL deployment guide yet).
