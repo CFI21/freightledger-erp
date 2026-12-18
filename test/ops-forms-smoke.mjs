@@ -13,7 +13,7 @@ const port = 3400 + Math.floor(Math.random() * 400);
 const base = `http://127.0.0.1:${port}`;
 const child = spawn(process.execPath, ['src/server.mjs'], {
   cwd: ROOT,
-  env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: `data/pgdb_ops_smoke_${Date.now()}`, LOG_LEVEL: 'silent' },
+  env: { ...process.env, DEV_DEMO_PASSWORDS: '1', PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: `data/pgdb_ops_smoke_${Date.now()}`, LOG_LEVEL: 'silent' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let serverLog = '';

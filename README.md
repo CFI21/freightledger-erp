@@ -27,15 +27,14 @@ Useful environment variables:
 
 ## Sign in
 
-The first time you start the server, seeded demo users have initial passwords that must be changed on sign-in:
+**No passwords are stored in source or shown on the sign-in screen.** On an empty database the first boot creates initial passwords that must be changed on sign-in:
 
 | User ID | Initial password | Role |
 |---|---|---|
-| `admin` | `Admin@2026!` | ADMIN |
-| `manager` | `Manager@2026!` | MANAGER |
-| `accountant` | `Accountant@2026!` | ACCOUNTANT |
-| `operator` | `Operator@2026!` | OPERATOR |
-| `rot.manager` | `RotManager@2026!` | MANAGER (Rotterdam) |
+| `admin` | `ADMIN_INITIAL_PASSWORD` env var, else a random password printed once in the server log | ADMIN |
+| `manager`, `accountant`, `operator`, `rot.manager` | random one-time password printed once in the server log | MANAGER / ACCOUNTANT / OPERATOR / MANAGER (Rotterdam) |
+
+For local demos and the automated tests, start with `DEV_DEMO_PASSWORDS=1` to restore the fixed quick-start demo passwords (defined in `src/core/security.mjs`). Never enable that flag on a public host.
 
 After login the server returns a Bearer token and sets an `HttpOnly; SameSite=Strict` cookie. Subsequent API calls must include the cookie or `Authorization: Bearer <token>`. `/api/health` is public and returns minimal data when anonymous.
 
@@ -150,17 +149,17 @@ Trial Balance, P\&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Agi
 ## Tests
 
 ```bash
-npm test           # 18 ledger/API/browser acceptance checks (incl. authentication & RBAC, FX reciprocal)
+npm test           # 19 ledger/API/browser acceptance checks (incl. authentication & RBAC, FX reciprocal, zero-cost edition)
 npm run smoke:ops  # browser smoke test of login + forced password change, every form, trade documents, container management, owner refunds, DEM/DET tariffs, damage/repair, copilot skills and reports
 ```
 
-Runs 18 acceptance checks on an in-memory PostgreSQL plus the live server: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, FX rate lookup (direct + 8dp reciprocal), bank reconciliation, AI extraction/NL parsing, NVOCC container/DEM-DET/damage skills, **authentication & RBAC** (no anonymous access, `X-User` ignored, scrypt passwords, session revocation, lockout after 5 failed attempts, login audit log, operator cannot manage users or see the user directory), and a Playwright E2E smoke test of the UI (login, forced first-login password change, navigation).
+Runs 19 acceptance checks on an in-memory PostgreSQL plus the live server: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, FX rate lookup (direct + 8dp reciprocal), bank reconciliation, AI extraction/NL parsing, NVOCC container/DEM-DET/damage skills, **authentication & RBAC** (no anonymous access, `X-User` ignored, scrypt passwords, session revocation, lockout after 5 failed attempts, login audit log, operator cannot manage users or see the user directory), and a Playwright E2E smoke test of the UI (login, forced first-login password change, navigation), plus the **zero-cost edition** check (no default passwords in source/HTML, random one-time bootstrap, `ADMIN_INITIAL_PASSWORD`, first-run detection, Gemini key validation, offline rule-based `parseCommand`).
 
 ## Demo data
 
 `npm run seed` loads HQ + Jebel Ali + Rotterdam + Singapore, dual-role sub-agents, FX rates, 7 shipments, posted accruals/invoices/settlements, WMS slab billing, fleet/payroll, FX revaluation, bank reconciliation and anomaly examples. Seed is idempotent: it skips a database that already has offices.
 
-The seeded users are listed under **[Sign in](#sign-in)**. Every demo account starts with `must_change_password = TRUE`, so the first sign-in opens a modal that forces a new password (min 10 chars, mixed case, a digit and a symbol) before the console is usable. The server log prints `[security] N user(s) still use a demo password` while any demo password remains in use.
+The seeded users are listed under **[Sign in](#sign-in)**. Every seeded account starts with `must_change_password = TRUE`, so the first sign-in opens a modal that forces a new password (min 10 chars, mixed case, a digit and a symbol) before the console is usable. Initial passwords: `admin` takes `ADMIN_INITIAL_PASSWORD` when set, otherwise every seeded user gets a random 14-char password printed **once** in the server log (`[security] INITIAL PASSWORD for <user>: …  (shown once; must change on first login)`). The server log prints `[security] N user(s) still use an initial password` while any one remains in use. `DEV_DEMO_PASSWORDS=1` restores the fixed test-only passwords and must never be set on a public host.
 
 ## Authentication & user management
 
@@ -180,7 +179,8 @@ The app is one HTTP process (Fastify serves `web/` + `/api`), listens on `PORT`,
 | `Dockerfile` | Node 22 slim image → `npm ci --omit=dev` → `node src/server.mjs`, healthcheck on `GET /api/health`, volume `/app/data` |
 | `docker-compose.yml` | `app` + `caddy` (automatic HTTPS), named volume `freighter_data` for the DB |
 | `Caddyfile` | Reverse proxy for `{$DOMAIN}` (Let's Encrypt / ZeroSSL certs) |
-| `.env.example` | `DOMAIN`, `COOKIE_SECURE=1`, `CORS_ORIGIN`, `SESSION_HOURS`, login throttling |
+| `.env.example` | `DOMAIN`, `COOKIE_SECURE=1`, `CORS_ORIGIN`, `SESSION_HOURS`, login throttling, `ADMIN_INITIAL_PASSWORD`, `GEMINI_API_KEY` |
+| `render.yaml` | Render Blueprint (free plan) — see **Free edition** below |
 
 ```bash
 cp .env.example .env        # set DOMAIN=erp.yourdomain.com (DNS A record -> VPS IP)
@@ -196,3 +196,12 @@ Production checklist:
 - **Firewall** — expose only 80/443 (Caddy); the app container port 3000 is not published.
 - **Scale** — PGlite is single-process. Multiple instances / HA need server PostgreSQL (Phase 5 roadmap item; `src/db/pool.mjs` is the only swap point).
 - **Without Docker** — `npm ci --omit=dev`, `PORT=3000 HOST=127.0.0.1 ERP_DB_DIR=/var/lib/freightledger/pgdb COOKIE_SECURE=1 node src/server.mjs` under systemd, with Nginx/Caddy for TLS.
+
+### Free edition (zero-cost AI, free hosting)
+
+Everything runs with **no paid services**:
+
+- **AI features are free by default** — the command bar / copilot (`POST /api/ai/draft`, `/api/ai/parse-command`) and vendor-bill extraction run on the built-in deterministic rule engine (no key, no network, no data leaves the server). Optional upgrade: set `GEMINI_API_KEY` (Google AI Studio free-tier key) and commands the rules do not cover fall back to Gemini Flash free tier; an invalid/absent key silently stays rules-only. `GET /api/ai/status` reports the active mode (`rules-only` / `rules+gemini`).
+- **No hard-coded passwords** — the sign-in screen no longer contains demo credentials. On an empty database the first boot sets the `admin` password from `ADMIN_INITIAL_PASSWORD` (or a random one printed once in the log); every other seeded user gets a random one-time password printed once. All are forced to change on first sign-in. `DEV_DEMO_PASSWORDS=1` re-enables the old published demo passwords for local demos and the automated tests only — never on a public host.
+- **Free hosting (Render free tier, HTTPS + free `*.onrender.com` subdomain)** — `render.yaml` is a ready Blueprint: push the repo, Render → **New → Blueprint** → pick this repo → set `ADMIN_INITIAL_PASSWORD` (and optionally `GEMINI_API_KEY`). Free plan limits: sleeps after ~15 min idle and uses an **ephemeral disk**, so on wake the PGlite directory is re-seeded fresh (fine for a demo/pilot, not for keeping entered data). For persistent data attach the 1 GB paid disk (uncomment `disk:` in `render.yaml`) or use any VPS with `docker-compose.yml` (persistent volume; the software is free).
+- **Other free hosts** — anything that can run `npm ci --omit=dev` + `node src/server.mjs` with a writable data directory (Fly.io, Koyeb, free VPS tier). Requirements: `PORT` from the platform, `HOST=0.0.0.0`, `ERP_DB_DIR` inside the writable/persistent path, HTTPS in front with `COOKIE_SECURE=1`.

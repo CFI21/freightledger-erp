@@ -16,6 +16,7 @@ import { dec, fmt, today } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
 import { emitEvent } from './events.mjs';
 import { nlParse, findPartnerByQuery } from './ai_extract.mjs';
+import { parseCommand } from './ai_free.mjs';
 
 export async function fixBestOpenItems(amount, sign, items, desc) {
   return [];
@@ -26,7 +27,7 @@ const addDaysStr = (dateStr, n) => { const d = new Date(`${dateStr}T00:00:00Z`);
 
 /** Natural-language command bar -> NVOCC / container skills, SOA or vendor-bill draft (nothing is posted for drafts). */
 export async function copilot(tx, text, user) {
-  const nl = await nlParse(text);
+  const nl = await parseCommand(text); // rules first; optional free Gemini tier only when rules do not cover the command
   const raw = String(text || '');
   const lower = raw.toLowerCase();
   const containerNo = (raw.match(CONTAINER_RE) || [])[1]?.toUpperCase() || null;

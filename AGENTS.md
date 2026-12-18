@@ -67,6 +67,7 @@ erp/
       container_damage.mjs     Damage/repair records with payer/collector roles, posting, summary by owner/agent
       copilot.mjs              NL command -> draft voucher + NVOCC skills (container status, tariff, stock, statements, HBL, damage)
       ai_extract.mjs           PDF/XLSX/TXT extraction, field mapping, NL parse, partner fuzzy match
+      ai_free.mjs              Zero-cost AI layer: offline rule parser first, optional free Gemini Flash fallback (GEMINI_API_KEY), aiStatus()
     db/
       schema.sql               Core schema
       coa_seed.sql             Chart of accounts, charge codes, free-time slabs
@@ -78,8 +79,9 @@ erp/
   web/
     index.html, app.js, app.css  Keyboard-first SPA (state, refresh(), formModal(), opCard(), resultModal())
   Dockerfile, docker-compose.yml, Caddyfile, .env.example   Production deploy (Node 22 image, Caddy HTTPS, volume at /app/data)
+  render.yaml                 Render free-tier Blueprint (free plan, HTTPS *.onrender.com, ADMIN_INITIAL_PASSWORD / GEMINI_API_KEY sync:false)
   test/
-    run-tests.mjs              18 acceptance checks (17 API/DB incl. Security + 1 Playwright E2E)
+    run-tests.mjs              19 acceptance checks (18 API/DB incl. Security + Zero-cost edition + 1 Playwright E2E)
     ops-forms-smoke.mjs        Full browser smoke incl. containers, owners, DEM/DET, damage, copilot skills
   preview/                     Screenshots produced by the smoke test (committed)
   README.md, AGENTS.md, PROGRESS.md, ROADMAP.md
@@ -196,8 +198,9 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 | Should the uncommitted work be finished/tested/committed first? | Done — commit `6a43301` contains tariff apply, damage/repair, partner history, copilot skills, shipment charge form and auto-registration. |
 | Create `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`? | Created in this commit (repo root). |
 | How does a container journey start? | With an **acquisition**: `PURCHASE` (owned, seller kept as `acquired_from_partner_id`), `EXCHANGE` (owned, swap partner), `LEASE` (leased, lessor auto-registered as owner) or `ONE_WAY` (leased, lessor + `return_office_id` drop-off branch). Acquisition cost is recorded on the container only (no ledger posting yet). |
+| How do credentials work on a fresh deploy, and is there a free AI? | **No hard-coded passwords**: `ensureSeedCredentials` (`src/core/security.mjs`) uses `ADMIN_INITIAL_PASSWORD` (>=10 chars) for `admin` when set, otherwise generates random 14-char passwords per seeded user, hashes (scrypt) and prints each **once** to the server log (`[security] INITIAL PASSWORD for …`); all are `must_change_password=TRUE`. `DEV_DEMO_PASSWORDS=1` restores fixed test-only passwords (never on a public host). `GET /api/auth/bootstrap-status` is public and returns only `{ first_run, admin_password_set, needs_setup }`. AI: **zero-cost** — `src/services/ai_free.mjs` runs the offline deterministic rule parser first and only calls free Gemini Flash (`GEMINI_API_KEY`, format-validated, 8 s timeout) when rules do not cover the text; falls back silently to rules. `GET /api/ai/status` reports `rules-only` or `rules+gemini`. |
 | How does authentication work? | **Production sign-in** via `POST /api/auth/login` with scrypt-hashed passwords. The server returns an opaque Bearer token and stores its SHA-256 hash in `auth_sessions`; it also sets an `HttpOnly; SameSite=Strict` cookie. RBAC is enforced by `permissionFor()` in `src/core/security.mjs`. There is no `X-User` header bypass. |
-| What are the demo credentials? | `admin / Admin@2026!`, `manager / Manager@2026!`, `accountant / Accountant@2026!`, `operator / Operator@2026!`, `rot.manager / RotManager@2026!`. Every seeded account has `must_change_password=TRUE` and must set a personal password on first login. |
+| What are the demo credentials? | **None are hard-coded.** First boot sets `admin` from `ADMIN_INITIAL_PASSWORD` or a random one-time password printed once in the log; other seeded users get random one-time passwords printed once (`ensureSeedCredentials`). Every seeded account has `must_change_password=TRUE`. `DEV_DEMO_PASSWORDS=1` restores the fixed `DEMO_DEV_PASSWORDS` in `security.mjs` for local dev / automated tests only. `GET /api/auth/bootstrap-status` feeds the first-run banner on the sign-in screen (never reveals secrets). |
 
 ## 12. Known quirks / pitfalls
 

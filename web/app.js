@@ -160,6 +160,17 @@ async function boot() {
       await afterLogin();
     } else {
       showLogin('');
+      try {
+        const bs = await get('/api/auth/bootstrap-status');
+        const el = $('#firstRunHint');
+        if (bs.needs_setup) {
+          el.textContent = 'First run: sign in as admin with the initial password shown once in the server log (or ADMIN_INITIAL_PASSWORD). You will be asked to set a new password.';
+          el.classList.remove('hidden');
+        } else if (bs.first_run) {
+          el.textContent = 'First run: use the initial password printed once in the server log, then set your own password.';
+          el.classList.remove('hidden');
+        }
+      } catch (e) { /* hint is optional */ }
     }
   } catch (e) {
     $('#health').innerHTML = `<span class="dot"></span> ${esc(e.message)}`;

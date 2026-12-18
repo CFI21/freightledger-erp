@@ -248,7 +248,7 @@ await check('Security: auth required, RBAC enforced, credentials hashed, lockout
   const dbDir = `../../data/pgdb_sec_${Date.now()}`;
   const child = spawn(process.execPath, ['src/server.mjs'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
+    env: { ...process.env, DEV_DEMO_PASSWORDS: '1', PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const base = `http://127.0.0.1:${port}`;
@@ -368,7 +368,7 @@ await check('Playwright E2E: dashboard, shipment sheet and settlement matrix ren
   const dbDir = `../../data/pgdb_e2e_${Date.now()}`;
   const child = spawn(process.execPath, ['src/server.mjs'], {
     cwd: ROOT,
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
+    env: { ...process.env, DEV_DEMO_PASSWORDS: '1', PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
@@ -428,6 +428,54 @@ await check('Playwright E2E: dashboard, shipment sheet and settlement matrix ren
   } finally {
     child.kill('SIGTERM');
   }
+});
+
+// ---------------------------------------------------------------- ZERO-COST EDITION (secure bootstrap + free AI)
+await check('Zero-cost edition: no default passwords, random admin bootstrap, offline AI mode', async () => {
+  const { ensureSeedCredentials, randomInitialPassword, isFirstRun } = await import('../src/core/security.mjs');
+  const { aiStatus, geminiKey, parseCommand } = await import('../src/services/ai_free.mjs');
+  // random generator meets the policy
+  for (let i = 0; i < 20; i++) { const pw = randomInitialPassword(); assert.ok(pw.length >= 10 && /[A-Za-z]/.test(pw) && /\d/.test(pw), `weak generated password: ${pw}`); }
+  // static source check: the old published demo passwords must not appear in web/ or the seeded user map
+  const { readFileSync } = await import('node:fs');
+  const html = readFileSync(path.join(ROOT, 'web/index.html'), 'utf8');
+  assert.ok(!/Admin@2026|Tdyeqxb|Qfxazjloyx|Gtowcqan|QpqYdwnrdq/.test(html), 'sign-in page must not expose demo credentials');
+  // seeding with empty env gives random one-time passwords (never the fixed demo ones), and admin never gets the demo password
+  const { client: fc } = await openMemoryDb();
+  const { Db: DbCls } = await import('../src/core/db.mjs');
+  const fdb = new DbCls(fc);
+  await fdb.tx(async (tx) => { await seedAll(tx, { verbose: false }); });
+  const seeded = await fdb.tx(async (tx) => { await tx.run(`UPDATE users SET password_hash=NULL`); return ensureSeedCredentials(tx, { env: {} }); });
+  assert.equal(seeded.generated.length, 5, 'every seeded user must get a one-time password');
+  assert.ok(seeded.generated.every((g) => g.password !== 'Admin@2026!' && g.password.length >= 10), 'generated passwords must be random');
+  const { checkLogin } = await import('../src/core/security.mjs');
+  const first = seeded.generated.find((g) => g.username === 'admin');
+  const bad = await fdb.tx(async (tx) => checkLogin(tx, 'admin', 'Admin@2026!'));
+  assert.equal(bad.ok, false, 'demo password must not work without DEV_DEMO_PASSWORDS');
+  const good = await fdb.tx(async (tx) => { const r = await checkLogin(tx, 'admin', first.password); await tx.run(`UPDATE auth_login_log SET success=TRUE WHERE username='admin'`); return r; });
+  assert.equal(good.ok, true, 'generated admin password must sign in');
+  // ADMIN_INITIAL_PASSWORD env overrides the generated admin password only
+  await fdb.tx(async (tx) => { await tx.run(`UPDATE users SET password_hash=NULL`); });
+  const withEnv = await fdb.tx(async (tx) => ensureSeedCredentials(tx, { env: { ADMIN_INITIAL_PASSWORD: 'Deploy#Pass2026' } }));
+  assert.equal(withEnv.usedAdminEnv, true);
+  assert.ok(!withEnv.generated.some((g) => g.username === 'admin'), 'admin must not get a generated password when ADMIN_INITIAL_PASSWORD is set');
+  assert.equal(withEnv.generated.length, 4);
+  // first-run flag + free AI status + parse fallback (invalid key -> rules only, no network call)
+  assert.equal(await fdb.tx(async (tx) => isFirstRun(tx)), true, 'fresh database with no successful login is first run');
+  await fdb.tx(async (tx) => { await tx.run(`INSERT INTO auth_login_log(username, user_id, success) VALUES ('admin', 1, TRUE)`); });
+  assert.equal(await fdb.tx(async (tx) => isFirstRun(tx)), false, 'after a successful login it is no longer first run');
+  assert.equal(geminiKey({ GEMINI_API_KEY: 'AIzaSy-not-a-real-key' }), null);
+  assert.equal(geminiKey({ GEMINI_API_KEY: 'AIza' + 'A'.repeat(35) }), 'AIza' + 'A'.repeat(35));
+  const st = aiStatus({});
+  assert.equal(st.mode, 'rules-only'); assert.equal(st.rule_parser, true); assert.equal(st.llm, null);
+  const stBad = aiStatus({ GEMINI_API_KEY: 'short' });
+  assert.equal(stBad.mode, 'rules-only');
+  assert.match(stBad.note, /not a valid/i);
+  const stKey = aiStatus({ GEMINI_API_KEY: 'AIza' + 'A'.repeat(35) });
+  assert.equal(stKey.mode, 'rules+gemini'); assert.equal(stKey.llm.free_tier, true);
+  const parsed = await parseCommand('apply detention tariff for MSCU1234567 at JEA 2026-03-05..06 for SHP-3007 and bill customer', {});
+  assert.equal(parsed.source, 'rules'); assert.equal(parsed.job_no, 'SHP-3007');
+  await fc.close();
 });
 
 await client.close();

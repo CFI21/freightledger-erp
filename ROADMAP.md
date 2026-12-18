@@ -67,9 +67,12 @@
 
 ## Phase 5 — Platform, integration & scale — PLANNED
 
-- [x] **Authentication & RBAC** — real login with user ID + password, scrypt hashes, hashed opaque session tokens, login lockout, CSRF protection, security headers, role-based permissions and user management UI. Replaces the old `X-User` header. (Shipped in this commit.)
+- [x] **Authentication & RBAC** — real login with user ID + password, scrypt hashes, hashed opaque session tokens, login lockout, CSRF protection, security headers, role-based permissions and user management UI. Replaces the old `X-User` header. (Shipped in `4596a10`.)
 - [ ] **Server PostgreSQL deployment** — run against a PostgreSQL server (not only PGlite on disk), connection pooling, backups, migration runner. The schema and migrations are PostgreSQL-compatible; `src/db/pool.mjs` is the only file that needs a connection-pool swap.
   - Partial: containerised single-node deploy shipped (`Dockerfile`, `docker-compose.yml` with Caddy HTTPS + `freighter_data` volume, `Caddyfile`, `.env.example`, README **Deployment** section). PGlite on a persistent volume, one process.
+- [x] **Zero-cost edition** — no hard-coded credentials (random one-time bootstrap or `ADMIN_INITIAL_PASSWORD`, forced change on first login), offline-first AI with optional free Gemini Flash fallback (`src/services/ai_free.mjs`, `GET /api/ai/status`), Render free-tier Blueprint (`render.yaml`), `GET /api/auth/bootstrap-status` first-run banner. (Shipped in the zero-cost commit.)
+- [ ] **Public go-live** — deploy the repo to Render (Blueprint -> set `ADMIN_INITIAL_PASSWORD`; free tier has ephemeral disk) or a VPS with `docker-compose.yml` (persistent volume). Blocked on host access: the built-in publish tool returns `Unknown MCP connectionId` from this machine.
+- [ ] **Backups & restore runbook** — scheduled copy of `ERP_DB_DIR` (PGlite data directory) with restore test.
 - [ ] **Per-office data scoping** — filter lists by the user's `office_id` unless role is ADMIN; restrict cross-branch reads/writes and add office-level dashboards.
 - [ ] **Carrier / agent EDI & imports** — container movement EDI (EDIFACT/JSON), CSV import for bookings, container lists and tariff slabs.
 - [ ] **Outbound documents** — House Bill of Lading, Arrival Notice, Delivery Order, Debit/Credit notes as generated PDFs.

@@ -1,0 +1,44 @@
+# Render Blueprint - free-tier deployment (https://render.com, "New > Blueprint", pick this repo).
+# Free plan notes:
+#  - HTTPS is provided by Render (APP_URL is https://<service>.onrender.com); the server already
+#    trusts the reverse proxy (trustProxy) and the session cookie is HttpOnly + SameSite=Strict.
+#  - Free web services spin down after ~15 min idle and have an EPHEMERAL disk: the PGlite data
+#    directory (ERP_DB_DIR) is recreated on wake, so seeded master data + demo logins come back
+#    fresh. For persistent business data attach a paid disk (uncomment `disk:` below) or host on
+#    any VPS with docker-compose.yml (persistent volume).
+#  - No paid AI: the rule-based copilot/NL parser works offline. Optional free LLM upgrade:
+#    set GEMINI_API_KEY (Google AI Studio free tier) in the Render dashboard env.
+services:
+  - type: web
+    name: freightledger-erp
+    runtime: node
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci --omit=dev
+    startCommand: node src/server.mjs
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_VERSION
+        value: 22.23.4
+      - key: PORT
+        value: 10000
+      - key: HOST
+        value: 0.0.0.0
+      - key: ERP_DB_DIR
+        value: /opt/render/project/src/data/pgdb_working
+      - key: LOG_LEVEL
+        value: warn
+      - key: COOKIE_SECURE
+        value: "1"
+      # Initial admin password for the very first boot (>= 10 chars, letters + digits). Change it after first sign-in.
+      - key: ADMIN_INITIAL_PASSWORD
+        sync: false
+      # Optional free LLM upgrade for commands the offline rule parser does not cover.
+      - key: GEMINI_API_KEY
+        sync: false
+    # --- persistent data (paid disk; uncomment on a paid plan) ---
+    # disk:
+    #   name: freighter-data
+    #   mountPath: /opt/render/project/src/data
+    #   sizeGB: 1

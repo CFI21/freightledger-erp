@@ -12,7 +12,7 @@ import { openDb, DATA_DIR } from './db/pool.mjs';
 import { Db, fail } from './core/db.mjs';
 import {
   ensureSeedCredentials, defaultCredentialCount, checkLogin, login, sessionUser, revokeSession, revokeUserSessions,
-  changePassword, listSessions, permissionFor, can, isApprover, scryptHash, hashToken,
+  changePassword, listSessions, permissionFor, can, isApprover, scryptHash, hashToken, isFirstRun,
 } from './core/security.mjs';
 import { checkCredit } from './core/credit.mjs';
 import { getUser as lookupUser, getShipment } from './core/masters.mjs';
@@ -58,6 +58,7 @@ import {
 } from './services/reports.mjs';
 import { extractText, extractVendorBill, nlParse, findPartnerByQuery } from './services/ai_extract.mjs';
 import { copilot, copilotConfirm } from './services/copilot.mjs';
+import { parseCommand, aiStatus } from './services/ai_free.mjs';
 import { dec, fmt, today } from './core/dec.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -84,11 +85,17 @@ try {
   console.warn('[containers] backfill skipped:', e.message);
 }
 
-// Production credentials: hash the demo passwords for seeded users that have no hash yet (never overwrites).
+// Production credentials: no password is hard-coded in source. On an empty database the initial hashes are created
+// here: `admin` uses ADMIN_INITIAL_PASSWORD when set, every other seeded user gets a random one-time password that is
+// printed ONCE to this log (never persisted in plaintext). DEV_DEMO_PASSWORDS=1 keeps the old published demo
+// passwords for local development and automated tests only.
 try {
-  await db.tx(async (tx) => { await ensureSeedCredentials(tx); });
+  const out = await db.tx(async (tx) => ensureSeedCredentials(tx));
+  if (out.usedAdminEnv) console.log('[security] admin initial password taken from ADMIN_INITIAL_PASSWORD (must change on first login)');
+  for (const g of out.generated) console.log(`[security] INITIAL PASSWORD for ${g.username}: ${g.password}  (shown once; must change on first login)`);
   const n = await db.tx(async (tx) => defaultCredentialCount(tx));
-  if (n) console.warn(`[security] ${n} user(s) still use a demo password (must change on next login)`);
+  if (n) console.warn(`[security] ${n} user(s) still use an initial password (must change on next login)`);
+  if (process.env.DEV_DEMO_PASSWORDS === '1') console.warn('[security] DEV_DEMO_PASSWORDS=1: published demo passwords are in use - never do this on a public host');
 } catch (e) {
   console.warn('[security] credential init skipped:', e.message);
 }
@@ -150,7 +157,7 @@ function loginThrottled(ip, username) {
 function loginFailed(key, rec) { loginAttempts.set(key, { count: rec.count + 1, at: rec.at }); }
 
 // ---- Public routes (no session needed). Everything else requires a valid session.
-const PUBLIC_ROUTES = new Set(['GET /api/health', 'POST /api/auth/login', 'POST /api/auth/logout', 'GET /api/auth/me']);
+const PUBLIC_ROUTES = new Set(['GET /api/health', 'POST /api/auth/login', 'POST /api/auth/logout', 'GET /api/auth/me', 'GET /api/auth/bootstrap-status', 'GET /api/ai/status']);
 const isPublic = (method, path) => PUBLIC_ROUTES.has(`${method} ${path}`);
 
 /** Register a transactional JSON route. Every route is authenticated + permission-checked before it runs. */
@@ -213,6 +220,12 @@ POST('/api/auth/logout', async (tx, b, q, user, req, reply) => {
   return { ok: true };
 });
 GET('/api/auth/me', async (tx, b, q, user) => ({ user: user ? { id: user.id, username: user.username, full_name: user.full_name, role: user.role, office_id: user.office_id, must_change_password: !!user.must_change_password } : null }), { public: true });
+// Sign-in screen hint: tells whether the system was ever used (first-run claim banner) - never reveals credentials.
+GET('/api/auth/bootstrap-status', async (tx, b, q, user) => {
+  const first = await isFirstRun(tx);
+  const adm = await tx.one(`SELECT must_change_password FROM users WHERE username='admin'`);
+  return { first_run: first, admin_password_set: !!adm?.must_change_password, needs_setup: first && !!adm?.must_change_password };
+}, { public: true });
 POST('/api/auth/change-password', async (tx, b, q, user) => changePassword(tx, user.id, b.current_password, b.new_password));
 GET('/api/auth/sessions', async (tx, b, q, user) => ({ sessions: await listSessions(tx, user) }));
 POST('/api/auth/sessions/:id/revoke', async (tx, b, q, user) => {
@@ -623,8 +636,9 @@ GET('/api/ai/documents/:id', async (tx, b, q) => ({
 }));
 POST('/api/ai/draft', async (tx, b, q, user) => copilot(tx, String(b.text || ''), user));
 POST('/api/ai/confirm', async (tx, b, q, user) => copilotConfirm(tx, b.draft || b, user));
+GET('/api/ai/status', async () => aiStatus(), { public: true });
 POST('/api/ai/parse-command', async (tx, b) => {
-  const parsed = await nlParse(String(b.text || ''));
+  const parsed = await parseCommand(String(b.text || ''));
   const partner = parsed.vendor_query ? await findPartnerByQuery(tx, parsed.vendor_query) : null;
   return { ...parsed, partner: partner ? { id: partner.id, code: partner.code, name: partner.name } : null };
 });

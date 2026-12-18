@@ -8,14 +8,19 @@ const SESSION_HOURS = Number(process.env.SESSION_HOURS || 12);
 const MAX_FAILS = Number(process.env.LOGIN_MAX_FAILS || 5);
 const LOCK_MINUTES = Number(process.env.LOGIN_LOCK_MINUTES || 15);
 
-/** Demo users seeded by seed.mjs and their initial passwords (only used to create the hash on first run). */
-export const SEED_USERS = {
-  admin: { password: 'Admin@2026!', role: 'ADMIN' },
-  manager: { password: 'Manager@2026!', role: 'MANAGER' },
-  accountant: { password: 'Accountant@2026!', role: 'ACCOUNTANT' },
-  operator: { password: 'Operator@2026!', role: 'OPERATOR' },
-  'rot.manager': { password: 'RotManager@2026!', role: 'MANAGER' },
-};
+/** Seeded roles created by seed.mjs (no passwords are stored in source). */
+export const SEED_ROLES = { admin: 'ADMIN', manager: 'MANAGER', accountant: 'ACCOUNTANT', operator: 'OPERATOR', 'rot.manager': 'MANAGER' };
+export const SEED_USERS = Object.fromEntries(Object.keys(SEED_ROLES).map((u) => [u, { role: SEED_ROLES[u] }]));
+
+/** Random initial password: 14 chars, guarantees upper/lower/digit/symbol (meets the change-password policy). */
+export function randomInitialPassword() {
+  const pick = (set) => set[randomBytes(1)[0] % set.length];
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ', lower = 'abcdefghijkmnopqrstuvwxyz', digits = '23456789', sym = '!@#%^*-_+=?';
+  const base = [pick(upper), pick(lower), pick(digits), pick(sym)];
+  while (base.length < 14) base.push(pick(upper + lower + digits + sym));
+  for (let i = base.length - 1; i > 0; i--) { const j = randomBytes(1)[0] % (i + 1); [base[i], base[j]] = [base[j], base[i]]; }
+  return base.join('');
+}
 
 export function scryptHash(password, saltHex = randomBytes(16).toString('hex')) {
   const derived = scryptSync(String(password), Buffer.from(saltHex, 'hex'), KEY_LEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
@@ -37,14 +42,42 @@ export function verifyPassword(password, stored) {
 
 export const hashToken = (token) => createHash('sha256').update(String(token)).digest('hex');
 
-/** Create the password hash for every seed user that does not have one yet (idempotent; works on empty DBs too). */
-export async function ensureSeedCredentials(tx) {
+/**
+ * Create initial password hashes for seeded users that have none yet (idempotent; never overwrites an existing hash).
+ * Passwords are NOT hard-coded in source:
+ *  - ADMIN_INITIAL_PASSWORD env (>=10 chars, letters+digits) sets the `admin` password.
+ *  - every other seeded user gets a random password returned in `generated` so the server can print it ONCE at boot.
+ *  - DEV_DEMO_PASSWORDS=1 (local dev / automated tests only) uses the old published demo passwords.
+ * Returns { generated: [{username, password}], usedAdminEnv: boolean }.
+ */
+export async function ensureSeedCredentials(tx, opts = {}) {
+  const env = opts.env || process.env;
+  const devPasswords = env.DEV_DEMO_PASSWORDS === '1';
+  const adminPw = env.ADMIN_INITIAL_PASSWORD || '';
+  if (adminPw && String(adminPw).length < 10) fail(422, 'ADMIN_INITIAL_PASSWORD must be at least 10 characters');
+  const generated = [];
+  let usedAdminEnv = false;
   for (const [username, spec] of Object.entries(SEED_USERS)) {
     const existing = await tx.one(`SELECT id, password_hash FROM users WHERE username=$1`, [username]);
-    if (!existing) continue;
-    if (!existing.password_hash) await tx.run(`UPDATE users SET password_hash=$2, must_change_password=TRUE WHERE id=$1`, [existing.id, scryptHash(spec.password)]);
+    if (!existing || existing.password_hash) continue;
+    let pw;
+    if (username === 'admin' && adminPw) { pw = String(adminPw); usedAdminEnv = true; }
+    else if (devPasswords) { pw = DEMO_DEV_PASSWORDS[username]; }
+    else { pw = randomInitialPassword(); generated.push({ username, password: pw }); }
+    await tx.run(`UPDATE users SET password_hash=$2, must_change_password=TRUE WHERE id=$1`, [existing.id, scryptHash(pw)]);
   }
+  return { generated, usedAdminEnv };
 }
+const DEMO_DEV_PASSWORDS = { admin: 'Admin@2026!', manager: 'Manager@2026!', accountant: 'Accountant@2026!', operator: 'Operator@2026!', 'rot.manager': 'RotManager@2026!' };
+
+/** True while no successful sign-in was ever recorded (fresh deployment: nobody has claimed the system yet). */
+export async function isFirstRun(tx) {
+  const successLogins = Number(await tx.val('SELECT COUNT(*)::int FROM auth_login_log WHERE success=TRUE'));
+  return successLogins === 0;
+}
+
+/** Admin reset-password generator (used by the user management UI/API). */
+export function generatePassword() { return randomInitialPassword(); }
 
 /** Number of active users still using an initial/demo password. */
 export async function defaultCredentialCount(tx) {

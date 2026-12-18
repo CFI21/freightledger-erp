@@ -17,6 +17,8 @@ services:
       LOGIN_MAX_FAILS: ${LOGIN_MAX_FAILS:-5}
       LOGIN_LOCK_MINUTES: ${LOGIN_LOCK_MINUTES:-15}
       COOKIE_SECURE: ${COOKIE_SECURE:-1}
+      ADMIN_INITIAL_PASSWORD: ${ADMIN_INITIAL_PASSWORD:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
     volumes:
       - freighter_data:/app/data
     expose:

@@ -1,7 +1,7 @@
 # PROGRESS.md — FreightLedger ERP
 
-> Status snapshot: **2026-12-18** · branch `main` · latest commit `77e4ea3` (pushed to `CFI21/freightledger-erp`)
-> Verification: `npm test` **18/18 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
+> Status snapshot: **2026-12-18** · branch `main` · latest commit *(this commit)* (pushed to `CFI21/freightledger-erp`)
+> Verification: `npm test` **19/19 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
 ## 1. Milestones shipped
@@ -23,9 +23,11 @@
 | 13 | Container journey starting from acquisition: purchase, exchange, lease or one-way lease | `14bf61d` | `container_journey.sql`, `POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal, copilot `nvocc_container_journey` |
 | 14 | Booking projection & sourcing decision engine (demand vs available stock, surplus/shortfall, purchase/lease/rent/one-way recommendations) | `77e4ea3` | `src/services/container_projection.mjs`, `GET /api/containers/booking-projection`, Reports tab `#bookingProjectionCard`, copilot `nvocc_booking_projection` |
 | 15 | **Production authentication, RBAC, user management & security hardening** | `4596a10` | `src/core/security.mjs`, `src/db/auth_sessions.sql`, login form, user management on Governance view, security headers, lockout, session revocation, audit log |
-| 16 | **Customer DEM/DET FX conversion** (Phase 3, item 2) | *(this commit)* | `src/db/det_customer_fx.sql`; shelf-currency tariff converted to Job currency at the `fx_rates` rate (or exact 8dp reciprocal); both amounts shown on the application; `fxRate` reciprocal bug fixed (`invRate`) |
+| 16 | Customer DEM/DET FX conversion (Phase 3, item 2) | `d9da78c` | `src/db/det_customer_fx.sql`; shelf-currency tariff converted to Job currency at the `fx_rates` rate (or exact 8dp reciprocal); both amounts shown on the application; `fxRate` reciprocal bug fixed (`invRate`) |
+| 17 | Deployment files: Dockerfile, docker-compose (app + Caddy HTTPS + volume), Caddyfile, .env.example, README Deployment guide | `4fe4a92` | Cold start verified on a temp DB; persistent `freighter_data` volume |
+| 18 | **Zero-cost / free edition**: no hard-coded passwords (random one-time bootstrap), free AI layer (offline rules + optional free Gemini Flash), Render free-tier Blueprint | *(this commit)* | `src/services/ai_free.mjs`, `render.yaml`, `ensureSeedCredentials`, `isFirstRun`, public `GET /api/auth/bootstrap-status`, `GET /api/ai/status` |
 
-## 2. Feature status (latest round — customer DEM/DET FX conversion)
+## 2. Feature status (latest round — zero-cost / free edition)
 
 ### 2.12 Production authentication, RBAC, user management & security hardening — DONE
 
@@ -58,7 +60,7 @@
 - Verification:
   - `npm test` security check covers: anonymous rejection, public health minimal, X-User spoof rejected, security headers, bad password 401, good login returns cookie + token, plain token never stored, password hash format, RBAC 403s, manager-vs-operator permissions, CSRF 403, admin user CRUD, self-deactivation guard, change password invalidates old password, lockout after 5 failures, login audit log, logout revokes session. Browser E2E covers forced password change, dashboard, shipment sheet and settlement matrix.
   - `npm run smoke:ops` signs in through the real login flow (demo password → forced change to `SmokeAdmin#12345`), uses the new Bearer token for API calls and exercises all forms.
-- Demo credentials (must change password on first login): `admin / Admin@2026!`, `manager / Manager@2026!`, `accountant / Accountant@2026!`, `operator / Operator@2026!`, `rot.manager / RotManager@2026!`.
+- Passwords: no hard-coded demo credentials since the zero-cost/free-hosting round (see §2.14). `DEV_DEMO_PASSWORDS=1` re-enables the old demo passwords for tests only.
 
 ### 2.13 Customer DEM/DET FX conversion (Phase 3, item 2) — DONE
 
@@ -71,6 +73,16 @@
 - **Register / UI** — applied tariff register adds a **Tariff / FX** column (`USD 180.0000 × 0.92592593`) next to **Customer charge (Job ccy)**.
 - **Copilot** (`nvocc_container_tariff`) — customer leg message shows the Job-currency amount and `(converted from USD … × fx)`; response includes `customer_fx`.
 - **Verified** (`test/ops-forms-smoke.mjs`): `BOTH` apply on the seeded EUR job `SHP-3007` converts USD 180 → EUR 166.6666 (fx `0.92592593`), invoice subtotal `166.6666`; an EUR booking + `det-apply` `CUSTOMER` checks `customer_fx`, the register row and the invoice; copilot "apply detention tariff … for SHP-3007 and bill customer" produces SELL DET `111.1111 EUR` from USD 120. `npm test` **18/18**, `npm run smoke:ops` **PASS**.
+
+### 2.14 Zero-cost / free edition (security hardening + free AI + free hosting) — DONE
+
+- **Security: no hard-coded passwords anywhere.** `SEED_USERS` in `src/core/security.mjs` now holds roles only; `ensureSeedCredentials(tx)` (run in `src/server.mjs` bootstrap) sets the initial password hash with `must_change_password=TRUE`: `admin` uses `ADMIN_INITIAL_PASSWORD` when set (>= 10 chars), every other seeded account (`manager`, `accountant`, `operator`, `rot.manager`) gets a random 14-char password (upper/lower/digit/symbol, `randomInitialPassword()`). Generated passwords are printed **once** to stdout as `[security] INITIAL PASSWORD for <user>: <pw>  (shown once; must change on first login)` — never stored in plain text, never returned by an API. `DEV_DEMO_PASSWORDS=1` restores the old fixed passwords (test only) and logs a loud warning. Startup warns `[security] N user(s) still use an initial password` while any remain.
+- **First-run detection.** `isFirstRun(tx)` = zero successful rows in `auth_login_log`. Public `GET /api/auth/bootstrap-status` returns only `{ first_run, admin_password_set, needs_setup }` (no credentials). The login screen shows a first-run banner pointing at the one-time log password; the published demo-password hint was removed from `web/index.html` and no password is published in README/AGENTS anymore.
+- **Zero-cost AI layer** `src/services/ai_free.mjs`: Tier 1 = offline deterministic rule engine (`nlParse`) — always on, no network, no cost. Tier 2 = optional free Google Gemini Flash (`GEMINI_API_KEY`, key format-validated `/^AIza[0-9A-Za-z_-]{35}$/`, 8 s timeout, JSON response), called only when the rules do not cover the text (`rulesCover()`); any failure falls back silently to rules. `parseCommand(text)` is used by `POST /api/ai/parse-command` and the copilot. Public `GET /api/ai/status` -> `{ mode: 'rules-only' | 'rules+gemini', rule_parser, offline_rules, cost: 'free', llm, note }`; an invalid key is ignored with a note (the shell's 22-char `GEMINI_API_KEY` is rejected -> `rules-only`).
+- **Free hosting — Render Blueprint** `render.yaml`: plan `free`, runtime node, `npm ci --omit=dev`, `node src/server.mjs`, health check `/api/health`, `NODE_VERSION 22.23.4`, `COOKIE_SECURE=1`, `ADMIN_INITIAL_PASSWORD` + `GEMINI_API_KEY` as `sync: false`, commented `disk:` block. Free tier sleeps after ~15 min idle and has an **ephemeral disk** (PGlite re-seeds on wake — demo/pilot only); for persistence attach the 1 GB paid disk or run `docker-compose.yml` on any VPS (persistent `freighter_data` volume, software free).
+- **Tests** — `test/run-tests.mjs` and `test/ops-forms-smoke.mjs` spawn their dev servers with `DEV_DEMO_PASSWORDS=1`; new 19th check **Zero-cost edition: no default passwords, random admin bootstrap, offline AI mode** (20 random passwords pass policy; HTML has no demo credentials; `ensureSeedCredentials` generates 5 random passwords and the old demo password is rejected; `ADMIN_INITIAL_PASSWORD` honoured with 4 generated; `isFirstRun` true -> false after a login row; Gemini key format validation; `aiStatus` modes; offline `parseCommand` returns `source: 'rules'`, job `SHP-3007`). `npm test` **19/19**, `npm run smoke:ops` **PASS**.
+- **Fresh-DB cold start verified** (temp `ERP_DB_DIR`, port 3222): `bootstrap-status` -> `{"first_run":true,"admin_password_set":true,"needs_setup":true}`; login with `ADMIN_INITIAL_PASSWORD` -> 200 with `must_change_password`; old `Admin@2026!` -> 401.
+- **Not done from this machine**: the WorkBuddy built-in publish tool fails every call with `MCP error -32602: Unknown MCP connectionId` (server `connector-proxy` degraded) and no Docker/SSH/free-host CLI is installed here — so the app is **not publicly live yet**; the repo is ready for the Render Blueprint / VPS deploy.
 
 ### 2.1 Container partner history & owner container register — DONE
 - Migration `src/db/container_partner_history.sql`: `cntr_partner_history` (container, movement, role OWNER/AGENT, from/to partner, notes) + view `v_owner_containers` (owner code via `cntr_owners`, holding agent, current status, job).
@@ -162,14 +174,14 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Acceptance suite (15 DB/API + FX reciprocal + Security + Playwright E2E) | `npm test` | **18/18 passed** |
+| Acceptance suite (15 DB/API + FX reciprocal + Security + Zero-cost edition + Playwright E2E) | `npm test` | **19/19 passed** |
 | Browser smoke of all Operations + Container Management forms incl. real login | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`; DEM/DET FX conversion block: USD slab → EUR job at reciprocal fx `0.92592593`) |
 | Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; protected routes require Bearer/cookie; `/api/auth/login`, `/api/auth/logout`, `/api/auth/users` verified |
 
 Notes from the last round of fixes:
 - Login failure counter is committed inside the login transaction so a 401 response no longer rolls back the lockout state.
 - Security check reads the spawned server's on-disk DB file (`openDb(dbDir)`) for ground-truth assertions about sessions/password hashes/login log; the in-memory PGlite used by the test process is not reliable for cross-process state checks.
-- Demo passwords are hashed at first startup via `ensureSeedCredentials`; every seeded account has `must_change_password=TRUE` and is forced to set a personal password on first UI login.
+- Initial passwords are hashed at first startup via `ensureSeedCredentials` (random one-time, or `ADMIN_INITIAL_PASSWORD` for `admin`; `DEV_DEMO_PASSWORDS=1` only for tests); every seeded account has `must_change_password=TRUE` and is forced to set a personal password on first UI login.
 - Governance view is rendered to `#view-governance` and includes Users & roles, role permissions table, Change my password and active sessions (ADMIN only).
 - `do` is a reserved SQL word — table aliases must not use it (global stock query uses `doff`).
 - Acquisition cost (`PURCHASE` price, one-way fee, exchange value) is recorded on the container only; no GL/owner-charge posting yet. Lease rent is still not accrued automatically.
