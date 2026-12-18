@@ -43,7 +43,7 @@ Useful environment variables:
 ### Step 4 — Application
 - `src/server.mjs` — Fastify routes covering masters, freight bookings, quotes, shipments, events, GL, settlements, inter-office, WMS, fleet, payroll, reports, AI, bank import and dashboard.
 - `web/` — keyboard-first split-screen console:
-  - **Operations Forms** — SEA/AIR import & export bookings, quotes, WMS, fleet/HR, JV/FX/period control, inter-office and sub-agent forms. Every button calls the same transactional API as the rest of the ERP.
+  - **Operations Forms** — SEA/AIR import & export bookings, Logistics (milestones, container stuffing/destuffing, BL/AWB references), quotes, WMS, fleet/HR, JV/FX/period control, inter-office and sub-agent forms. Every button calls the same transactional API as the rest of the ERP.
   - **Dashboard** — TB/BS/P&L invariants, AR aging, anomalies, shipment margins.
   - **Shipment sheet** — Estimated / Accrued / Actual / live margin, charge grid, timeline, invoice & milestone actions.
   - **AI voucher entry** — document viewer beside the confidence-scored extraction grid.
@@ -54,6 +54,12 @@ Useful environment variables:
 ### Freight booking creation
 
 `POST /api/bookings/freight` creates, in one transaction, a Job ID (`SE-`/`SI-`/`AE-`/`AI-` prefix), SEA or AIR reference data (vessel/flight, MBL/MAWB, HBL/HAWB, container or AWB), estimated sell/buy freight and local charges, a credit-gated confirmed booking and the `BOOKING` milestone. `GET /api/bookings` returns the booking register. The four forms live under **Operations Forms → SEA / AIR Bookings** and are also reachable from **Shipments → + SEA/AIR booking**.
+
+**Operations Forms → Logistics** adds three more forms:
+
+- `POST /api/logistics/milestones` — departure/uplift (reuses the GL event engine), arrival, customs cleared, DO release (credit-gated), POD and job close.
+- `POST /api/logistics/container-operations` — stuffing/destuffing, with the handling charge pushed to the Job ID; `GET /api/logistics/container-operations` lists operations.
+- `POST /api/logistics/documents` — update master/house BL, AWB, vessel/flight, container and POL/POD/ETD/ETA references across the shipment, booking and booking details.
 
 ## Reports
 

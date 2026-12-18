@@ -556,3 +556,104 @@ export function parseBankStatement(text) {
   }
   return { currency: null, lines };
 }
+
+// ---------------------------------------------------------------- LOGISTICS FORMS
+const LOGISTICS_STATUS = {
+  VESSEL_DEPARTURE: 'DEPARTED',
+  AIR_UPLIFT: 'DEPARTED',
+  ARRIVAL: 'ARRIVED',
+  CUSTOMS_CLEARED: 'CUSTOMS_CLEARED',
+  DO_RELEASE: 'POD',
+  POD: 'POD',
+  CLOSED: 'CLOSED',
+};
+
+/** Post a logistics milestone. Departure/uplift reuse the GL event engine; DO release reuses the credit gate. */
+export async function postLogisticsMilestone(tx, p, user) {
+  const s = await getShipment(tx, p.shipment_id);
+  const code = String(p.event_type || '').toUpperCase();
+  const status = LOGISTICS_STATUS[code];
+  if (!status) fail(422, `unsupported logistics event ${code}`);
+  const occurredAt = p.occurred_at || today();
+  if (code === 'DO_RELEASE') return releaseDo(tx, s.id, user, { override: p.override, notes: p.notes });
+  if (code === 'VESSEL_DEPARTURE' || code === 'AIR_UPLIFT') {
+    return emitEvent(tx, {
+      event_type: code, shipment_id: s.id, office_id: s.office_id,
+      payload: { date: occurredAt, notes: p.notes || null }, user,
+    });
+  }
+  await tx.run(`UPDATE shipments SET status=$2, updated_at=now() WHERE id=$1`, [s.id, status]);
+  const milestone = await tx.one(
+    `INSERT INTO shipment_milestones(shipment_id, code, occurred_at, notes, created_by) VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+    [s.id, code, occurredAt, p.notes || null, user?.id || null]
+  );
+  await tx.run(
+    `INSERT INTO shipment_events(shipment_id, event_type, payload, created_by) VALUES ($1,$2,$3,$4)`,
+    [s.id, code, json({ occurred_at: occurredAt, notes: p.notes || null }), user?.id || null]
+  );
+  return { shipment_id: s.id, job_no: s.job_no, status, milestone };
+}
+
+/** Container stuffing / destuffing with billable handling charge pushed to the Job ID. */
+export async function postContainerOperation(tx, p, user) {
+  const s = await getShipment(tx, p.shipment_id);
+  const opType = String(p.op_type || '').toUpperCase();
+  if (!['STUFFING', 'DESTUFFING'].includes(opType)) fail(422, 'op_type must be STUFFING or DESTUFFING');
+  const containers = Number(p.containers || 1);
+  if (!(containers > 0)) fail(422, 'containers must be > 0');
+  const rate = dec(p.rate_per_container || 0);
+  if (rate <= 0n) fail(422, 'rate_per_container must be > 0');
+  const executedAt = p.executed_at || today();
+  const op = await tx.one(
+    `INSERT INTO wh_operations(shipment_id, receipt_id, op_type, containers, rate_per_container, executed_at, billed)
+     VALUES ($1,$2,$3,$4,$5,$6,FALSE) RETURNING *`,
+    [s.id, p.receipt_id || null, opType, containers, fmt(rate), executedAt]
+  );
+  const total = mulRate(rate, fmt(dec(containers)));
+  const charge = await addShipmentCharge(tx, s.id, {
+    charge_code: 'THC',
+    layer: 'SELL',
+    qty: containers,
+    unit_rate: rate,
+    description: `${opType} ${containers} container(s) - ${s.job_no}`,
+    source_type: 'MANUAL',
+  }, user);
+  await tx.run(`UPDATE wh_operations SET billed=TRUE WHERE id=$1`, [op.id]);
+  return {
+    operation: op,
+    charge: { id: charge.id, charge_code: charge.charge_code, amount: charge.amount, status: charge.status },
+    total: fmt(total),
+  };
+}
+
+/** Update BL/AWB/vessel/container and routing references on a booked job. */
+export async function updateShippingDocuments(tx, p, user) {
+  const s = await getShipment(tx, p.shipment_id);
+  const fields = ['mbl_no', 'hbl_no', 'awb_no', 'vessel', 'container_no', 'container_type', 'pol', 'pod', 'etd', 'eta', 'incoterm'];
+  const sets = [];
+  const vals = [s.id];
+  for (const f of fields) {
+    if (p[f] === undefined || p[f] === null) continue;
+    sets.push(`${f}=$${vals.length + 1}`);
+    vals.push(p[f] === '' ? null : p[f]);
+  }
+  if (!sets.length) fail(422, 'no document fields supplied');
+  await tx.run(`UPDATE shipments SET ${sets.join(', ')}, updated_at=now() WHERE id=$1`, vals);
+  await tx.run(
+    `UPDATE bookings SET mbl_no=COALESCE($2,mbl_no), container_no=COALESCE($3,container_no) WHERE shipment_id=$1`,
+    [s.id, p.mbl_no || null, p.container_no || null]
+  );
+  await tx.run(
+    `UPDATE shipment_booking_details SET mbl_no=COALESCE($2,mbl_no), hbl_no=COALESCE($3,hbl_no),
+       awb_no=COALESCE($4,awb_no), vessel_flight=COALESCE($5,vessel_flight), container_no=COALESCE($6,container_no),
+       etd=COALESCE($7,etd), eta=COALESCE($8,eta), incoterm=COALESCE($9,incoterm) WHERE shipment_id=$1`,
+    [s.id, p.mbl_no || null, p.hbl_no || null, p.awb_no || null, p.vessel || null,
+     p.container_no || null, p.etd || null, p.eta || null, p.incoterm || null]
+  );
+  const updated = await getShipment(tx, s.id);
+  return {
+    shipment_id: s.id,
+    job_no: s.job_no,
+    documents: Object.fromEntries(fields.map((f) => [f, updated[f] ?? null])),
+  };
+}

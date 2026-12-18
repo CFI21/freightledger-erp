@@ -20,6 +20,7 @@ import {
   createQuote, acceptQuote, createShipment, addShipmentCharge, createBooking, releaseDo,
   wmsReceipt, wmsStorageQuote, wmsPostStorage, demurrageQuote, postFleetTrip, postPayroll,
   postCreditNote, fxRevaluation, anomalies, autoReconcile, parseBankStatement, createFreightBooking,
+  postLogisticsMilestone, postContainerOperation, updateShippingDocuments,
 } from './services/ops.mjs';
 import { emitEvent, invoiceShipment, getJobCosting } from './services/events.mjs';
 import { previewSettlement, postSettlement, applyAdvance } from './services/settlement.mjs';
@@ -271,6 +272,17 @@ GET('/api/subagents/:id/profit-share', async (tx, b, q) => profitShare(tx, num(q
 GET('/api/subagents', async (tx) => ({
   partners: await tx.q(`SELECT * FROM partners WHERE is_dual_role=TRUE ORDER BY code`),
 }));
+
+// ---------------------------------------------------------------- LOGISTICS FORMS
+POST('/api/logistics/milestones', async (tx, b, q, user) => postLogisticsMilestone(tx, b, user));
+POST('/api/logistics/container-operations', async (tx, b, q, user) => postContainerOperation(tx, b, user));
+GET('/api/logistics/container-operations', async (tx, b, q) => ({
+  operations: await tx.q(
+    `SELECT o.*, s.job_no FROM wh_operations o JOIN shipments s ON s.id=o.shipment_id ORDER BY o.id DESC LIMIT $1`,
+    [num(q.limit, 100)]
+  ),
+}));
+POST('/api/logistics/documents', async (tx, b, q, user) => updateShippingDocuments(tx, b, user));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS
 POST('/api/wms/receipts', async (tx, b, q, user) => wmsReceipt(tx, b, user));

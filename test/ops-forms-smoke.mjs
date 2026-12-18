@@ -91,11 +91,12 @@ try {
   await page.keyboard.press('8');
   await page.locator('#view-operations').waitFor({ state: 'visible' });
   assert.match(await page.locator('#view-operations').innerText(), /Operations Forms/);
-  assert.equal(await page.locator('[data-optab]').count(), 7);
+  assert.equal(await page.locator('[data-optab]').count(), 8);
   log('Operations view opened via keyboard shortcut 8');
 
   const tabs = [
     ['bookings', ['opSeaExport', 'opSeaImport', 'opAirExport', 'opAirImport']],
+    ['logistics', ['opMilestone', 'opContainerOp', 'opDocs']],
     ['quotes', ['opCreateQuote']],
     ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
     ['fleet', ['opFleet', 'opPayroll', 'opCreditNote']],
@@ -140,6 +141,23 @@ try {
     assert.match(text, /"job_no"\s*:\s*"(S|A)[EI]-/, `${mode} ${direction}: no generated job number`);
     assert.match(text, /"booking_no"\s*:\s*"BK-/, `${mode} ${direction}: no booking number`);
   }
+
+  // ---------------------------------------------------------------- logistics forms
+  await page.locator('[data-optab="logistics"]').click();
+  await openForm('opMilestone');
+  await fill({ shipment_id: sid, event_type: 'ARRIVAL', occurred_at: '2026-02-12', notes: `Smoke arrival ${stamp}` });
+  const milestoneResult = await submitForm('arrival milestone');
+  assert.match(milestoneResult, /"status"\s*:\s*"ARRIVED"/);
+
+  await openForm('opContainerOp');
+  await fill({ shipment_id: sid, receipt_id: '', op_type: 'STUFFING', containers: 2, rate_per_container: 75, executed_at: '2026-02-13' });
+  const containerResult = await submitForm('container stuffing');
+  assert.match(containerResult, /"charge_code"\s*:\s*"THC"/);
+
+  await openForm('opDocs');
+  await fill({ shipment_id: sid, mbl_no: `MBL-DOC-${stamp}`, hbl_no: `HBL-DOC-${stamp}`, awb_no: '', vessel: 'SMOKE VOYAGER', container_no: 'MSCU7654321', container_type: '40GP', pol: 'Jebel Ali', pod: 'Rotterdam', etd: '2026-02-14', eta: '2026-02-25', incoterm: 'CIF' });
+  const docsResult = await submitForm('BL/AWB documents');
+  assert.match(docsResult, /"job_no"\s*:\s*"/);
 
   // ---------------------------------------------------------------- quote lifecycle
   await page.locator('[data-optab="quotes"]').click();
@@ -235,7 +253,9 @@ try {
   await openForm('opSeaExport');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/operations-form.png') });
   await closeModal();
-  log('saved preview/operations.png and preview/operations-form.png');
+  await page.locator('[data-optab="logistics"]').click();
+  await page.locator('#view-operations').screenshot({ path: path.join(ROOT, 'preview/logistics.png') });
+  log('saved preview/operations.png, operations-form.png and logistics.png');
 
   const health = await (await fetch(`${base}/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);

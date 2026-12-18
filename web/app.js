@@ -13,7 +13,7 @@ const state = {
   view: 'dashboard', user: 'admin', office: '', currency: '', from: '', to: '',
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
-  vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], operationsTab: 'bookings',
+  vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], operationsTab: 'bookings',
 };
 
 async function request(url, opts = {}) {
@@ -110,6 +110,7 @@ async function refresh() {
     get('/api/quotes?limit=50').then((d) => state.quotes = d.quotes),
     get('/api/wms/receipts?limit=50').then((d) => state.receipts = d.receipts),
     get('/api/bookings?limit=50').then((d) => state.bookings = d.bookings).catch(() => { state.bookings = []; }),
+    get('/api/logistics/container-operations?limit=50').then((d) => state.containerOps = d.operations).catch(() => { state.containerOps = []; }),
   ];
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
@@ -576,7 +577,7 @@ function freightBookingForm(mode, direction) {
 
 function renderOperations() {
   const tabs = [
-    ['bookings', 'SEA / AIR Bookings'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
+    ['bookings', 'SEA / AIR Bookings'], ['logistics', 'Logistics'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
     ['adjustments', 'Vouchers & FX'], ['interoffice', 'Inter-Office'], ['agents', 'Sub-Agents'],
   ];
   const t = state.operationsTab;
@@ -589,6 +590,13 @@ function renderOperations() {
       ${opCard('opAirImport', 'Air import booking', 'Import air waybill: origin airport, consignee, flight, AWB and estimates.', 'New air import')}
     </div><div class="card" style="margin-top:14px"><h3>Booking register</h3><div class="scroll"><table><thead><tr><th>Booking</th><th>Job</th><th>Mode</th><th>Direction</th><th>Route</th><th class="num">Est. sell</th><th>Status</th><th></th></tr></thead><tbody>
       ${state.bookings.map((b) => `<tr><td>${esc(b.booking_no)}</td><td><b>${esc(b.job_no)}</b></td><td>${esc(b.mode || (String(b.service_type).startsWith('OCEAN') ? 'SEA' : b.service_type === 'AIR' ? 'AIR' : '—'))}</td><td>${esc(b.direction || '—')}</td><td>${esc(b.origin || '—')} → ${esc(b.destination || '—')}</td><td class="num">${esc(money(b.est_sell))}</td><td><span class="pill ${esc(b.status)}">${esc(b.status)}</span></td><td class="actions"><button class="btn quiet openBooking" data-job="${esc(b.job_no)}">Open job</button></td></tr>`).join('') || '<tr><td colspan="8">No bookings yet — create one above</td></tr>'}</tbody></table></div></div>`;
+  } else if (t === 'logistics') {
+    body = `<div class="grid ops">
+      ${opCard('opMilestone', 'Logistics milestone', 'Departure, arrival, customs cleared, DO release, POD or job close.', 'Post milestone')}
+      ${opCard('opContainerOp', 'Container stuffing', 'Stuffing / destuffing with billable handling charge on the Job ID.', 'Post operation')}
+      ${opCard('opDocs', 'BL / AWB documents', 'Update master and house BL/AWB, vessel/flight, container and routing.', 'Save references')}
+    </div><div class="card" style="margin-top:14px"><h3>Container operations</h3><div class="scroll"><table><thead><tr><th>Job</th><th>Type</th><th class="num">Containers</th><th class="num">Rate</th><th class="num">Amount</th><th>Executed</th><th>Billed</th></tr></thead><tbody>
+      ${state.containerOps.map((o) => `<tr><td><b>${esc(o.job_no)}</b></td><td>${esc(o.op_type)}</td><td class="num">${esc(o.containers)}</td><td class="num">${esc(money(o.rate_per_container))}</td><td class="num">${esc(money(o.amount))}</td><td>${esc(String(o.executed_at).slice(0, 10))}</td><td>${o.billed ? '✓' : '—'}</td></tr>`).join('') || '<tr><td colspan="7">No container operations yet</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'quotes') {
     body = `<div class="grid ops">
       ${opCard('opCreateQuote', 'Create quote', 'CRM quote with live credit control check.', 'New quote')}
@@ -640,6 +648,41 @@ function renderOperations() {
     bind('opAirExport', () => freightBookingForm('AIR', 'EXPORT'));
     bind('opAirImport', () => freightBookingForm('AIR', 'IMPORT'));
     $$('.openBooking').forEach((b) => b.onclick = () => { state.selectedShipment = b.dataset.job; setView('shipments'); });
+  }
+  if (t === 'logistics') {
+    bind('opMilestone', () => formModal('Logistics milestone', [
+      { id: 'shipment_id', label: 'Shipment', type: 'select', options: shipmentOpts() },
+      { id: 'event_type', label: 'Milestone', type: 'select', options: [
+        ['VESSEL_DEPARTURE', 'Vessel departure (posts WIP/accrual)'], ['AIR_UPLIFT', 'Air uplift (posts WIP/accrual)'],
+        ['ARRIVAL', 'Arrival'], ['CUSTOMS_CLEARED', 'Customs cleared'],
+        ['DO_RELEASE', 'DO release / POD (credit gate)'], ['POD', 'POD'], ['CLOSED', 'Close job'],
+      ] },
+      { id: 'occurred_at', label: 'Occurred', type: 'date', value: TODAY() },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+      { id: 'override', label: 'Manager credit override', type: 'checkbox' },
+    ], (b) => post('/api/logistics/milestones', b), 'Post milestone'));
+    bind('opContainerOp', () => formModal('Container stuffing / destuffing', [
+      { id: 'shipment_id', label: 'Shipment', type: 'select', options: shipmentOpts() },
+      { id: 'receipt_id', label: 'WMS receipt', type: 'select', options: [['', '— none —'], ...state.receipts.map((r) => [r.id, `${r.receipt_no} · ${r.job_no || ''}`])] },
+      { id: 'op_type', label: 'Operation', type: 'select', options: [['STUFFING', 'Stuffing'], ['DESTUFFING', 'Destuffing']] },
+      { id: 'containers', label: 'Containers', type: 'number', value: 1 },
+      { id: 'rate_per_container', label: 'Rate / container', type: 'number', value: 0 },
+      { id: 'executed_at', label: 'Executed', type: 'date', value: TODAY() },
+    ], (b) => post('/api/logistics/container-operations', b), 'Post operation'));
+    bind('opDocs', () => formModal('BL / AWB document references', [
+      { id: 'shipment_id', label: 'Shipment', type: 'select', options: shipmentOpts() },
+      { id: 'mbl_no', label: 'Master BL / MAWB' },
+      { id: 'hbl_no', label: 'House BL / HAWB' },
+      { id: 'awb_no', label: 'AWB no' },
+      { id: 'vessel', label: 'Vessel / flight' },
+      { id: 'container_no', label: 'Container no' },
+      { id: 'container_type', label: 'Container type', type: 'select', options: [['', '— none —'], ['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['LCL', 'LCL']] },
+      { id: 'pol', label: 'POL / origin' },
+      { id: 'pod', label: 'POD / destination' },
+      { id: 'etd', label: 'ETD', type: 'date' },
+      { id: 'eta', label: 'ETA', type: 'date' },
+      { id: 'incoterm', label: 'Incoterm', type: 'select', options: [['', '— none —'], ['EXW', 'EXW'], ['FCA', 'FCA'], ['FOB', 'FOB'], ['CIF', 'CIF'], ['DAP', 'DAP'], ['DDP', 'DDP']] },
+    ], (b) => post('/api/logistics/documents', b), 'Save references'));
   }
   if (t === 'quotes') {
     bind('opCreateQuote', () => formModal('Create quote', [
