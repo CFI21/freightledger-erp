@@ -100,7 +100,9 @@ Dedicated view (`9`) with nine tabs: Containers, Movements, Depots, Agent tasks,
 - `POST /api/containers/det-quote` — quote a period against the slab table (free days then day-by-day slabs × containers).
 - `POST /api/containers/det-owner-charge` — post a quoted DEM/DET charge to the container's owner (TO_OWNER COST / FROM_OWNER SELL) and optionally to the Job ID.
 - `POST /api/containers/det-preview` — resolve the applicable country/port from the job's POL/POD UN/LOCODE and the free time from the container's `free_until`, then price the period without posting.
-- `POST /api/containers/det-apply` — apply the applicable tariff to a container: resolves location/dates, computes slabs, posts the DEM/DET owner charge (`DTA-YYYY-00001` application, POSTED) and records it in `GET /api/containers/det-applications`.
+- `POST /api/containers/det-apply` — apply the applicable tariff to a container: resolves location/dates, computes slabs and records a `DTA-YYYY-00001` application. `bill_to` selects the legs: `OWNER` (default — DEM/DET owner charge, `TO_OWNER` COST / `FROM_OWNER` SELL), `CUSTOMER` (SELL `DEM`/`DET` charge on the Job ID, WIP, ready for AR invoicing) or `BOTH` (owner cost + customer SELL from one application).
+- `GET /api/containers/det-applications` — applied tariff register with owner charge and customer charge status.
+- `POST /api/containers/det-applications/:id/invoice` — issue the AR invoice for the customer leg only (bills just that DEM/DET SELL charge, with VAT and margin guard; manager override supported); the register shows `INVOICED` and the UI offers an **Invoice customer** action.
 
 **Damage & repair with payer / collector roles:**
 

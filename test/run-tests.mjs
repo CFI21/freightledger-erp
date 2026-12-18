@@ -272,7 +272,7 @@ await check('Playwright E2E: dashboard, shipment sheet and settlement matrix ren
       await page.locator('#btnCharge').click();
       await page.waitForFunction(() => /E2E terminal handling/.test(document.querySelector('#shipment-detail')?.innerText || ''), null, { timeout: 20000 });
       await page.keyboard.press('4');
-      await page.waitForTimeout(300);
+      await page.waitForFunction(() => /Payment Settlement Matrix/.test(document.querySelector('#view-settlement')?.innerText || ''), null, { timeout: 20000 });
       assert.match(await page.locator('#view-settlement').innerText(), /Payment Settlement Matrix/);
       assert.equal(errors.length, 0, errors.join(' | '));
     } finally {

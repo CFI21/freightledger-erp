@@ -252,7 +252,7 @@ export async function invoiceShipment(tx, shipmentIdOrJob, user, opts = {}) {
   // Pass-through outlays (customs duty paid on behalf, port charges, WMS/fleet costs recorded as COST ACTUAL):
   // auto-push onto the shipment as billable SELL lines so they are invoiced in one click.
   const pushIds = opts.push_outlay_ids && opts.push_outlay_ids.length ? opts.push_outlay_ids : null;
-  const outlays = await tx.q(
+  const outlays = opts.skip_outlays ? [] : await tx.q(
     `SELECT sc.*, cc.description AS cc_desc FROM shipment_charges sc LEFT JOIN charge_codes cc ON cc.code = sc.charge_code
       WHERE sc.shipment_id=$1 AND sc.layer='COST' AND sc.charge_type='ACTUAL' AND sc.status <> 'CANCELLED'
         AND (sc.charge_code IN ('DUTY','PORT','DEM','DET','STOR','THC') OR sc.source_type IN ('WMS','FLEET','CUSTOMS'))

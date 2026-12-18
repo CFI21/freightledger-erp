@@ -370,7 +370,7 @@ try {
   await openForm('cntrDetApply');
   await fill({
     container_id: containerId, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-04',
-    free_days: '', country_code: '', port_code: '', containers: 1, owner_id: '', shipment_id: sid, direction: 'TO_OWNER',
+    free_days: '', country_code: '', port_code: '', containers: 1, owner_id: '', shipment_id: sid, bill_to: 'BOTH', direction: 'TO_OWNER',
     due_date: '2026-03-10', reference_no: `DTA-${stamp}`, push_to_job: true, notes: `Smoke applied tariff ${stamp}`,
   });
   const applyResult = await submitForm('apply container tariff');
@@ -379,12 +379,39 @@ try {
   assert.match(applyResult, /"chargeable_days"\s*:\s*3/);
   assert.match(applyResult, /"charge_code"\s*:\s*"DET"/);
   assert.match(applyResult, /"layer"\s*:\s*"COST"/);
+  assert.match(applyResult, /"bill_to"\s*:\s*"BOTH"/);
+  assert.match(applyResult, /"customer_charge"[\s\S]*?"layer"\s*:\s*"SELL"/);
+  const appliedNo = (applyResult.match(/"applied_no"\s*:\s*"([^"]+)"/) || [])[1];
   const detApps = await (await fetch(`${base}/api/containers/det-applications`)).json();
-  const applied = detApps.applications.find((a) => a.status === 'POSTED' && a.port_code === 'JEA' && a.charge_type === 'DETENTION');
+  const applied = detApps.applications.find((a) => a.applied_no === appliedNo);
   assert.ok(applied, 'applied tariff register missing posted application');
   assert.equal(Number(applied.chargeable_days), 3, 'applied tariff wrong chargeable days');
+  assert.equal(applied.bill_to, 'BOTH', 'applied tariff bill_to not stored');
+  assert.ok(applied.customer_charge_id, 'customer SELL charge missing from applied tariff');
+  assert.equal(applied.customer_charge_code, 'DET');
+  assert.equal(applied.customer_charge_status, 'WIP');
+  assert.equal(Number(applied.customer_charge_amount), 180, 'customer DEM/DET charge amount wrong');
+  const jobAfterApply = await (await fetch(`${base}/api/shipments/${sid}`)).json();
+  const customerSell = jobAfterApply.charges.find((c) => c.id === applied.customer_charge_id);
+  assert.ok(customerSell && customerSell.layer === 'SELL' && customerSell.status === 'WIP', 'customer DEM/DET SELL charge not on the Job ID');
   await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').includes('DTA-'), null, { timeout: 10000 });
   assert.match(await page.locator('#view-containers').innerText(), /Applied tariff register/i);
+
+  // customer detention invoice: bill only the customer leg of the application
+  const invBtn = page.locator(`.detInvoice[data-id="${applied.id}"]`);
+  await invBtn.waitFor({ state: 'visible' });
+  await invBtn.click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  const detInvoiceResult = await submitForm('invoice customer DEM/DET');
+  assert.match(detInvoiceResult, /"voucher_no"\s*:\s*"INV-/);
+  assert.match(detInvoiceResult, /"subtotal"\s*:\s*"180/);
+  const detAppsAfterInv = await (await fetch(`${base}/api/containers/det-applications`)).json();
+  const appliedAfterInv = detAppsAfterInv.applications.find((a) => a.applied_no === appliedNo);
+  assert.equal(appliedAfterInv.customer_charge_status, 'INVOICED', 'customer DEM/DET charge not invoiced');
+  const jobAfterInv = await (await fetch(`${base}/api/shipments/${sid}`)).json();
+  const openDetSell = jobAfterInv.charges.filter((c) => c.layer === 'SELL' && c.charge_code === 'DET' && c.status === 'WIP');
+  assert.ok(!openDetSell.length, 'customer detention invoice left unbilled DET sell charges on the job');
+  await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').includes('invoiced'), null, { timeout: 10000 });
 
   await openForm('cntrDetSlab');
   await fill({
@@ -461,6 +488,14 @@ try {
   assert.equal(sTariff.skill, 'nvocc_container_tariff');
   assert.equal(sTariff.preview.port_code, 'JEA');
   assert.match(sTariff.message, /180/);
+  const sTariffApply = await skill(`apply detention tariff for SMCU${stamp} at JEA from 2026-03-05 to 2026-03-06 for SHP-3007 and bill customer`);
+  assert.equal(sTariffApply.skill, 'nvocc_container_tariff');
+  assert.equal(sTariffApply.bill_to, 'CUSTOMER');
+  assert.equal(sTariffApply.charge, null);
+  assert.equal(sTariffApply.customer_charge.layer, 'SELL');
+  assert.equal(sTariffApply.customer_charge.charge_code, 'DET');
+  assert.equal(Number(sTariffApply.customer_charge.amount), 120);
+  assert.match(sTariffApply.message, /customer SELL DET/);
   const sStock = await skill('agent stock');
   assert.equal(sStock.skill, 'nvocc_agent_stock');
   const sOwner = await skill('owner statement VEN-MSC');

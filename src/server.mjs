@@ -35,7 +35,7 @@ import {
 } from './services/container_owners.mjs';
 import {
   listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
-  previewContainerTariff, applyDetentionDemurrageTariff, listApplications,
+  previewContainerTariff, applyDetentionDemurrageTariff, listApplications, invoiceDetentionApplication,
 } from './services/detention_demurrage.mjs';
 import {
   listDamageRepairs, createDamageRepair, postDamageRepair, damageSummaryReport,
@@ -358,6 +358,7 @@ POST('/api/containers/det-owner-charge', async (tx, b, q, user) => postOwnerDete
 POST('/api/containers/det-preview', async (tx, b, q) => previewContainerTariff(tx, b));
 POST('/api/containers/det-apply', async (tx, b, q, user) => applyDetentionDemurrageTariff(tx, b, user));
 GET('/api/containers/det-applications', async (tx, b, q) => ({ applications: await listApplications(tx, q) }));
+POST('/api/containers/det-applications/:id/invoice', async (tx, b, q, user) => invoiceDetentionApplication(tx, q.id, b, user));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS
 POST('/api/wms/receipts', async (tx, b, q, user) => wmsReceipt(tx, b, user));

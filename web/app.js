@@ -1095,14 +1095,14 @@ function renderContainers() {
       ${state.cntrOwnerCharges.map((c) => `<tr><td>${esc(String(c.charge_date).slice(0, 10))}</td><td>${esc(c.owner_code)}</td><td>${esc(c.container_no || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.charge_type.replace(/_/g, ' '))}</td><td><span class="pill ${esc(c.direction.toLowerCase())}">${esc(c.direction.replace(/_/g, ' '))}</span></td><td class="num">${esc(money(c.amount, c.currency))}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status)}</span></td><td class="num">${esc(money(c.settled_amount))}</td><td>${esc(c.reference_no || '—')}</td></tr>`).join('') || '<tr><td colspan="10">No owner charges yet</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'det') {
     body = `<div class="grid ops">
-      ${opCard('cntrDetApply', 'Apply tariff to container', 'Auto-resolve the country/port tariff for a container, apply its free time and post the DEM/DET charge to the owner.', 'Apply tariff')}
+      ${opCard('cntrDetApply', 'Apply tariff to container', 'Auto-resolve the country/port tariff for a container, apply its free time and bill the DEM/DET to the owner (cost), the customer (SELL on the Job ID) or both.', 'Apply tariff')}
       ${opCard('cntrDetPreview', 'Preview container tariff', 'See which country/port tariff applies to a container and the resulting slab amount without posting.', 'Preview tariff')}
       ${opCard('cntrDetQuote', 'Quote demurrage / detention', 'Tiered free-time slabs by country and port, calculated per container.', 'Quote DEM/DET')}
       ${opCard('cntrDetCharge', 'Post DEM/DET to owner', 'Quote against a container and post the result as an owner charge on the Job ID.', 'Post to owner')}
       ${opCard('cntrDetSlab', 'Add slab', 'Register a country / port slab band with daily rate for demurrage or detention.', 'Add slab')}
     </div>
-    <div class="card" style="margin-top:14px"><h3>Applied tariff register</h3><div class="scroll"><table><thead><tr><th>Applied no</th><th>Container</th><th>Owner</th><th>Type</th><th>Country / port</th><th>Period</th><th class="num">Free days</th><th class="num">Chargeable</th><th class="num">Total</th><th>Slabs applied</th><th>Status</th><th>Job</th></tr></thead><tbody>
-      ${state.cntrDetApplications.map((a) => `<tr><td style="white-space:nowrap"><b>${esc(a.applied_no)}</b></td><td>${esc(a.container_no)}</td><td>${esc(a.owner_code || '—')}</td><td>${esc(a.charge_type)}</td><td><b>${esc(a.country_code)}</b> / ${esc(a.port_code)}</td><td>${esc(String(a.start_date).slice(0, 10))} → ${esc(String(a.end_date).slice(0, 10))}</td><td class="num">${a.free_days}</td><td class="num">${a.chargeable_days}</td><td class="num">${esc(money(a.total, a.currency))}</td><td>${esc((Array.isArray(a.slabs_used) ? a.slabs_used : []).map((s) => `${s.days}d × ${money(s.daily_rate)}`).join(' + ') || '—')}</td><td><span class="pill ${esc(String(a.status).toLowerCase())}">${esc(a.status)}${a.charge_status ? ` · ${esc(a.charge_status)}` : ''}</span></td><td>${esc(a.job_no || '—')}</td></tr>`).join('') || '<tr><td colspan="12">No tariffs applied to containers yet</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Applied tariff register</h3><div class="scroll"><table><thead><tr><th>Applied no</th><th>Container</th><th>Owner</th><th>Type</th><th>Country / port</th><th>Period</th><th class="num">Free days</th><th class="num">Chargeable</th><th class="num">Total</th><th>Bill to</th><th>Customer charge</th><th>Slabs applied</th><th>Status</th><th>Job</th><th>Actions</th></tr></thead><tbody>
+      ${state.cntrDetApplications.map((a) => `<tr><td style="white-space:nowrap"><b>${esc(a.applied_no)}</b></td><td>${esc(a.container_no)}</td><td>${esc(a.owner_code || '—')}</td><td>${esc(a.charge_type)}</td><td><b>${esc(a.country_code)}</b> / ${esc(a.port_code)}</td><td>${esc(String(a.start_date).slice(0, 10))} → ${esc(String(a.end_date).slice(0, 10))}</td><td class="num">${a.free_days}</td><td class="num">${a.chargeable_days}</td><td class="num">${esc(money(a.total, a.currency))}</td><td><span class="pill">${esc(a.bill_to || 'OWNER')}</span></td><td>${a.customer_charge_id ? `<b>${esc(a.customer_charge_code || '')}</b> ${esc(money(a.customer_charge_amount, a.customer_currency))} <span class="pill ${esc(String(a.customer_charge_status || '').toLowerCase())}">${esc(a.customer_charge_status || '')}</span>` : '—'}</td><td>${esc((Array.isArray(a.slabs_used) ? a.slabs_used : []).map((s) => `${s.days}d × ${money(s.daily_rate)}`).join(' + ') || '—')}</td><td><span class="pill ${esc(String(a.status).toLowerCase())}">${esc(a.status)}${a.charge_status ? ` · ${esc(a.charge_status)}` : ''}</span></td><td>${esc(a.job_no || '—')}</td><td class="actions">${a.customer_charge_id && !['INVOICED', 'CANCELLED'].includes(a.customer_charge_status) ? `<button class="btn quiet detInvoice" data-id="${a.id}">Invoice customer</button>` : (a.customer_charge_status === 'INVOICED' ? '✓ invoiced' : '—')}</td></tr>`).join('') || '<tr><td colspan="15">No tariffs applied to containers yet</td></tr>'}</tbody></table></div></div>
     <div class="card" style="margin-top:14px"><h3>DEM/DET slab register</h3><div class="scroll"><table><thead><tr><th>Country</th><th>Port</th><th>UN/LOCODE</th><th>Applies to</th><th>Container type</th><th class="num">From day</th><th class="num">To day</th><th class="num">Daily rate</th><th>Currency</th><th>Active</th></tr></thead><tbody>
       ${state.cntrDetSlabs.map((s) => `<tr><td><b>${esc(s.country_code)}</b> ${esc(s.country_name)}</td><td><b>${esc(s.port_code)}</b> ${esc(s.port_name)}</td><td>${esc(s.unlocode || '—')}</td><td>${esc(s.applies_to)}</td><td>${esc(s.container_type)}</td><td class="num">${s.from_day}</td><td class="num">${s.to_day ?? '∞'}</td><td class="num">${esc(money(s.daily_rate))}</td><td>${esc(s.currency)}</td><td>${s.active ? '✓' : '—'}</td></tr>`).join('') || '<tr><td colspan="10">No slabs configured</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'damage') {
@@ -1255,7 +1255,8 @@ function renderContainers() {
       { id: 'containers', label: 'Containers', type: 'number', value: 1 },
       { id: 'owner_id', label: 'Owner (blank = from container)', type: 'select', options: [['', '— from container —'], ...ownerOpts()] },
       { id: 'shipment_id', label: 'Job (blank = from container)', type: 'select', options: shipmentWithNone() },
-      { id: 'direction', label: 'Direction', type: 'select', options: [['TO_OWNER', 'Payable TO owner'], ['FROM_OWNER', 'Refundable FROM owner']] },
+      { id: 'bill_to', label: 'Bill DEM/DET to', type: 'select', options: [['OWNER', 'Owner — cost / refund'], ['CUSTOMER', 'Customer — SELL on Job ID'], ['BOTH', 'Both — owner cost + customer SELL']] },
+      { id: 'direction', label: 'Direction (owner leg)', type: 'select', options: [['TO_OWNER', 'Payable TO owner'], ['FROM_OWNER', 'Refundable FROM owner']] },
       { id: 'due_date', label: 'Due date', type: 'date' },
       { id: 'reference_no', label: 'Reference' },
       { id: 'push_to_job', label: 'Post to Job ID', type: 'checkbox', value: true },
@@ -1300,6 +1301,14 @@ function renderContainers() {
       { id: 'active', label: 'Active', type: 'checkbox', value: true },
       { id: 'notes', label: 'Notes', type: 'textarea' },
     ], (b) => post('/api/containers/det-slabs', b), 'Add slab'));
+
+    $$('.detInvoice').forEach((b) => b.onclick = () => {
+      const id = b.dataset.id;
+      const app = state.cntrDetApplications.find((x) => x.id === Number(id)) || {};
+      formModal(`Invoice customer DEM/DET — ${app.applied_no || ''}`, [
+        { id: 'override', label: 'Manager override (negative margin)', type: 'checkbox', value: false },
+      ], (body) => post(`/api/containers/det-applications/${id}/invoice`, body), 'Invoice customer');
+    });
   }
 
   if (t === 'damage') {

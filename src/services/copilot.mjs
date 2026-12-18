@@ -38,22 +38,27 @@ export async function copilot(tx, text, user) {
     const chargeType = mentionsDem && !mentionsDet ? 'DEMURRAGE' : 'DETENTION';
     const portMatch = raw.match(/\b(?:port|at|via)\s+([A-Za-z]{3,5})\b/i);
     const countryMatch = raw.match(/\b(?:country|in)\s+([A-Za-z]{2})\b/i);
+    const billTo = /\bboth\b/i.test(lower) ? 'BOTH' : /\bcustomer\b|\bconsignee\b/i.test(lower) ? 'CUSTOMER' : 'OWNER';
     const params = {
       container_no: containerNo, charge_type: chargeType, start_date: dates[0], end_date: dates[1], free_days: '',
       port_code: portMatch ? portMatch[1].toUpperCase() : '', country_code: countryMatch ? countryMatch[1].toUpperCase() : '',
+      bill_to: billTo, shipment_id: nl.job_no || undefined,
     };
     if (/\b(apply|post|charge|bill)\b/i.test(lower)) {
       const res = await mod.applyDetentionDemurrageTariff(tx, params, user);
+      const legs = [];
+      if (res.charge) legs.push(`owner ${res.owner?.owner_code || ''}`.trim());
+      if (res.customer_charge) legs.push(`customer SELL ${res.customer_charge.charge_code} ${res.customer_charge.amount}`);
       return {
         intent: 'APPLY_CONTAINER_TARIFF', skill: 'nvocc_container_tariff', title: 'Apply container DEM/DET tariff',
-        message: `${res.application.applied_no}: ${res.quote.charge_type} tariff ${res.quote.country_code}/${res.quote.port_code} on ${containerNo} — ${res.quote.free_days} free day(s), ${res.quote.chargeable_days} chargeable day(s), total ${res.quote.total} ${res.quote.currency}. ${res.posted ? `Posted to owner ${res.owner.owner_code}.` : (res.reason || 'Quoted only — not posted.')}`,
-        params, application: res.application, quote: res.quote, charge: res.charge || null, posted: res.posted,
+        message: `${res.application.applied_no}: ${res.quote.charge_type} tariff ${res.quote.country_code}/${res.quote.port_code} on ${containerNo} — ${res.quote.free_days} free day(s), ${res.quote.chargeable_days} chargeable day(s), total ${res.quote.total} ${res.quote.currency}. ${res.posted ? `Posted to ${legs.join(' + ') || 'ledger'}.` : (res.reason || 'Quoted only — not posted.')}`,
+        params, application: res.application, quote: res.quote, charge: res.charge || null, customer_charge: res.customer_charge || null, bill_to: res.bill_to, posted: res.posted,
       };
     }
     const preview = await mod.previewContainerTariff(tx, params);
     return {
       intent: 'PREVIEW_CONTAINER_TARIFF', skill: 'nvocc_container_tariff', title: 'Container DEM/DET tariff preview',
-      message: `${containerNo} → ${preview.country_code}/${preview.port_code} ${preview.charge_type} tariff: ${preview.free_days} free day(s), ${preview.chargeable_days} chargeable day(s), total ${preview.total} ${preview.currency}. Say "apply" to post it to the owner.`,
+      message: `${containerNo} → ${preview.country_code}/${preview.port_code} ${preview.charge_type} tariff: ${preview.free_days} free day(s), ${preview.chargeable_days} chargeable day(s), total ${preview.total} ${preview.currency}. Say "apply" to post it to the owner, or "apply and bill customer" to bill the customer on the Job ID.`,
       params, preview,
     };
   }
