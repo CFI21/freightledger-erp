@@ -1,6 +1,6 @@
 # ROADMAP.md — FreightLedger ERP
 
-> Last updated: **2026-12-18** (commit `b84879a`). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
+> Last updated: **2026-12-18** (commit `14bf61d`). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
 > Working rules and conventions: `AGENTS.md`. Status snapshot: `PROGRESS.md`.
 
 ## Phase 0 — Foundation & accounting core — SHIPPED
@@ -35,7 +35,9 @@
 - [x] Detention & demurrage slab tariffs (country, port + UN/LOCODE, DEMURRAGE/DETENTION, container type, day ranges, daily rate) and **apply tariff** engine (`DTA-` applications, auto location/date resolution, owner charge posting)
 - [x] Damage & repair records with payer / collector roles (`OWNER`, `AGENT`, `COMPANY`), cost/revenue posting to owner, agent or Job ID, summary by owner/agent
 - [x] Auto-registration ("all register"): containers, lessor owners, partner history and gate-out/loading/discharge movements created from bookings, BL updates, container operations, seed and startup backfill
-- [x] Copilot NVOCC skills: container status, tariff preview/apply, agent stock, owner containers, owner statement, job HBL, damage register
+- [x] Copilot NVOCC skills: container status, container journey, tariff preview/apply, agent stock, global stock, owner containers, owner statement, job HBL, damage register
+- [x] Global container stock & availability by branch, country, region and continent (`geo_country_map`, `GET /api/containers/global-stock`, Reports tab roll-ups) — shipped in `14bf61d`
+- [x] Container journey starting from acquisition: purchase, exchange, lease or one-way lease (`POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal) — shipped in `14bf61d`
 - [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
 
 ## Phase 3 — NVOCC billing depth — IN PROGRESS
@@ -48,6 +50,8 @@
 - [ ] **Free-time expiry alerts / dashboard** — list containers whose `free_until` is within N days or overdue, with estimated exposure using the applicable slabs.
   - Acceptance: `GET /api/containers/det-exposure` returns containers sorted by exposure; Dashboard card shows count.
 - [ ] **Owner container statement PDF/CSV export** — printable owner statement (charges, settlements, stock movements) and CSV download of container registers.
+- [ ] **Acquisition cost posting & one-way drop-off settlement** — capitalise `PURCHASE` cost (asset vs expense) and charge one-way lease fees / exchange differences to the lessor owner (owner charge) and optionally a Job ID; flag containers that passed their one-way `return_office_id` drop-off branch.
+  - Acceptance: purchase creates an asset/expense entry; one-way lease fee posts an owner charge; overdue drop-off appears in alerts.
 - [ ] **Demurrage waiver / approval workflow** — waive or reduce a DEM/DET application with manager approval (maker-checker), audit trail.
 - [ ] **Damage repair approval** — optional manager approval before posting damage costs above a threshold.
 
@@ -57,7 +61,7 @@
   - Acceptance: existing data untouched; new jobs can select NVOCC types; all tests still pass.
 - [ ] **LCL consolidation / co-load** — group multiple house jobs under a master container job; auto-allocate container costs across house jobs; profit share per house BL.
 - [ ] **Rate cards & tariff agreements** — buy/sell rate cards per carrier/agent/port/container type with validity dates, used to prefill booking estimates.
-- [ ] **Container event timeline** — per-container chronological view combining movements, tasks, DEM/DET applications, damage records and partner changes (API + UI).
+- [x] **Container event timeline** — shipped in `14bf61d` as the **container journey**: starts at acquisition (`PURCHASE | EXCHANGE | LEASE | ONE_WAY`) and combines movements, partner changes, owner charges, DEM/DET applications and damage records (`GET /api/containers/journey/:id`, UI **Journey** modal, copilot `nvocc_container_journey`).
 - [ ] **Multi-container jobs** — first-class list of containers per Job ID (the container master already supports it; booking form currently takes a free-text list).
 
 ## Phase 5 — Platform, integration & scale — PLANNED

@@ -101,6 +101,8 @@ erp/
 8. `detention_tariff_apply.sql` — `cntr_det_slabs.unlocode`, `cntr_det_applications`
 9. `container_damage_repair.sql` — `cntr_damage_repairs`, charge code `REP`
 10. `det_customer_billing.sql` — `bill_to`, `customer_id`, `customer_charge_id`, `customer_amount`, `customer_currency` on `cntr_det_applications`
+11. `geo_regions.sql` — `geo_country_map` (country -> region -> continent reference, ~95 countries) for the global stock report
+12. `container_journey.sql` — acquisition origin on `cntr_containers`: `acquisition_type` (`PURCHASE|EXCHANGE|LEASE|ONE_WAY`), `acquisition_date`, `acquired_from_partner_id`, `acquisition_location`, `acquisition_ref`, `acquisition_cost`, `acquisition_currency`, `return_office_id`, `journey_started_at`
 
 `openDb()` runs `ensureSchema()` (core schema) then all migrations on every start; `openMemoryDb()` runs them for tests.
 
@@ -115,7 +117,8 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - Inter-office / sub-agents: `/api/interoffice/*`, `/api/subagents/*`
 - Logistics: `/api/logistics/milestones`, `/container-operations`, `/documents`, `/trade-documents`
 - Containers: `/api/containers` (+ `?job_no=`, `?office_id=`, `?status=`), `/depots`, `/movements`, `/tasks`, `/tasks/:id/status`, `/branch-summary`, `/attach`, `/backfill`
-- Owners: `/api/containers/owners`, `/owner-charges`, `/owner-settlements`, `/owner-stock-return`, `/owner-statement`, `/agent-stock`, `/movement-status`, `/partner-history`, `/owner-containers`
+- Owners: `/api/containers/owners`, `/owner-charges`, `/owner-settlements`, `/owner-stock-return`, `/owner-statement`, `/agent-stock`, `/global-stock`, `/movement-status`, `/partner-history`, `/owner-containers`
+- Journey: `/api/containers/journey/start`, `/api/containers/journey/:id`
 - DEM/DET: `/api/containers/det-slabs`, `/det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply`, `/det-applications`, `/det-applications/:id/invoice`
 - Damage: `/api/containers/damage-repairs`, `/damage-repairs/:id/post`, `/damage-summary`
 - WMS / fleet / payroll / FX / bank / reports / dashboard / anomalies
@@ -130,6 +133,8 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - **Auto-registration**: `attachContainerToJob(tx, { container_no, shipment_id, container_type, owner_partner_id, current_agent_id, ... }, user)` creates/links the container, calls `ensureOwner` (`OWN-<partner code>`), records OWNER/AGENT history and (by default) posts a `GATE_OUT` movement. It is called from `createBooking`, `createFreightBooking`, `updateShippingDocuments`, `postContainerOperation` (via `registerJobContainers`) and `backfillContainerRegisters` (seed end + server start). Container numbers are parsed with `parseContainerNumbers` (`/^[A-Z]{2,5}\d{4,8}$/`).
 - DEM/DET apply: `previewContainerTariff` / `applyDetentionDemurrageTariff` resolve country/port from explicit input -> job `pol`/`pod` UN/LOCODE -> single port of country, and free time from the container `free_until` (or request). Dates may come back from PGlite as JS `Date` — always normalise with `dateOnly()`. `bill_to` is `OWNER` (default: owner charge COST/SELL, optional push to Job ID), `CUSTOMER` (SELL `DEM`/`DET` WIP charge on the Job ID) or `BOTH`. `shipment_id` may be an id or Job number and is always resolved to the numeric id. `invoiceDetentionApplication` (`POST /api/containers/det-applications/:id/invoice`) bills only the customer leg via `invoiceShipment({ charge_ids, skip_outlays: true })`.
 - Damage/repair: payer/collector roles `OWNER | AGENT | COMPANY`; COMPANY -> `REP` COST/SELL on the job; OWNER -> owner charge (`REPAIR` FROM_OWNER / `DAMAGE` TO_OWNER); AGENT -> agent receivable/payable. Posting sets status `SETTLED`.
+- Global stock: `globalStockReport(tx, q)` aggregates non-retired containers by continent -> region -> country -> branch; geography comes from the container's current office country (fallback: depot's office country) via `geo_country_map`; unmapped codes fall into `UNK` / `UN`. Availability buckets: **available** = `AVAILABLE | AT_DEPOT | EMPTY_RETURNED`, **allocated** = `GATED_OUT | IN_TRANSIT | AT_CUSTOMS | AT_FACILITY`, **blocked** = `HOLD | DAMAGED`; also tracks `in_owner_stock` (`owner_stock_since`), `available_in_stock`, `with_agent`. Optional query filters: `office_id`, `country_code`, `region_code`, `continent_code`, `status`.
+- Container journey: `startContainerJourney(tx, p, user)` opens the journey at acquisition — `PURCHASE` / `EXCHANGE` set `owner_type = 'OWNED'` (partner stored as `acquired_from_partner_id`, never as owner); `LEASE` / `ONE_WAY` set `owner_type = 'LEASED'`, require a lessor partner and call `ensureOwner`; `ONE_WAY` stores `return_office_id` (drop-off branch); cost is `acquisition_cost`/`acquisition_currency` (metadata only, no ledger posting). Works for a new container or adopts an existing one without an acquisition (`409` if journey already started); records OWNER/AGENT partner history. `containerJourney(tx, ref)` (id or container no) returns `{ container, acquisition, current, timeline, counts }`; the timeline is derived (acquisition event + movements + partner history excluding the acquisition note + owner charges + DEM/DET applications + damage records) sorted by date. Avoid SQL aliases that are reserved words (`do`, etc.) — PGlite rejects them.
 
 ## 8. Frontend conventions (`web/app.js`)
 
@@ -138,16 +143,17 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - Building blocks: `formModal(title, fields, onSubmit, submitLabel)` (awaits `refresh()` then shows `resultModal`), `opCard(id, title, desc, label)`, `resultModal(title, result)`, `toast(msg, type)`, `money()`, `esc()`.
 - Field descriptors: `{ id, label, type: 'select'|'date'|'number'|'textarea', options: [[value, label]], value }`.
 - Operations view: tabs `[data-optab]`, cards `opCreateJob`, `opMilestone`, `opContainerOp`, `opDocs`, `opTradeDoc`, etc.
-- Container view: tabs `[data-cntrtab]` = `containers`, `movements`, `depots`, `tasks`, `owners`, `det`, `damage`, `branches`, `reports` (9 tabs). Cards: `cntrNew`, `cntrBackfill`, `cntrMove`, `cntrDepot`, `cntrTask`, `cntrOwnerNew`, `cntrOwnerCharge`, `cntrOwnerSettle`, `cntrOwnerReturn`, `cntrOwnerStatement`, `cntrDetQuote`, `cntrDetCharge`, `cntrDetPreview`, `cntrDetApply`, `cntrDetSlab`, `cntrDamageNew`; row actions `.taskAct`, `.dmgPost`.
+- Container view: tabs `[data-cntrtab]` = `containers`, `movements`, `depots`, `tasks`, `owners`, `det`, `damage`, `branches`, `reports` (9 tabs). Cards: `cntrNew`, `cntrJourneyStart`, `cntrBackfill`, `cntrMove`, `cntrDepot`, `cntrTask`, `cntrOwnerNew`, `cntrOwnerCharge`, `cntrOwnerSettle`, `cntrOwnerReturn`, `cntrOwnerStatement`, `cntrDetQuote`, `cntrDetCharge`, `cntrDetPreview`, `cntrDetApply`, `cntrDetSlab`, `cntrDamageNew`; row actions `.taskAct`, `.dmgPost`, `.detInvoice`, `.cntrJourney` (opens `journeyModal(journey)`). Reports tab starts with the **Global container stock & availability** card `#globalStockCard` (KPI cards, status mix, tables by continent / region / country / branch) fed by `state.cntrGlobalStock`.
 - Shipment sheet: inline charge form `#chargeForm` (`#chCode`, `#chLayer`, `#chDesc`, `#chQty`, `#chRate`, `#chAmount` auto = qty × rate, `#chCcy`, `#chVendor`, `#btnCharge`), tabs `[data-tab]` = `charges`, `containers`, `timeline`, `docs`.
-- Copilot command bar posts `/api/ai/draft`; NVOCC skills return `{ skill, message, ... }` (`nvocc_container_tariff`, `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`).
+- Copilot command bar posts `/api/ai/draft`; NVOCC skills return `{ skill, message, ... }` (`nvocc_container_tariff`, `nvocc_container_journey`, `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_global_stock`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`). The global-stock check must stay **before** the agent-stock check, and the journey check before the generic container-status check.
 
 ## 9. Testing rules
 
 - `npm test` — 16 checks: DB constraint, immutability, credit gate, accrual/variance, settlements/FX, SOA netting, inter-office elimination, TB/BS/P&L, aging, idempotency, bank recon, AI extraction, and one Playwright E2E. All must pass.
 - `npm run smoke:ops` — starts a fresh server on a random port with a fresh DB `data/pgdb_ops_smoke_<ts>`, drives every Operations form, then the full Container Management flow (depot, container, movement, task, owner, charges, settlement, stock return, statement, partner history, owner containers, reports, DEM/DET quote/charge/preview/apply/slab, damage record/post/summary, copilot skills) and saves screenshots in `preview/`.
 - Playwright gotchas: server startup on a fresh DB takes ~15–20 s (poll `/api/health` up to 60 s); always wait for content with `waitForFunction` / `waitFor`, not fixed sleeps; wrap browser usage so `browser.close()` runs in `finally`; do not read a fetch `Response` body twice.
-- Fresh-DB tests must not rely on exact auto-increment ids of owners/containers — look records up by code (e.g. `owner_code === 'OWN-VEN-MSC'`). Note that seeding auto-registers `VEN-MSC` and `VEN-MAERSK` as container owners, so a test registering a brand-new owner should use a partner that is not a booking carrier (smoke uses partner 8 `VEN-EMIR`).
+- Fresh-DB tests must not rely on exact auto-increment ids of owners/containers — look records up by code (e.g. `owner_code === 'OWN-VEN-MSC'`). Note that seeding auto-registers `VEN-MSC` and `VEN-MAERSK` as container owners, and smoke's one-way journey auto-registers `OWN-VEN-ROTTERDAM` (partner 10), so a test registering a brand-new owner must use a partner that is neither a booking carrier nor used by a lease journey (smoke uses partner 8 `VEN-EMIR`).
+- Chromium `innerText` reflects CSS `text-transform: uppercase`; `waitForFunction` text checks must be case-insensitive (`.toLowerCase().includes(...)`) or use a regex.
 - After changing backend or `web/app.js`, run both `npm test` and `npm run smoke:ops` before committing.
 
 ## 10. Git workflow
@@ -164,6 +170,7 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 | Keep `OCEAN_FCL` / `OCEAN_LCL` or add `NVOCC_FCL` / `NVOCC_LCL`? | **Keep `OCEAN_FCL` / `OCEAN_LCL` as-is** with HBL/MBL fields; NVOCC behaviour is modelled through containers, owners, DEM/DET and damage modules. Adding explicit NVOCC service types would require altering the `shipments.service_type` CHECK constraint and is deferred (see `ROADMAP.md`). |
 | Should the uncommitted work be finished/tested/committed first? | Done — commit `6a43301` contains tariff apply, damage/repair, partner history, copilot skills, shipment charge form and auto-registration. |
 | Create `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`? | Created in this commit (repo root). |
+| How does a container journey start? | With an **acquisition**: `PURCHASE` (owned, seller kept as `acquired_from_partner_id`), `EXCHANGE` (owned, swap partner), `LEASE` (leased, lessor auto-registered as owner) or `ONE_WAY` (leased, lessor + `return_office_id` drop-off branch). Acquisition cost is recorded on the container only (no ledger posting yet). |
 
 ## 12. Known quirks / pitfalls
 

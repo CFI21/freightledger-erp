@@ -1,6 +1,6 @@
 # PROGRESS.md — FreightLedger ERP
 
-> Status snapshot: **2026-12-18** · branch `main` · latest commit `b84879a` (pushed to `CFI21/freightledger-erp`)
+> Status snapshot: **2026-12-18** · branch `main` · latest commit `14bf61d` (pushed to `CFI21/freightledger-erp`)
 > Verification: `npm test` **16/16 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
@@ -19,6 +19,8 @@
 | 9 | NVOCC extension round (see §2) | `6a43301` | Partner history, DEM/DET slabs + apply engine, damage/repair, copilot skills, full shipment charge form, auto-registration, docs |
 | 10 | Customer-side DEM/DET billing on tariff applications | `b84879a` | `bill_to: OWNER / CUSTOMER / BOTH`, customer SELL `DEM`/`DET` on Job ID, customer invoice endpoint + UI action, copilot "bill customer" |
 | 11 | Project docs: `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md` | `1ea4fb2` | Working guide, status board, roadmap |
+| 12 | Global container stock & availability by branch, country, region and continent | `14bf61d` | `geo_country_map` reference, `GET /api/containers/global-stock`, Reports tab roll-ups, copilot `nvocc_global_stock` |
+| 13 | Container journey starting from acquisition: purchase, exchange, lease or one-way lease | `14bf61d` | `container_journey.sql`, `POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal, copilot `nvocc_container_journey` |
 
 ## 2. Feature status (latest round — commit `6a43301`)
 
@@ -48,6 +50,21 @@
 - Copilot `nvocc_container_tariff`: understands "bill customer" / "bill both" (and optional `for SHP-xxxx`), returns `bill_to`, `charge` (owner leg, nullable) and `customer_charge`.
 - Verified: smoke applies `BOTH` (DET 180 owner COST + customer SELL DET 180 WIP), invoices the customer leg (`INV-`, subtotal 180, charge becomes INVOICED, no unbilled DET sell left on the job), and copilot "apply detention tariff … for SHP-3007 and bill customer" posts a customer-only application (SELL DET 120). `npm test` 16/16.
 
+### 2.9 Global container stock & availability by branch / country / region / continent — DONE (`14bf61d`)
+- Migration `src/db/geo_regions.sql`: `geo_country_map` (country code, name, region code/name, continent code/name) seeded for ~95 countries (Middle East, Africa, Europe, Asia, North America, South America, Oceania) with `ON CONFLICT DO NOTHING`.
+- `globalStockReport(tx, q)` in `src/services/containers.mjs`: every non-retired container is located by its current office country (fallback: depot office country) and rolled up into `totals`, `by_continent`, `by_region`, `by_country`, `by_branch` and `by_status`, each with `containers`, `available` (`AVAILABLE | AT_DEPOT | EMPTY_RETURNED`), `allocated` (`GATED_OUT | IN_TRANSIT | AT_CUSTOMS | AT_FACILITY`), `blocked` (`HOLD | DAMAGED`), `in_owner_stock`, `available_in_stock`, `with_agent`, `share_pct`, `availability_pct`, `utilisation_pct`. Optional filters: `office_id`, `country_code`, `region_code`, `continent_code`, `status`.
+- API: `GET /api/containers/global-stock`.
+- UI: Reports tab opens with the **Global container stock & availability** card `#globalStockCard` (KPI cards, status mix pills, four roll-up tables by continent / region / country / branch).
+- Copilot: `nvocc_global_stock` ("global stock", "stock by country", "available by continent", ...) returns `{ report }` with totals and roll-ups.
+
+### 2.10 Container journey — starts from purchase, exchange, lease or one-way lease — DONE (`14bf61d`)
+- Migration `src/db/container_journey.sql`: `acquisition_type`, `acquisition_date`, `acquired_from_partner_id`, `acquisition_location`, `acquisition_ref`, `acquisition_cost`, `acquisition_currency`, `return_office_id`, `journey_started_at` on `cntr_containers`.
+- `startContainerJourney(tx, p, user)` (`POST /api/containers/journey/start`): `PURCHASE` / `EXCHANGE` -> `owner_type = 'OWNED'` (partner stored as `acquired_from_partner_id`, not as owner); `LEASE` / `ONE_WAY` -> `owner_type = 'LEASED'`, lessor required and auto-registered via `ensureOwner` (`OWN-<code>`); `ONE_WAY` records the drop-off branch `return_office_id`. Works for a new container or adopts an existing container without an acquisition; `409` if the journey already started. Records OWNER/AGENT partner history.
+- `containerJourney(tx, ref)` (`GET /api/containers/journey/:id`, id or container number): returns `{ container, acquisition, current, timeline, counts }`; timeline derives the acquisition event, movements, partner changes, owner charges, DEM/DET applications and damage records sorted by date.
+- UI: Containers tab card **Start container journey** (`cntrJourneyStart`), "Acquired by" column in the container register, and a **Journey** row action (`.cntrJourney`) opening `journeyModal` with KPI chips, acquisition summary and the full timeline.
+- Copilot: `nvocc_container_journey` — "journey of MSCU1234567" returns the timeline; "start container journey for MSCU1234567 by lease from VEN-MSC at JEA" (purchase / exchange / one-way also understood) starts the journey.
+- Verified: smoke starts a one-way lease journey (`JRNU…`, lessor `VEN-ROTTERDAM` -> `OWN-VEN-ROTTERDAM`, drop-off `ROT`, cost 450 USD) and a purchase journey (`PURU…`, owned, no owner partner, seller `VEN-MAERSK`), checks the journey of a moved container contains the `GATE_OUT` movement and `AGENT` partner change, opens the journey modal, and runs both copilot commands.
+
 ### 2.3 Damage & repair with payer / collector roles — DONE
 - Migration `src/db/container_damage_repair.sql`: `cntr_damage_repairs` (`DR-YYYY-00001`, damage type, severity, vendor, cost/revenue, payer_role, collector_role, linked charge ids, status) + charge code `REP` (revenue 4140 / cost 5160).
 - Service `src/services/container_damage.mjs`: record, post (COMPANY -> `REP` COST/SELL job charges; OWNER -> owner charge `REPAIR` FROM_OWNER for cost / `DAMAGE` TO_OWNER for revenue; AGENT -> agent receivable/payable), summary by owner and by agent.
@@ -59,7 +76,7 @@
 - E2E covers it (`#chQty` 2 × `#chRate` 35 -> `#chAmount` 70.00 -> posted charge visible).
 
 ### 2.5 AI copilot — NVOCC skills — DONE
-- `src/services/copilot.mjs` returns `{ skill, title, message, ... }`: `nvocc_container_tariff` (preview or apply), `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`, plus existing SOA and draft vendor bill flows.
+- `src/services/copilot.mjs` returns `{ skill, title, message, ... }`: `nvocc_container_tariff` (preview or apply), `nvocc_container_journey`, `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_global_stock`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`, plus existing SOA and draft vendor bill flows.
 - UI command bar displays the skill message and result.
 
 ### 2.6 "ALL REGISTER" — automatic registration across all container registers — DONE
@@ -82,7 +99,7 @@
 - Reports: TB, P&L, BS, cash flow, shipment profitability, AR/AP aging, tax/VAT, HQ consolidation.
 - Bank statement import (CSV/MT940) + fuzzy auto-reconciliation; anomalies/guardrails.
 - AI document extraction (PDF/XLSX/TXT) with confidence scores and NL command parsing.
-- Container management: depots, master, movements, agent tasks, branch summary, reports (agent stock, owners report, movement status, owner containers).
+- Container management: depots, master, movements, agent tasks, branch summary, reports (global stock by branch/country/region/continent, agent stock, owners report, movement status, owner containers, container journey timeline).
 - Container owners: owner register, charges/refunds, settlements, stock return, statement.
 - 9 container tabs: Containers, Movements, Depots, Agent tasks, Owners & refunds, DEM/DET slabs, Damage & repair, Branch summary, Reports.
 
@@ -91,11 +108,13 @@
 | Check | Command | Result |
 |---|---|---|
 | Acceptance suite (15 DB/API + Playwright E2E) | `npm test` | **16/16 passed** |
-| Browser smoke of all Operations + Container Management forms | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`) |
-| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`, 4 offices / 9 shipments / 38 vouchers / 29 posted / 1 open item |
+| Browser smoke of all Operations + Container Management forms | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`) |
+| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; `/api/containers/global-stock` returns totals + continent/region/country/branch roll-ups |
 
 Notes from the last round of fixes:
 - `dateOnly()` handles PGlite `DATE` values returned as JS `Date` (free-time resolution in tariff preview/apply).
+- `do` is a reserved SQL word — table aliases must not use it (global stock query uses `doff`).
+- Acquisition cost (`PURCHASE` price, one-way fee, exchange value) is recorded on the container only; no GL/owner-charge posting yet. Lease rent is still not accrued automatically.
 - Backfill query does not reference a non-existent `shipment_booking_details.id`.
 - Smoke registers its own test owner against `VEN-EMIR` because `VEN-MSC` is auto-registered as owner from seeded bookings.
 - E2E waits for the shipment sheet content (`LIVE MARGIN`) and closes Chromium in `finally` (prevents Windows hangs on failure); it now also waits for the settlement matrix content instead of a fixed 300 ms sleep.
@@ -115,5 +134,7 @@ Notes from the last round of fixes:
 - DEM/DET customer billing posts the tariff amount in the Job currency without FX conversion when the slab currency differs (same convention as owner-charge push-to-job); no customer-side payment tracking beyond the standard AR open item.
 - Tariff slabs are seeded for 4 ports (AE/JEA, NL/ROT, SG/SIN, US/LAX); more ports/countries are added through the form or SQL.
 - No lease accrual automation (daily lease rate is stored on the owner, not accrued daily).
+- Global stock geography is derived from the container's current branch (office) country, falling back to its depot's branch; there is no per-container location-country override or container-level lat/long.
+- Container acquisition cost is metadata only (no asset capitalisation or owner charge); a container created by booking auto-registration has no acquisition origin until "Start container journey" adopts it (journey then shows a "registered, origin not recorded" event).
 - No auth/RBAC beyond the `X-User` header demo switch; single-process PGlite (no server PostgreSQL deployment guide yet).
 - `src/routes/` and `src/seed/` are empty placeholder directories (all routes live in `src/server.mjs`, seed in `src/seed.mjs`).

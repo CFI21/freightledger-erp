@@ -73,6 +73,10 @@ Useful environment variables:
 
 Dedicated view (`9`) with nine tabs: Containers, Movements, Depots, Agent tasks, Owners & refunds, DEM/DET slabs, Damage & repair, Branch summary and Reports.
 
+**Container journey:** every container can be started with an acquisition — **Purchase**, **Exchange**, **Lease** or **One-way lease** (with lessor and drop-off branch) — from the **Start container journey** card. The register shows the acquisition type and a **Journey** action opens the container's full timeline: acquisition origin, movements, owner/agent partner changes, owner charges, DEM/DET applications and damage/repair records.
+
+**Global stock:** the Reports tab opens with **Global container stock & availability** — KPI cards (active, available, allocated, blocked, in owner stock, with agent), status mix and roll-up tables by continent, region, country and branch with share %, availability % and utilisation %.
+
 **Auto-registration ("all register"):** creating a freight booking or a booking with a container number, saving BL/container references, or posting a stuffing/destuffing operation automatically registers the container in the container master, registers the carrier/lessor as an owner (`OWN-<partner code>`) when missing, records OWNER/AGENT partner history and logs the gate-out (or loading/discharge) movement. `POST /api/containers/attach` attaches a container to a Job ID explicitly, `POST /api/containers/backfill` (also run at server start and seed) syncs any container referenced on an existing Job ID, and the job shipment sheet shows a **Containers** tab with the linked containers. `GET /api/containers?job_no=SHP-3007` filters the register by Job ID.
 
 - `POST /api/containers/depots`, `GET /api/containers/depots` — branch-owned CY/CFS depot register.
@@ -92,6 +96,9 @@ Dedicated view (`9`) with nine tabs: Containers, Movements, Depots, Agent tasks,
 - `POST /api/containers/owner-stock-return` — returns a container into owner stock, releases the holding agent, clears the job link, posts the deposit refund or damage charge and stamps `owner_stock_since`.
 - `GET /api/containers/owner-statement` — per-owner stock, open balances, charges and settlements.
 - `GET /api/containers/agent-stock` — containers held per agent/branch with status breakdown.
+- `GET /api/containers/global-stock` — global container stock & availability rolled up by continent → region → country → branch (available / allocated / blocked / owner stock / with agent, share %, availability %, utilisation %). Filters: `office_id`, `country_code`, `region_code`, `continent_code`, `status`.
+- `POST /api/containers/journey/start` — start a container's journey at its acquisition origin: `PURCHASE` (owned, seller), `EXCHANGE` (owned, swap partner), `LEASE` (leased, lessor auto-registered as owner) or `ONE_WAY` (leased, lessor + drop-off branch `return_office_id`), with date, location, reference and acquisition cost/currency.
+- `GET /api/containers/journey/:id` — full journey of a container (id or container number): acquisition summary, current stage and a chronological timeline of movements, partner changes, owner charges, DEM/DET applications and damage records.
 - `GET /api/containers/movement-status` — every container's live status, branch/depot/agent/owner and last movement, retaining the last Job ID after owner-stock return.
 
 **Detention & demurrage slab tariffs:**
