@@ -25,3 +25,6 @@ CREATE TABLE IF NOT EXISTS auth_login_log (
   user_agent TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- 'setup' audit rows (user_agent='claim_admin': first-run admin password set from the sign-in screen) and
+-- 'unlock' rows (user_agent='admin_initial_env': lockout cleared because ADMIN_INITIAL_PASSWORD matched) are not sign-ins.
+CREATE INDEX IF NOT EXISTS ix_auth_login_log_real ON auth_login_log(success, user_agent);

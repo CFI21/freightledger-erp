@@ -70,14 +70,47 @@ export async function ensureSeedCredentials(tx, opts = {}) {
 }
 const DEMO_DEV_PASSWORDS = { admin: 'Admin@2026!', manager: 'Manager@2026!', accountant: 'Accountant@2026!', operator: 'Operator@2026!', 'rot.manager': 'RotManager@2026!' };
 
-/** True while no successful sign-in was ever recorded (fresh deployment: nobody has claimed the system yet). */
+/** True while no successful sign-in was ever recorded (fresh deployment: nobody has claimed the system yet).
+ *  Setup/unlock audit rows (claim_admin / admin_initial_env) do not count as sign-ins. */
 export async function isFirstRun(tx) {
-  const successLogins = Number(await tx.val('SELECT COUNT(*)::int FROM auth_login_log WHERE success=TRUE'));
+  const successLogins = Number(await tx.val(`SELECT COUNT(*)::int FROM auth_login_log WHERE success=TRUE AND COALESCE(user_agent,'') NOT IN ('claim_admin','admin_initial_env')`));
   return successLogins === 0;
 }
 
 /** Admin reset-password generator (used by the user management UI/API). */
 export function generatePassword() { return randomInitialPassword(); }
+
+/** Password policy for user-chosen passwords (self-service and admin reset). */
+export function passwordPolicyError(pw) {
+  if (String(pw || '').length < 10) return 'Password must be at least 10 characters';
+  if (!/[A-Za-z]/.test(pw) || !/\d/.test(pw)) return 'Password must contain letters and digits';
+  return null;
+}
+
+/**
+ * First-run admin claim: lets the operator set the admin password from the sign-in screen while the `admin` account
+ * still uses an initial password (must_change_password=TRUE). It works even after someone signed in with a one-time
+ * password but never completed the forced password change (e.g. the log line with the one-time password was lost).
+ * It stops working the moment an admin password is actually set (or the admin is deactivated). The idempotent
+ * claim gets its own audit row (claim_admin) so isFirstRun() stays "no real sign-in yet" until someone really logs in.
+ */
+export async function claimAdmin(tx, newPassword) {
+  const pol = passwordPolicyError(newPassword);
+  if (pol) fail(422, pol);
+  const adm = await tx.one(`SELECT id, must_change_password, active FROM users WHERE username='admin'`);
+  if (!adm || !adm.active) fail(409, 'ADMIN_UNAVAILABLE: the admin account is not active');
+  if (!adm.must_change_password) fail(409, 'ADMIN_ALREADY_SET: the admin password was already set - ask an admin to reset it');
+  await tx.run(`UPDATE users SET password_hash=$2, must_change_password=FALSE, failed_login_count=0, locked_until=NULL WHERE id=$1`, [adm.id, scryptHash(newPassword)]);
+  await revokeUserSessions(tx, adm.id);
+  await tx.run(`INSERT INTO auth_login_log(username, user_id, success, ip, user_agent) VALUES ('admin',$1,TRUE,'setup','claim_admin')`, [adm.id]);
+  return { ok: true, claimed: true, admin_unlocked: true };
+}
+
+/** Is the first-run admin claim available right now? */
+export async function adminClaimable(tx) {
+  const adm = await tx.one(`SELECT must_change_password, active FROM users WHERE username='admin'`);
+  return !!(adm && adm.active && adm.must_change_password);
+}
 
 /** Number of active users still using an initial/demo password. */
 export async function defaultCredentialCount(tx) {
@@ -142,7 +175,15 @@ export async function checkLogin(tx, username, password) {
     return { ok: false, status: 401, message: 'Invalid username or password' };
   }
   if (u.locked_until && new Date(u.locked_until).getTime() > Date.now()) {
-    return { ok: false, status: 423, message: `Account locked until ${u.locked_until}. Too many failed attempts.` };
+    // Still locked, BUT the correct password is known: if it matches the deployed ADMIN_INITIAL_PASSWORD and the admin
+    // has not set a personal password yet, clear the lockout instead of locking the operator out of first-run setup.
+    const adminEnvPw = String(process.env.ADMIN_INITIAL_PASSWORD || '');
+    if (u.username === 'admin' && u.must_change_password && adminEnvPw.length >= 10 && verifyPassword(String(password || ''), scryptHash(adminEnvPw))) {
+      await tx.run(`UPDATE users SET failed_login_count=0, locked_until=NULL, last_login_at=now() WHERE id=$1`, [u.id]);
+      await tx.run(`INSERT INTO auth_login_log(username, user_id, success, ip, user_agent) VALUES ('admin',$1,TRUE,'unlock','admin_initial_env')`, [u.id]);
+    } else {
+      return { ok: false, status: 423, message: `Account locked until ${u.locked_until}. Too many failed attempts.` };
+    }
   }
   await tx.run(`UPDATE users SET failed_login_count=0, locked_until=NULL, last_login_at=now() WHERE id=$1`, [u.id]);
   const session = await createSession(tx, u);
@@ -164,8 +205,8 @@ export async function changePassword(tx, userId, currentPassword, newPassword) {
   const u = await tx.one(`SELECT * FROM users WHERE id=$1`, [userId]);
   if (!u) fail(404, 'user not found');
   if (!verifyPassword(String(currentPassword || ''), u.password_hash)) fail(403, 'Current password is incorrect');
-  if (String(newPassword || '').length < 10) fail(422, 'New password must be at least 10 characters');
-  if (!/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) fail(422, 'New password must contain letters and digits');
+  const pol = passwordPolicyError(newPassword);
+  if (pol) fail(422, pol.replace(/^Password/, 'New password'));
   await tx.run(`UPDATE users SET password_hash=$2, must_change_password=FALSE, failed_login_count=0, locked_until=NULL WHERE id=$1`, [u.id, scryptHash(newPassword)]);
   await tx.run(`UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL AND id <> (SELECT id FROM auth_sessions WHERE user_id=$1 AND revoked_at IS NULL ORDER BY id DESC LIMIT 1)`, [u.id]);
   return { ok: true };

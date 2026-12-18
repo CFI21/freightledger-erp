@@ -1,7 +1,7 @@
 # PROGRESS.md — FreightLedger ERP
 
 > Status snapshot: **2026-12-18** · branch `main` · latest commit *(this commit)* (pushed to `CFI21/freightledger-erp`)
-> Verification: `npm test` **20/20 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_live`)
+> Verification: `npm test` **21/21 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_live`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
 ## 1. Milestones shipped
@@ -29,8 +29,9 @@
 | 19 | Render deploy: 1 GB persistent disk enabled (superseded — reverted to free-only in milestone 21) | `44aad26` | `render.yaml`; README Deployment guide updated |
 | 20 | **Lease accrual automation** (Phase 3, item 3): monthly lease-rent accrual per owner from `daily_lease_rate` × days held, idempotent per container/period, push to Job COST, "accrued vs charged" on owner statement | *(this commit)* | `src/db/lease_accrual.sql`, `src/services/lease_accrual.mjs`, `POST/GET /api/containers/lease-accrual`, `GET /api/containers/lease-accrual/report`, UI `#leaseAccrualCard` + `cntrLeaseAccrue` form, copilot `nvocc_lease_accrual` |
 
-| 21 | **Free-only Render Blueprint**: `plan: free`, paid disk removed, docs re-aligned with "need only free version" | *(this commit)* | `render.yaml`; README / ROADMAP / PROGRESS |
-## 2. Feature status (latest round — lease accrual automation)
+| 21 | **Free-only Render Blueprint**: `plan: free`, paid disk removed, docs re-aligned with "need only free version" | `8351687` | `render.yaml`; README / ROADMAP / PROGRESS |
+| 22 | **First-run login fix**: self-service admin password claim from the sign-in screen (`POST /api/auth/claim-admin`, `#claimAdminBtn`), server-side 428 gate for the forced first-login password change, env-password lockout unlock, claim/unlock audit rows that do not flip `first_run` | *(this commit)* | `src/core/security.mjs`, `src/server.mjs`, `web/index.html` + `web/app.js` + `web/app.css`, test #21 + smoke |
+## 2. Feature status (latest round — first-run login fix)
 
 ### 2.12 Production authentication, RBAC, user management & security hardening — DONE
 
@@ -92,6 +93,19 @@
 - **UI (Container Management → Owners):** new **Accrue lease rent** action (`#cntrLeaseAccrue`) with period, owner, container, optional charge from/to, branch, "push to Job" and notes, showing the posted charges (incl. the job COST line) in the result modal; new **Lease accrual — accrued vs charged** card (`#leaseAccrualCard`) with summary line, by-period table and accrual register; the owner form gained **Lease start date**; the owner statement result now carries `lease_accrued_vs_charged`.
 - **Copilot:** `nvocc_lease_accrual` skill — "accrue / post lease rent for 2026-02" posts the period and summarizes the charges; "preview / show lease accrual 2026-02" returns the preview lines; "lease accrued vs charged" routes to the owner statement.
 - **Verified:** new 20th check in `test/run-tests.mjs` (**Lease accrual automation**): 28 days × 25 = 700.0000 `CHARGEABLE`, post → 1 charge `LEASE-2026-02-<container>`, job COST `STOR` 700.0000, re-post → `posted: 0, already_accrued: 1`, future month 422, report `total_accrued = total_charged_lease = accrued_open = 700.0000`, owner statement `lease_accrued_vs_charged.accrued = 700.0000`. Smoke test (Playwright): registers the owner with `lease_start_date 2026-02-01`, posts the 2026-02 accrual from the UI, re-posts idempotently, reads the report. `npm test` **20/20**, `npm run smoke:ops` **PASS**.
+
+### 2.16 First-run login fix: self-service admin claim, 428 gate, env-password unlock — DONE
+
+- **Root cause of "can't log in":** all five seeded accounts start with `must_change_password = TRUE` and a random one-time password printed once to the server log. Restarting the server overwrote the log, so the one-time passwords were lost; any successful sign-in opened a non-dismissable "Set a new password before continuing" modal, with no way back to the sign-in screen — the operator was stuck.
+- **Self-service claim** `POST /api/auth/claim-admin { new_password }` (public) → `claimAdmin(tx, newPassword)` in `src/core/security.mjs`: allowed **only while the `admin` account is active and still has `must_change_password = TRUE`** (i.e. still on an initial one-time password). Sets the new scrypt hash, clears `must_change_password`, resets the failure counter / lockout, revokes old admin sessions, and writes an audit row `auth_login_log(username='admin', success=TRUE, ip='setup', user_agent='claim_admin')`. Refused with 409 `ADMIN_ALREADY_SET` once a real admin password exists (`adminClaimable(tx)` = `FALSE`); 422 for a weak password (reuses `passwordPolicyError`: ≥10 chars, letters + digits).
+- **Sign-in screen:** `#claimAdminBtn` — "First-time setup: set the admin password" — is shown only when `bootstrap-status` reports `needs_setup / claim_available` (fetched on every `showLogin()`). Clicking it opens `claimAdminModal()` (`#claimPw`, `#claimPw2`), which on success prefills `admin` and tells the user to sign in with the new password. The first-run hint now says: sign in with the one-time log password **or** use the First-time setup button.
+- **`bootstrap-status`** now returns `{ first_run, admin_password_set, needs_setup, claim_available }`; `needs_setup` = claim available, so it is `TRUE` whenever admin has not yet set a real password (previously it required a virgin database with zero logins, which my own diagnostic sign-ins had cleared).
+- **`isFirstRun(tx)`** ignores the `claim_admin` and `admin_initial_env` audit rows — they are setup events, not sign-ins.
+- **Server-side 428 gate:** a `preHandler` hook in `src/server.mjs` refuses every `/api/*` call from a session whose user still has `must_change_password = TRUE` with **428 `PASSWORD_CHANGE_REQUIRED: set a new password before continuing`** — except `/api/auth/{me,login,logout,change-password,bootstrap-status,claim-admin}`, `/api/health` and `/api/ai/status`. Read-only single query (no transaction opened in preHandler).
+- **Lockout unlock:** `checkLogin` — if the admin account is locked but still has `must_change_password = TRUE` and the typed password is the deployed `ADMIN_INITIAL_PASSWORD` (verified against its scrypt hash), the lockout is cleared and the attempt proceeds (audit row `user_agent='admin_initial_env'`). A non-env password stays 423.
+- **Client:** `afterLogin()` opens the forced password modal immediately and skips the data load while `must_change_password`; after the password update it calls `afterLogin()` again (meta + refresh). `request()` maps a 428 to `state.me.must_change_password = true`. `.modal` z-index raised 90 → 220 so the claim modal is not hidden under the sign-in card (`.login` is z-index 200).
+- **Tests:** new 21st check (**First-run admin claim…**): claimable on a fresh DB, weak passwords rejected, claim works after a one-time sign-in, second claim refused (`already set`), old one-time password stops working, new one works without `must_change_password`, `isFirstRun` stays `TRUE` after a claim row, 5 wrong attempts lock, correct non-env password stays 423, env password unlocks. Security check updated for the 428 gate (asserts 428 on `/api/meta` for an initial session; operator/accountant/manager/auditor change their password via `change-password` before the RBAC probes). E2E + smoke updated: `#claimAdminBtn` visible on the fresh sign-in screen, 409 after the password was set, hidden after sign-out/login.
+- **Verified:** `npm test` **21/21**, `npm run smoke:ops` **PASS**, live server restarted on `pgdb_live`: `bootstrap-status` -> `claim_available: true`, claim modal opens from the sign-in screen, manager one-time-password session gets 428 on `/api/meta` and 200 on `/api/auth/me`.
 
 ### 2.14 Zero-cost / free edition (security hardening + free AI + free hosting) — DONE
 
@@ -193,9 +207,9 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Acceptance suite (15 DB/API + FX reciprocal + Security + Zero-cost edition + Lease accrual + Playwright E2E) | `npm test` | **20/20 passed** |
-| Browser smoke of all Operations + Container Management forms incl. real login | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`; DEM/DET FX conversion block: USD slab → EUR job at reciprocal fx `0.92592593`) |
-| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; protected routes require Bearer/cookie; `/api/auth/login`, `/api/auth/logout`, `/api/auth/users` verified |
+| Acceptance suite (15 DB/API + FX reciprocal + Security + Zero-cost edition + Lease accrual + First-run admin claim + Playwright E2E) | `npm test` | **21/21 passed** |
+| Browser smoke of all Operations + Container Management forms incl. real login + first-run claim assertions | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`; DEM/DET FX conversion block: USD slab → EUR job at reciprocal fx `0.92592593`) |
+| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_live`; `bootstrap-status` -> `{"first_run":false,"admin_password_set":true,"needs_setup":true,"claim_available":true}`; initial-password session gets 428 on `/api/meta`; claim button + modal visible on the sign-in screen |
 
 Notes from the last round of fixes:
 - Login failure counter is committed inside the login transaction so a 401 response no longer rolls back the lockout state.

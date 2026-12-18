@@ -28,6 +28,7 @@ async function request(url, opts = {}) {
     e.details = data?.error?.details;
     // Session expired or missing: go back to the sign-in screen (except for the session probe itself).
     if (res.status === 401 && !url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/me')) showLogin('Your session expired. Sign in again.');
+    if (res.status === 428 && state.me) state.me.must_change_password = true; // forced password change pending: the UI opens the modal
     throw e;
   }
   return data;
@@ -135,10 +136,66 @@ function showLogin(message = '') {
   $('#loginError').classList.toggle('hidden', !message);
   $('#loginError').textContent = message;
   setTimeout(() => $('#loginUser')?.focus?.(), 50);
+  loadLoginHints();
+}
+
+/** Sign-in screen hints: first-run claim link + one-time password guidance. Optional - never blocks sign-in. */
+async function loadLoginHints() {
+  try {
+    const bs = await get('/api/auth/bootstrap-status');
+    state.bootstrap = bs;
+    const el = $('#firstRunHint');
+    const claimBtn = $('#claimAdminBtn');
+    if (bs.needs_setup) {
+      claimBtn.classList.remove('hidden');
+      el.textContent = 'No admin password set yet. Either sign in as admin with the one-time password shown once in the server log (or ADMIN_INITIAL_PASSWORD), or use "First-time setup" above to set the admin password now.';
+      el.classList.remove('hidden');
+    } else {
+      claimBtn.classList.add('hidden');
+      if (bs.first_run) {
+        el.textContent = 'First run: use the initial password printed once in the server log, then set your own password.';
+        el.classList.remove('hidden');
+      } else {
+        el.classList.add('hidden');
+      }
+    }
+  } catch (e) { /* hint is optional */ }
+}
+
+/** First-run self-service: set the admin password from the sign-in screen (works only while the admin still uses an initial password). */
+function claimAdminModal() {
+  modal('First-time setup: set the admin password', `
+    <p class="delta">The <b>admin</b> account still uses its one-time initial password. Set the admin password now (10+ characters with letters and digits). This option disappears after the first admin login and password change.</p>
+    <label class="field">New admin password<input id="claimPw" type="password" autocomplete="new-password"></label>
+    <label class="field">Confirm new admin password<input id="claimPw2" type="password" autocomplete="new-password"></label>
+    <div id="claimErr" class="login-error hidden"></div>`, [
+    { label: 'Cancel', class: 'quiet', run: closeModal },
+    { label: 'Set admin password', run: async () => {
+      const err = $('#claimErr');
+      try {
+        if ($('#claimPw').value !== $('#claimPw2').value) throw new Error('Passwords do not match');
+        await post('/api/auth/claim-admin', { new_password: $('#claimPw').value });
+        closeModal();
+        showLogin('');
+        const userEl = $('#loginUser'); if (userEl) userEl.value = 'admin';
+        const passEl = $('#loginPass'); if (passEl) { passEl.value = ''; passEl.focus(); }
+        const le = $('#loginError'); le.textContent = 'Admin password set. Sign in as admin with your new password.'; le.classList.remove('hidden');
+      } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
+    } },
+  ]);
 }
 
 /** Load everything after a successful sign-in. */
 async function afterLogin() {
+  // Forced first-login password change: show the (non-dismissable) modal right away. The server refuses data calls
+  // with 428 until the password is changed, so skip the data load; refresh() runs again after the password update.
+  if (state.me?.must_change_password) {
+    $('#login-card').classList.add('hidden');
+    document.body.classList.remove('pre-auth');
+    state.authenticated = true;
+    setTimeout(() => { if (state.me?.must_change_password && $('#modal').classList.contains('hidden')) pwdModal(true); }, 100);
+    return;
+  }
   state.meta = await get('/api/meta');
   $('#officeFilter').innerHTML = '<option value="">All offices</option>' + state.meta.offices.map((o) => `<option value="${o.id}">${esc(o.code)} — ${esc(o.name)}</option>`).join('');
   $('#whoami').innerHTML = `${esc(state.me.full_name)} <small>${esc(state.me.role)}</small>`;
@@ -147,9 +204,6 @@ async function afterLogin() {
   state.authenticated = true;
   await refresh();
   $('#health').innerHTML = '<span class="dot ok"></span> Connected to PostgreSQL';
-  if (state.me.must_change_password) {
-    setTimeout(() => { if (state.me?.must_change_password && $('#modal').classList.contains('hidden')) pwdModal(true); }, 100);
-  }
 }
 
 async function boot() {
@@ -160,23 +214,14 @@ async function boot() {
       await afterLogin();
     } else {
       showLogin('');
-      try {
-        const bs = await get('/api/auth/bootstrap-status');
-        const el = $('#firstRunHint');
-        if (bs.needs_setup) {
-          el.textContent = 'First run: sign in as admin with the initial password shown once in the server log (or ADMIN_INITIAL_PASSWORD). You will be asked to set a new password.';
-          el.classList.remove('hidden');
-        } else if (bs.first_run) {
-          el.textContent = 'First run: use the initial password printed once in the server log, then set your own password.';
-          el.classList.remove('hidden');
-        }
-      } catch (e) { /* hint is optional */ }
     }
   } catch (e) {
     $('#health').innerHTML = `<span class="dot"></span> ${esc(e.message)}`;
     showLogin(e.message);
   }
 }
+
+$('#claimAdminBtn').addEventListener('click', () => claimAdminModal());
 
 $('#login-form').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -187,6 +232,7 @@ $('#login-form').addEventListener('submit', async (e) => {
     state.me = r.user;
     $('#loginPass').value = '';
     await afterLogin();
+    if (r.user.must_change_password) toast(`Signed in as ${r.user.username}. Set a new password before continuing (first login).`, 'error');
   } catch (ex) {
     err.textContent = ex.message;
     err.classList.remove('hidden');
@@ -209,7 +255,7 @@ function pwdModal(forced = false) {
         state.me.must_change_password = false;
         closeModal();
         toast('Password updated');
-        if (forced) await refresh();
+        if (forced) await afterLogin();
       } catch (ex) {
         if (forced) { const el = $('#pwdErr'); el.textContent = ex.message; el.classList.remove('hidden'); } else { $('#pwdErr').textContent = ex.message; $('#pwdErr').classList.remove('hidden'); toast(ex.message, 'error'); }
       }

@@ -26,7 +26,7 @@ const accountant = { id: 3, username: 'accountant', role: 'ACCOUNTANT' };
 const results = [];
 async function check(name, fn) {
   try { await fn(); results.push(['PASS', name]); console.log(`  ✓ ${name}`); }
-  catch (e) { results.push(['FAIL', name, e.message]); console.log(`  ✗ ${name}: ${e.message}`); }
+  catch (e) { const w = (e.stack || '').split('\n').map((l) => l.match(/run-tests\.mjs:(\d+):(\d+)/)).find(Boolean); results.push(['FAIL', name, e.message]); console.log(`  ✗ ${name}: ${e.message}`, w ? 'at run-tests.mjs:' + w[1] : ''); }
 }
 
 const { client } = await openMemoryDb();
@@ -288,6 +288,10 @@ await check('Security: auth required, RBAC enforced, credentials hashed, lockout
     assert.match(setCookie, /fl_session=/); assert.match(setCookie, /HttpOnly/); assert.match(setCookie, /SameSite=Strict/i);
     const adm = await j(ok);
     assert.equal(adm.user.role, 'ADMIN'); assert.equal(adm.user.must_change_password, true);
+    // Forced first-login password change is enforced server-side: an initial-password session gets 428 on data routes.
+    const gated = await fetch(`${base}/api/meta`, { headers: { Authorization: `Bearer ${adm.token}` } });
+    assert.equal(gated.status, 428, 'initial-password session must be blocked with 428 until the password is changed');
+    assert.match((await gated.json()).error.message, /PASSWORD_CHANGE_REQUIRED/);
     const storage = {
       plain: (await srvRow(`SELECT COUNT(*)::int AS c FROM auth_sessions WHERE token_hash=$1 OR token_hash=$2`, [adm.token, 'fl_session'])).c,
       hashed: (await srvRow(`SELECT COUNT(*)::int AS c FROM auth_sessions s WHERE s.user_id=$1`, [adm.user.id])).c,
@@ -300,14 +304,21 @@ await check('Security: auth required, RBAC enforced, credentials hashed, lockout
     const auth = (token) => ({ Authorization: `Bearer ${token}` });
     const post = (p, body, token, extra = {}) => fetch(`${base}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? auth(token) : {}), ...extra }, body: JSON.stringify(body || {}) });
     const loginAs = async (u, p) => { const r = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: p }) }); return { status: r.status, ...(await j(r)) }; };
-    const metaViewer = await fetch(`${base}/api/meta`, { headers: auth((await loginAs('operator', 'Operator@2026!')).token) });
-    const metaBody = await j(metaViewer);
-    assert.equal(metaViewer.status, 200);
-    assert.ok(Array.isArray(metaBody.users) && metaBody.users.length === 1 && metaBody.users[0].username === 'operator', 'meta must not expose the user directory to non-admins');
+    const clearPwd = (token, current, next = 'Fresh#Pass2026') => post('/api/auth/change-password', { current_password: current, new_password: next }, token);
+    // Every initial-password account changes its password first (the only route an initial session may call).
+    assert.equal((await clearPwd(adm.token, 'Admin@2026!', 'NewAdmin#2026x')).status, 200, 'admin first password change');
+    assert.equal((await fetch(`${base}/api/meta`, { headers: auth(adm.token) })).status, 200, 'admin can read after changing password');
     const viewer = await loginAs('operator', 'Operator@2026!');
     const acct = await loginAs('accountant', 'Accountant@2026!');
     const mgr = await loginAs('manager', 'Manager@2026!');
     assert.equal(viewer.status, 200); assert.equal(acct.status, 200); assert.equal(mgr.status, 200);
+    assert.equal((await clearPwd(viewer.token, 'Operator@2026!')).status, 200);
+    assert.equal((await clearPwd(acct.token, 'Accountant@2026!')).status, 200);
+    assert.equal((await clearPwd(mgr.token, 'Manager@2026!')).status, 200);
+    const metaViewer = await fetch(`${base}/api/meta`, { headers: auth(viewer.token) });
+    const metaBody = await j(metaViewer);
+    assert.equal(metaViewer.status, 200);
+    assert.ok(Array.isArray(metaBody.users) && metaBody.users.length === 1 && metaBody.users[0].username === 'operator', 'meta must not expose the user directory to non-admins');
 
     // 4) RBAC: OPERATOR can read and create ops records, but cannot approve/post/override/manage users
     const ship = await fetch(`${base}/api/shipments`, { headers: auth(viewer.token) });
@@ -335,21 +346,23 @@ await check('Security: auth required, RBAC enforced, credentials hashed, lockout
     assert.equal((await post('/api/containers/depots', { office_id: 1, code: 'V', name: 'V' }, viewer.token)).status, 403);
     const aud = await loginAs('auditor', 'Auditor#2026x');
     assert.equal(aud.status, 200); assert.equal(aud.user.role, 'VIEWER');
+    assert.equal((await fetch(`${base}/api/shipments`, { headers: auth(aud.token) })).status, 428, 'new user must change the initial password first');
+    assert.equal((await clearPwd(aud.token, 'Auditor#2026x', 'Auditor#Pass2026')).status, 200);
     assert.equal((await fetch(`${base}/api/shipments`, { headers: auth(aud.token) })).status, 200, 'viewer can read');
     assert.equal((await post('/api/containers', { container_no: 'SECU1', container_type: '20GP' }, aud.token)).status, 403, 'viewer must not write');
     const selfDeact = await post(`/api/auth/users/${adm.user.id}`, { active: false }, adm.token);
     assert.equal(selfDeact.status, 422, 'admin must not deactivate self');
     // change password requires the current password and then invalidates other sessions
-    const chgBad = await post('/api/auth/change-password', { current_password: 'nope', new_password: 'NewAdmin#2026x' }, adm.token);
+    const chgBad = await post('/api/auth/change-password', { current_password: 'nope', new_password: 'NewAdmin2#2026' }, adm.token);
     assert.equal(chgBad.status, 403);
-    const chg = await post('/api/auth/change-password', { current_password: 'Admin@2026!', new_password: 'NewAdmin#2026x' }, adm.token);
+    const chg = await post('/api/auth/change-password', { current_password: 'NewAdmin#2026x', new_password: 'NewAdmin2#2026' }, adm.token);
     assert.equal(chg.status, 200, `change password failed: ${JSON.stringify(chg)}`);
-    assert.equal((await post('/api/auth/change-password', { current_password: 'NewAdmin#2026x', new_password: 'NewAdmin2#2026' }, adm.token)).status, 200);
+    assert.equal((await post('/api/auth/change-password', { current_password: 'NewAdmin2#2026', new_password: 'NewAdmin#2026x' }, adm.token)).status, 200);
     assert.equal((await loginAs('admin', 'Admin@2026!')).status, 401, 'old password must stop working');
 
     // 7) lockout after 5 failed attempts
     for (let i = 0; i < 5; i++) await loginAs('auditor', 'WrongPass#0000');
-    const locked = await loginAs('auditor', 'Auditor#2026x');
+    const locked = await loginAs('auditor', 'Auditor#Pass2026');
     assert.equal(locked.status, 423, 'account should be locked after 5 failed attempts');
     const log = await (async () => { const { client: rc } = await openDb(dbDir); try { return (await rc.query(`SELECT success FROM auth_login_log WHERE username IN ('admin','auditor') ORDER BY id`)).rows; } finally { await rc.close(); } })();
     assert.ok(log.some((x) => x.success === false) && log.some((x) => x.success === true), 'login attempts must be logged');
@@ -505,6 +518,61 @@ await check('Lease accrual automation: period job posts idempotent LEASE_RENT ch
   assert.equal(st.lease_accrued_vs_charged.accrued, '700.0000'); assert.equal(st.lease_accrued_vs_charged.outstanding, '700.0000');
   const sum = await db.tx((tx) => leaseSummaryForOwner(tx, ownerRow.id));
   assert.equal(sum.by_period[0].period, '2026-02');
+});
+
+await check('First-run admin claim: claim-admin works only while admin uses an initial password; 428 forced password change; env-password unlock', async () => {
+  const sec = await import('../src/core/security.mjs');
+  const { client: cc } = await openMemoryDb();
+  const { Db: DbCls } = await import('../src/core/db.mjs');
+  const cdb = new DbCls(cc);
+  const adminU = { id: 1, username: 'admin', role: 'ADMIN' };
+  await cdb.tx(async (tx) => { await seedAll(tx, { verbose: false }); });
+  // fresh DB: admin has no password hash yet -> claimable only after credentials exist
+  const gen = await cdb.tx(async (tx) => sec.ensureSeedCredentials(tx, { env: {} }));
+  const admPw = gen.generated.find((g) => g.username === 'admin').password;
+  assert.equal(await cdb.tx((tx) => sec.adminClaimable(tx)), true, 'fresh admin with initial password must be claimable');
+  assert.equal(await cdb.tx((tx) => sec.isFirstRun(tx)), true);
+  // weak password rejected by the policy
+  await assert.rejects(() => cdb.tx((tx) => sec.claimAdmin(tx, 'short')), /at least 10/);
+  await assert.rejects(() => cdb.tx((tx) => sec.claimAdmin(tx, 'onlyletterspassword')), /letters and digits/);
+  // the one-time password works for an initial sign-in but forces a password change
+  const first = await cdb.tx((tx) => sec.checkLogin(tx, 'admin', admPw));
+  assert.equal(first.ok, true); assert.equal(first.user.must_change_password, true);
+  // claim works even after a one-time sign-in (the operator lost the log line): sets the password and clears the flag
+  const claimed = await cdb.tx((tx) => sec.claimAdmin(tx, 'Claimed#Admin2026'));
+  assert.equal(claimed.claimed, true); assert.equal(claimed.admin_unlocked, true);
+  assert.equal(await cdb.tx((tx) => sec.adminClaimable(tx)), false, 'admin with a real password must not be claimable');
+  await assert.rejects(() => cdb.tx((tx) => sec.claimAdmin(tx, 'Another#Admin2026')), /already set/i, 'second claim must be refused');
+  const oldPw = await cdb.tx((tx) => sec.checkLogin(tx, 'admin', admPw));
+  assert.equal(oldPw.ok, false, 'one-time password must stop working after the claim');
+  const newPw = await cdb.tx((tx) => sec.checkLogin(tx, 'admin', 'Claimed#Admin2026'));
+  assert.equal(newPw.ok, true); assert.equal(newPw.user.must_change_password, false);
+  // claim_admin audit rows do not count as a real sign-in
+  await cdb.tx(async (tx) => { await tx.run(`DELETE FROM auth_login_log`); await tx.run(`UPDATE users SET must_change_password=TRUE WHERE username='admin'`); });
+  await cdb.tx((tx) => sec.claimAdmin(tx, 'Claimed#Admin2027'));
+  assert.equal(await cdb.tx((tx) => sec.isFirstRun(tx)), true, 'claim audit row must not flip first_run');
+  assert.equal(await cdb.tx((tx) => sec.isFirstRun(tx)), true);
+  // lockout: 5 wrong attempts lock the account; the correct password does not log in while locked,
+  // but when it matches ADMIN_INITIAL_PASSWORD for an admin still on the initial password the lockout is cleared.
+  await cdb.tx(async (tx) => { await tx.run(`UPDATE users SET must_change_password=TRUE, failed_login_count=0, locked_until=NULL WHERE username='admin'`); });
+  const prevEnv = process.env.ADMIN_INITIAL_PASSWORD;
+  process.env.ADMIN_INITIAL_PASSWORD = 'EnvInit#2026';
+  try {
+    for (let i = 0; i < 5; i++) { const r = await cdb.tx((tx) => sec.checkLogin(tx, 'admin', 'wrong-password-1')); assert.equal(r.ok, false, 'attempt ' + i + ': ' + JSON.stringify(r)); }
+    const locked = await cdb.tx((tx) => sec.checkLogin(tx, 'admin', 'Claimed#Admin2027'));
+    assert.equal(locked.ok, false); assert.equal(locked.status, 423, 'locked admin with a non-env password stays locked');
+    // env password matches -> unlock + login in one step
+    await cdb.tx(async (tx) => { await tx.run(`UPDATE users SET password_hash=$1, must_change_password=TRUE, failed_login_count=5, locked_until=now() + interval '15 minutes' WHERE username='admin'`, [sec.scryptHash('EnvInit#2026')]); });
+    const unlocked = await cdb.tx((tx) => sec.checkLogin(tx, 'admin', 'EnvInit#2026'));
+    assert.equal(unlocked.ok, true, 'correct ADMIN_INITIAL_PASSWORD must clear the first-run lockout');
+    assert.equal(unlocked.user.must_change_password, true);
+  } finally {
+    if (prevEnv === undefined) delete process.env.ADMIN_INITIAL_PASSWORD; else process.env.ADMIN_INITIAL_PASSWORD = prevEnv;
+  }
+  const rec = await cdb.tx((tx) => tx.q(`SELECT user_agent FROM auth_login_log WHERE username='admin' AND success=TRUE ORDER BY id`));
+  assert.ok(rec.some((r) => r.user_agent === 'claim_admin'), 'claim must be audited');
+  assert.ok(rec.some((r) => r.user_agent === 'admin_initial_env'), 'env unlock must be audited');
+  await cc.close();
 });
 
 await client.close();

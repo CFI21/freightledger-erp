@@ -13,6 +13,7 @@ import { Db, fail } from './core/db.mjs';
 import {
   ensureSeedCredentials, defaultCredentialCount, checkLogin, login, sessionUser, revokeSession, revokeUserSessions,
   changePassword, listSessions, permissionFor, can, isApprover, scryptHash, hashToken, isFirstRun,
+  claimAdmin, adminClaimable,
 } from './core/security.mjs';
 import { checkCredit } from './core/credit.mjs';
 import { getUser as lookupUser, getShipment } from './core/masters.mjs';
@@ -158,7 +159,7 @@ function loginThrottled(ip, username) {
 function loginFailed(key, rec) { loginAttempts.set(key, { count: rec.count + 1, at: rec.at }); }
 
 // ---- Public routes (no session needed). Everything else requires a valid session.
-const PUBLIC_ROUTES = new Set(['GET /api/health', 'POST /api/auth/login', 'POST /api/auth/logout', 'GET /api/auth/me', 'GET /api/auth/bootstrap-status', 'GET /api/ai/status']);
+const PUBLIC_ROUTES = new Set(['GET /api/health', 'POST /api/auth/login', 'POST /api/auth/logout', 'GET /api/auth/me', 'GET /api/auth/bootstrap-status', 'POST /api/auth/claim-admin', 'GET /api/ai/status']);
 const isPublic = (method, path) => PUBLIC_ROUTES.has(`${method} ${path}`);
 
 /** Register a transactional JSON route. Every route is authenticated + permission-checked before it runs. */
@@ -225,8 +226,16 @@ GET('/api/auth/me', async (tx, b, q, user) => ({ user: user ? { id: user.id, use
 GET('/api/auth/bootstrap-status', async (tx, b, q, user) => {
   const first = await isFirstRun(tx);
   const adm = await tx.one(`SELECT must_change_password FROM users WHERE username='admin'`);
-  return { first_run: first, admin_password_set: !!adm?.must_change_password, needs_setup: first && !!adm?.must_change_password };
+  const claimable = await adminClaimable(tx);
+  return { first_run: first, admin_password_set: !!adm?.must_change_password, needs_setup: claimable, claim_available: claimable };
 }, { public: true });
+// First-run self-service admin claim: set the admin password from the sign-in screen while the account still holds
+// an initial one-time password (must_change_password=TRUE). Refused (409) once an admin password has been set.
+POST('/api/auth/claim-admin', async (tx, b, q, user, req) => {
+  const r = await claimAdmin(tx, b.new_password?.length ? b.new_password : b.password);
+  req.log?.info?.({ ip: req.ip }, 'first-run admin password set from sign-in screen');
+  return r;
+});
 POST('/api/auth/change-password', async (tx, b, q, user) => changePassword(tx, user.id, b.current_password, b.new_password));
 GET('/api/auth/sessions', async (tx, b, q, user) => ({ sessions: await listSessions(tx, user) }));
 POST('/api/auth/sessions/:id/revoke', async (tx, b, q, user) => {
@@ -282,6 +291,22 @@ app.addHook('preHandler', async (req, reply) => {
     const sameOrigin = !origin || origin === `${req.protocol}://${req.headers.host}` || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
     if (!sameOrigin && !CORS_ORIGIN.includes(origin)) return reply.code(403).send({ error: { message: 'CSRF: cross-origin request blocked', status: 403 } });
     if (req.headers['sec-fetch-site'] === 'cross-site') return reply.code(403).send({ error: { message: 'CSRF: cross-site request blocked', status: 403 } });
+  }
+  // Server-side guard for the forced first-login password change: while a user's account still uses an initial
+  // password, every API call except the auth/session/logout routes is refused with 428 until the password is changed.
+  // Read-only lookup (no transaction opened here; preHandler may run inside a route's open transaction).
+  const pathOnly = String(req.url || '').split('?')[0];
+  if (pathOnly.startsWith('/api/') && req.method !== 'OPTIONS' && req.method !== 'HEAD'
+      && !/^\/api\/(auth\/(me|login|logout|change-password|bootstrap-status|claim-admin)|health|ai\/status)$/.test(pathOnly)) {
+    try {
+      const token = sessionToken(req);
+      if (token) {
+        const r = await db.client.query('SELECT u.must_change_password FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at > now() AND u.active=TRUE', [hashToken(token)]);
+        if (r.rows[0] && r.rows[0].must_change_password) {
+          return reply.code(428).send({ error: { message: 'PASSWORD_CHANGE_REQUIRED: set a new password before continuing', status: 428 } });
+        }
+      }
+    } catch { /* auth/DB errors are handled by the route itself */ }
   }
 });
 app.setErrorHandler((e, req, reply) => {

@@ -40,6 +40,10 @@ try {
   // Sign in with user ID + password (session cookie). The app no longer uses the demo X-User header.
   await page.goto(base, { waitUntil: 'networkidle' });
   await page.locator('#login-card:not(.hidden)').waitFor({ state: 'visible' });
+  // First-run admin claim: available on a fresh DB (admin still uses the initial password), shown on the sign-in screen.
+  await page.locator('#claimAdminBtn:not(.hidden)').waitFor({ state: 'visible' });
+  const claimStatus = await (await fetch(`${base}/api/auth/bootstrap-status`)).json();
+  assert.equal(claimStatus.claim_available, true, 'fresh DB must allow the first-run admin claim');
   await page.locator('#loginUser').fill('admin');
   await page.locator('#loginPass').fill('Admin@2026!');
   await page.locator('#loginBtn').click();
@@ -52,6 +56,21 @@ try {
   await page.locator('#modal-card [data-act="0"]').click();
   await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
   await page.locator('#officeFilter option').first().waitFor({ state: 'attached' });
+  await page.locator('#health .dot.ok').waitFor();
+  // Once the admin password is set the claim must be refused and disappear from the sign-in screen.
+  const claimRes = await fetch(`${base}/api/auth/claim-admin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ new_password: NEW_PW }) });
+  assert.equal(claimRes.status, 409, 'claim must be refused after the admin password was set');
+  const claimAgain = await (await fetch(`${base}/api/auth/bootstrap-status`)).json();
+  assert.equal(claimAgain.claim_available, false, 'claim must be gone after password change');
+  // Sign out -> the sign-in screen must not offer the claim button anymore.
+  await page.locator('#logoutBtn').click();
+  await page.locator('#login-card:not(.hidden)').waitFor({ state: 'visible' });
+  await page.locator('#claimAdminBtn.hidden').waitFor({ state: 'attached' });
+  await page.locator('#loginUser').fill('admin');
+  await page.locator('#loginPass').fill(NEW_PW);
+  await page.locator('#loginBtn').click();
+  await page.locator('#login-card.hidden').waitFor({ state: 'hidden' });
+  await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
   await page.locator('#health .dot.ok').waitFor();
 
   // Session token for API calls made outside the browser (the cookie is HttpOnly, so take the token from login).
