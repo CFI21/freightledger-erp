@@ -1,0 +1,77 @@
+# ROADMAP.md — FreightLedger ERP
+
+> Last updated: **2026-12-18** (commit `6a43301`). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
+> Working rules and conventions: `AGENTS.md`. Status snapshot: `PROGRESS.md`.
+
+## Phase 0 — Foundation & accounting core — SHIPPED
+- [x] PostgreSQL-compatible schema (PGlite) with Job ID spine (`shipments` -> charges, bookings, WMS, containers)
+- [x] Chart of accounts (54 accounts), charge-code -> account mapping, free-time slabs
+- [x] Double-entry GL: draft/submit/approve/post/reverse, immutable posted vouchers, period locks, approval matrix, audit log
+- [x] Exact BigInt money (`dec/fmt/rate/fmtRate`) and multi-currency FX
+- [x] Credit control gate (open AR + unbilled WIP + new exposure) with manager override
+- [x] Event engine: booking, departure/uplift (WIP + accrual), vendor bill (reversal + variance flag), AR invoicing (VAT, pass-through)
+- [x] Settlement engine: allocations, advances, discounts, WHT, bank charges, disputes, realized FX
+- [x] Inter-office charges/settlements/reconciliation, sub-agent SOA + netting, profit share
+- [x] Reports: TB, P&L, BS, cash flow, profitability, aging, tax/VAT, consolidation
+- [x] AI document extraction, NL parsing, bank statement reconciliation, anomalies
+- [x] Fastify API (transactional routes) + keyboard-first SPA console (`web/`)
+- [x] Acceptance suite `npm test` (16 checks) and browser smoke `npm run smoke:ops`
+
+## Phase 1 — Operations workspace & job modes — SHIPPED
+- [x] Operations Forms view (`8`): quotes, WMS, fleet/HR, JV/FX/period control, inter-office, sub-agents
+- [x] Unified **Create Job** form: SEA, AIR, LOGISTICS, WM, CUSTOMS × IMPORT/EXPORT (`POST /api/bookings/freight`)
+- [x] Mode-specific reference data (`shipment_booking_details`), prefixes (`SE/SI/AE/AI/LE/LI/WE/WI/CE/CI`)
+- [x] Logistics forms: milestones, container stuffing/destuffing (THC charge), BL/AWB/vessel/container document updates
+- [x] Trade documents: customs declaration, packing list, manifest, delivery order with auto numbers and optional fee
+- [x] Shipment sheet: inline full charge form (code, layer, description, qty, rate, auto amount, currency, vendor), linked containers tab
+
+## Phase 2 — Container management (NVOCC operations) — SHIPPED
+- [x] Container Management view (`9`): Containers, Movements, Depots, Agent tasks, Owners & refunds, DEM/DET slabs, Damage & repair, Branch summary, Reports
+- [x] Depots, container master, movement ledger (gate in/out, loading, discharge, transfer, depot moves, agent handover, empty return, customs hold/release, inspection) with billable fee -> Job ID
+- [x] Agent tasks (pickup, delivery, stuffing, destuffing, customs, empty return, inspection, repair, documentation) with status workflow and fee -> Job ID
+- [x] Branch summary; agent stock report; container movement status report; owner container register (current status)
+- [x] Container owners: owner register, lease rate/deposit, owner charges (`TO_OWNER` -> COST, `FROM_OWNER` -> SELL), settlements, stock return, statement
+- [x] Partner change history on every movement / stock return (OWNER and AGENT roles)
+- [x] Detention & demurrage slab tariffs (country, port + UN/LOCODE, DEMURRAGE/DETENTION, container type, day ranges, daily rate) and **apply tariff** engine (`DTA-` applications, auto location/date resolution, owner charge posting)
+- [x] Damage & repair records with payer / collector roles (`OWNER`, `AGENT`, `COMPANY`), cost/revenue posting to owner, agent or Job ID, summary by owner/agent
+- [x] Auto-registration ("all register"): containers, lessor owners, partner history and gate-out/loading/discharge movements created from bookings, BL updates, container operations, seed and startup backfill
+- [x] Copilot NVOCC skills: container status, tariff preview/apply, agent stock, owner containers, owner statement, job HBL, damage register
+- [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
+
+## Phase 3 — NVOCC billing depth — NEXT (planned)
+
+- [ ] **Customer-side DEM/DET billing** — apply the same slab engine to bill the consignee/customer (`SELL` on the Job ID) in addition to the owner-side cost, with a single application producing both legs and a customer detention invoice.
+  - Acceptance: `POST /api/containers/det-apply` supports `bill_to: 'CUSTOMER' | 'OWNER' | 'BOTH'`; customer leg posts a `DET`/`DEM` SELL charge; smoke test covers it.
+- [ ] **Lease accrual automation** — accrue daily lease rent per owner from `daily_lease_rate` and container holding period; expose "lease accrued vs charged" in owner statement.
+  - Acceptance: a period job generates lease charges for containers held by an agent; idempotent per container/period.
+- [ ] **Free-time expiry alerts / dashboard** — list containers whose `free_until` is within N days or overdue, with estimated exposure using the applicable slabs.
+  - Acceptance: `GET /api/containers/det-exposure` returns containers sorted by exposure; Dashboard card shows count.
+- [ ] **Owner container statement PDF/CSV export** — printable owner statement (charges, settlements, stock movements) and CSV download of container registers.
+- [ ] **Demurrage waiver / approval workflow** — waive or reduce a DEM/DET application with manager approval (maker-checker), audit trail.
+- [ ] **Damage repair approval** — optional manager approval before posting damage costs above a threshold.
+
+## Phase 4 — NVOCC product model — PLANNED
+
+- [ ] **Optional `NVOCC_FCL` / `NVOCC_LCL` service types** — decision deferred (see `PROGRESS.md` §5). If added: alter `shipments.service_type` CHECK constraint in a new additive migration, map to same job prefixes, keep `OCEAN_FCL`/`OCEAN_LCL` for backward compatibility.
+  - Acceptance: existing data untouched; new jobs can select NVOCC types; all tests still pass.
+- [ ] **LCL consolidation / co-load** — group multiple house jobs under a master container job; auto-allocate container costs across house jobs; profit share per house BL.
+- [ ] **Rate cards & tariff agreements** — buy/sell rate cards per carrier/agent/port/container type with validity dates, used to prefill booking estimates.
+- [ ] **Container event timeline** — per-container chronological view combining movements, tasks, DEM/DET applications, damage records and partner changes (API + UI).
+- [ ] **Multi-container jobs** — first-class list of containers per Job ID (the container master already supports it; booking form currently takes a free-text list).
+
+## Phase 5 — Platform, integration & scale — PLANNED
+
+- [ ] **Authentication & RBAC** — replace the `X-User` demo header with real login, roles and per-office data scoping.
+- [ ] **Server PostgreSQL deployment** — run against a PostgreSQL server (not only PGlite on disk), connection pooling, backups, migration runner.
+- [ ] **Carrier / agent EDI & imports** — container movement EDI (EDIFACT/JSON), CSV import for bookings, container lists and tariff slabs.
+- [ ] **Outbound documents** — House Bill of Lading, Arrival Notice, Delivery Order, Debit/Credit notes as generated PDFs.
+- [ ] **Notifications & automations** — scheduled free-time alerts, detention reminders, month-end period close checklist, email/WeCom notifications.
+- [ ] **Reporting & BI** — container profitability (revenue vs lease + DEM/DET + repairs), demurrage recovery ratio, agent performance scorecards, Excel export.
+
+## How to pick the next task
+
+1. Take the first unchecked item in **Phase 3** unless the user prioritises otherwise.
+2. Read `AGENTS.md` §4–§9 for conventions, then implement service -> route -> UI form -> tests.
+3. Add/extend tests in `test/run-tests.mjs` and `test/ops-forms-smoke.mjs`; run both.
+4. Update `PROGRESS.md` (move the item to Done, add the commit) and tick the checkbox here; update `README.md` if user-facing.
+5. Commit and push to `main`.

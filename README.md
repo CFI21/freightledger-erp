@@ -13,6 +13,8 @@ npm start             # http://localhost:3000
 
 Open the console at <http://localhost:3000>. The API is under `/api`; the UI is served from `web/`.
 
+Project docs: **[AGENTS.md](AGENTS.md)** (working guide and conventions for contributors/AI agents), **[PROGRESS.md](PROGRESS.md)** (what is shipped, verification log, known gaps) and **[ROADMAP.md](ROADMAP.md)** (planned phases).
+
 Useful environment variables:
 
 - `ERP_DB_DIR` – alternate database directory (relative to `erp/`), e.g. `../../data/pgdb_demo1`

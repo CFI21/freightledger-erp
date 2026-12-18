@@ -1,0 +1,174 @@
+# AGENTS.md — Working guide for AI coding agents
+
+This file tells an AI agent (or a new developer) how this repository is built, how to change it safely, and how to verify work before committing. Read it together with `PROGRESS.md` (what is done) and `ROADMAP.md` (what is planned).
+
+## 1. What this project is
+
+**FreightLedger ERP** — an AI-native NVOCC / freight-forwarding ERP with an integrated double-entry general ledger.
+
+- Runtime: **Node.js 22**, **Fastify 5**, **PGlite** (real PostgreSQL compiled to WASM) persisted on disk under `data/`.
+- UI: single-page vanilla JS console in `web/` (no build step, no framework).
+- Tests: Node script (`test/run-tests.mjs`) + Playwright browser smoke (`test/ops-forms-smoke.mjs`).
+- Git remote: `https://github.com/CFI21/freightledger-erp` branch `main`.
+
+## 2. Commands
+
+```bash
+cd erp
+npm install
+npm run seed          # seed default DB (data/pgdb_working); idempotent, skips if offices exist
+npm start             # http://localhost:3000 (default DB data/pgdb_working)
+npm test              # 16 acceptance checks (in-memory DB + Playwright E2E on a random port)
+npm run smoke:ops     # browser smoke of every Operations / Container Management form (fresh DB)
+```
+
+Environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `ERP_DB_DIR` | Database directory (relative to `erp/`), e.g. `../../data/pgdb_demo1` |
+| `PORT` / `HOST` | Listen address (default `3000` / `0.0.0.0`) |
+| `LOG_LEVEL` | Fastify log level (`silent` in tests) |
+| `X-User` header | Act as `admin`, `manager`, `accountant`, `operator` or `rot.manager` (default `admin`) |
+
+**Never delete or overwrite anything under `erp/data/*`.** The working database `data/pgdb_working` is the user's live demo data. For experiments use a new directory name (`ERP_DB_DIR=../../data/pgdb_tmp_<name>`) or the in-memory DB used by tests.
+
+## 3. Repository map
+
+```
+erp/
+  src/
+    server.mjs                 Fastify app: every route wrapped in Db.tx(), static web/, startup seed + container backfill
+    seed.mjs                   Demo master data + transactions (idempotent)
+    core/
+      db.mjs                   Db wrapper (tx.one/q/run/val), fail(status,msg), json()
+      dec.mjs                  Exact BigInt decimal money: dec(), fmt(), rate(), fmtRate(), mulRate(), divRate(), sum(), today()
+      gl.mjs                   Voucher lifecycle: draft/submit/approve/post/reverse, approval matrix, period locks, audit
+      credit.mjs               Credit gate: open AR + unbilled WIP + new exposure, manager override
+      masters.mjs              getOffice/getPartner/getShipment/getUser, idempotent()
+    services/
+      ops.mjs                  Quotes, shipments, charges, bookings (createBooking, createFreightBooking), milestones,
+                               container operations, trade documents, WMS, fleet, payroll, credit notes, FX reval, bank recon
+      events.mjs               Event outbox: BOOKING, VESSEL_DEPARTURE/AIR_UPLIFT, VENDOR_BILL, invoicing, job costing
+      settlement.mjs           Receipts/payments, allocations, advances, FX, discounts/WHT/bank charges/disputes
+      interoffice.mjs          Inter-office charge/settle/recon, sub-agent SOA, netting, profit share
+      reports.mjs              Trial balance, P&L, balance sheet, cash flow, aging, tax, consolidation, profitability
+      containers.mjs           Depots, container master, movements, agent tasks, partner history, owner-container view,
+                               auto-registration (attachContainerToJob / backfillContainerRegisters / ensureOwner)
+      container_owners.mjs     Owner register, owner charges (TO_OWNER/FROM_OWNER), settlements, stock return, statement
+      detention_demurrage.mjs  DEM/DET slabs, quote, preview/apply applicable tariff (DTA- applications), owner posting
+      container_damage.mjs     Damage/repair records with payer/collector roles, posting, summary by owner/agent
+      copilot.mjs              NL command -> draft voucher + NVOCC skills (container status, tariff, stock, statements, HBL, damage)
+      ai_extract.mjs           PDF/XLSX/TXT extraction, field mapping, NL parse, partner fuzzy match
+    db/
+      schema.sql               Core schema
+      coa_seed.sql             Chart of accounts, charge codes, free-time slabs
+      logic.sql / logic_margin.sql / logic_views.sql   Triggers, margin guard, views
+      pool.mjs                 openDb/openMemoryDb; SCHEMA_FILES + MIGRATION_FILES
+      <migration>.sql          Additive migrations (see section 5)
+  web/
+    index.html, app.js, app.css  Keyboard-first SPA (state, refresh(), formModal(), opCard(), resultModal())
+  test/
+    run-tests.mjs              16 acceptance checks (15 API/DB + 1 Playwright E2E)
+    ops-forms-smoke.mjs        Full browser smoke incl. containers, owners, DEM/DET, damage, copilot skills
+  preview/                     Screenshots produced by the smoke test (committed)
+  README.md, AGENTS.md, PROGRESS.md, ROADMAP.md
+```
+
+## 4. Core invariants (do not break)
+
+1. **Job ID spine** — `shipments` is the Job ID every operational and financial record hangs off: `shipment_charges`, `shipment_milestones`, `shipment_events`, `bookings`, `shipment_booking_details`, `wh_operations`, `cntr_containers.shipment_id`, `cntr_movements.shipment_id`, owner charges, DEM/DET applications, damage records.
+2. **Money is BigInt 4-dp** — use `dec()`, `fmt()`, `rate()`, `fmtRate()`, `mulRate()`, `divRate()` from `core/dec.mjs`. Never use JS floating point for amounts. SQL columns are `NUMERIC(18,4)`; `dec()` understands raw SQL numeric strings.
+3. **Double-entry** — posted vouchers are immutable; corrections are mirror reversals. DB triggers enforce balanced vouchers and period locks. All GL changes go through `core/gl.mjs`.
+4. **Margin guard** — trigger `trg_shipment_charge_margin` (`logic_margin.sql`) rejects at COMMIT when ESTIMATED `COST` exceeds ESTIMATED `SELL` (base USD) on a job. Posting a large owner cost (e.g. demurrage) to a job needs enough estimated sell on that job.
+5. **Charges need a mapped account** — `addShipmentCharge` rejects charge codes without a revenue/cost account. `DEM`/`DET` cost account is `5110`; `REP` (damage/repair) was added in `container_damage_repair.sql`.
+6. **Every API route is one transaction** — `api()` in `server.mjs` runs the handler inside `db.tx()`, resolves the user from `X-User`, and maps `fail(status, msg, extra)` to JSON errors.
+7. **Additive migrations only** — new tables/columns go in a new `src/db/*.sql` file added to `MIGRATION_FILES` in `src/db/pool.mjs`, written with `IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`. Never edit `schema.sql` in a way that changes the schema signature unless a rebuild is intended (it wipes the `app` schema when the signature changes). Never wipe data.
+8. **Owner stock vs agent stock** — `cntr_containers.owner_partner_id` is the lessor, `current_agent_id` the holding agent, `owner_stock_since` is set when returned to owner stock (agent cleared). `v_owner_containers` view exposes `owner_code` / `agent_code` / current status.
+9. **Partner change history** — every movement or stock return that changes OWNER or AGENT writes a `cntr_partner_history` row (from → to, movement id, notes). New flows that change owner/agent must call `recordPartnerChange` (or go through `postMovement` / `returnToOwnerStock`).
+
+## 5. Migrations (order matters)
+
+`MIGRATION_FILES` in `src/db/pool.mjs`:
+
+1. `booking_ext.sql` — `shipment_booking_details` (mode/direction specific reference data)
+2. `booking_modes.sql` — widens mode CHECK on booking details
+3. `trade_documents.sql` — `trade_documents`
+4. `container_management.sql` — `cntr_depots`, `cntr_containers`, `cntr_movements`, `cntr_agent_tasks`
+5. `container_owner.sql` — `owner_stock_since`, `cntr_owners`, `cntr_owner_charges`, `cntr_owner_settlements(_lines)`
+6. `container_partner_history.sql` — `cntr_partner_history`, view `v_owner_containers`
+7. `demurrage_detention.sql` — `cntr_det_slabs` (seeded AE/JEA, NL/ROT, SG/SIN, US/LAX), DEM/DET cost account `5110`
+8. `detention_tariff_apply.sql` — `cntr_det_slabs.unlocode`, `cntr_det_applications`
+9. `container_damage_repair.sql` — `cntr_damage_repairs`, charge code `REP`
+
+`openDb()` runs `ensureSchema()` (core schema) then all migrations on every start; `openMemoryDb()` runs them for tests.
+
+## 6. API surface (grouped)
+
+All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
+
+- Masters/meta: `/api/health`, `/api/meta`, `/api/open-items`, `/api/advances`, `/api/credit/check`
+- Sales: `/api/quotes`, `/api/shipments`, `/api/shipments/:id` (returns `containers`), `/api/shipments/:id/charges`, `/invoice`, `/bookings`, `/release-do`, `/events`, `/costing`, `/api/bookings/freight`, `/api/bookings`
+- GL: `/api/vouchers*`, `/api/periods/:period/lock`, `/api/audit`
+- Settlement: `/api/settlements/*`, `/api/advances/:id/apply`
+- Inter-office / sub-agents: `/api/interoffice/*`, `/api/subagents/*`
+- Logistics: `/api/logistics/milestones`, `/container-operations`, `/documents`, `/trade-documents`
+- Containers: `/api/containers` (+ `?job_no=`, `?office_id=`, `?status=`), `/depots`, `/movements`, `/tasks`, `/tasks/:id/status`, `/branch-summary`, `/attach`, `/backfill`
+- Owners: `/api/containers/owners`, `/owner-charges`, `/owner-settlements`, `/owner-stock-return`, `/owner-statement`, `/agent-stock`, `/movement-status`, `/partner-history`, `/owner-containers`
+- DEM/DET: `/api/containers/det-slabs`, `/det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply`, `/det-applications`
+- Damage: `/api/containers/damage-repairs`, `/damage-repairs/:id/post`, `/damage-summary`
+- WMS / fleet / payroll / FX / bank / reports / dashboard / anomalies
+- AI: `/api/ai/extract`, `/api/ai/documents`, `/api/ai/draft` (copilot), `/api/ai/confirm`, `/api/ai/parse-command`
+
+## 7. Service conventions
+
+- Lookup helpers: `getShipment(tx, idOrJobNo)`, `getPartner(tx, idOrCode)`, `getOffice(tx, idOrCode)` throw 404 via `fail`.
+- Optional inputs use `nullIf(v)`, `intOrNull(v)`, `upperOr(v, fallback)`.
+- Charges: `addShipmentCharge(tx, shipmentIdOrJob, { charge_code, layer: 'SELL'|'COST', qty, unit_rate | amount, description, vendor_id, source_type }, user)` defaults `charge_type` to `ESTIMATED`.
+- Owner charges (`container_owners.mjs`): `TO_OWNER` = money owed to owner -> job COST line; `FROM_OWNER` = recovery/refund from owner -> job SELL line. Optional `push_to_job`.
+- **Auto-registration**: `attachContainerToJob(tx, { container_no, shipment_id, container_type, owner_partner_id, current_agent_id, ... }, user)` creates/links the container, calls `ensureOwner` (`OWN-<partner code>`), records OWNER/AGENT history and (by default) posts a `GATE_OUT` movement. It is called from `createBooking`, `createFreightBooking`, `updateShippingDocuments`, `postContainerOperation` (via `registerJobContainers`) and `backfillContainerRegisters` (seed end + server start). Container numbers are parsed with `parseContainerNumbers` (`/^[A-Z]{2,5}\d{4,8}$/`).
+- DEM/DET apply: `previewContainerTariff` / `applyDetentionDemurrageTariff` resolve country/port from explicit input -> job `pol`/`pod` UN/LOCODE -> single port of country, and free time from the container `free_until` (or request). Dates may come back from PGlite as JS `Date` — always normalise with `dateOnly()`.
+- Damage/repair: payer/collector roles `OWNER | AGENT | COMPANY`; COMPANY -> `REP` COST/SELL on the job; OWNER -> owner charge (`REPAIR` FROM_OWNER / `DAMAGE` TO_OWNER); AGENT -> agent receivable/payable. Posting sets status `SETTLED`.
+
+## 8. Frontend conventions (`web/app.js`)
+
+- Single file SPA. Global `state` object holds lists loaded by `refresh()`; call `await refresh()` after mutations.
+- Views switched by `setView(name)`; keyboard shortcuts `1`–`9` (containers = `9`, operations = `8`, shipments = `2`, settlement = `4`).
+- Building blocks: `formModal(title, fields, onSubmit, submitLabel)` (awaits `refresh()` then shows `resultModal`), `opCard(id, title, desc, label)`, `resultModal(title, result)`, `toast(msg, type)`, `money()`, `esc()`.
+- Field descriptors: `{ id, label, type: 'select'|'date'|'number'|'textarea', options: [[value, label]], value }`.
+- Operations view: tabs `[data-optab]`, cards `opCreateJob`, `opMilestone`, `opContainerOp`, `opDocs`, `opTradeDoc`, etc.
+- Container view: tabs `[data-cntrtab]` = `containers`, `movements`, `depots`, `tasks`, `owners`, `det`, `damage`, `branches`, `reports` (9 tabs). Cards: `cntrNew`, `cntrBackfill`, `cntrMove`, `cntrDepot`, `cntrTask`, `cntrOwnerNew`, `cntrOwnerCharge`, `cntrOwnerSettle`, `cntrOwnerReturn`, `cntrOwnerStatement`, `cntrDetQuote`, `cntrDetCharge`, `cntrDetPreview`, `cntrDetApply`, `cntrDetSlab`, `cntrDamageNew`; row actions `.taskAct`, `.dmgPost`.
+- Shipment sheet: inline charge form `#chargeForm` (`#chCode`, `#chLayer`, `#chDesc`, `#chQty`, `#chRate`, `#chAmount` auto = qty × rate, `#chCcy`, `#chVendor`, `#btnCharge`), tabs `[data-tab]` = `charges`, `containers`, `timeline`, `docs`.
+- Copilot command bar posts `/api/ai/draft`; NVOCC skills return `{ skill, message, ... }` (`nvocc_container_tariff`, `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`).
+
+## 9. Testing rules
+
+- `npm test` — 16 checks: DB constraint, immutability, credit gate, accrual/variance, settlements/FX, SOA netting, inter-office elimination, TB/BS/P&L, aging, idempotency, bank recon, AI extraction, and one Playwright E2E. All must pass.
+- `npm run smoke:ops` — starts a fresh server on a random port with a fresh DB `data/pgdb_ops_smoke_<ts>`, drives every Operations form, then the full Container Management flow (depot, container, movement, task, owner, charges, settlement, stock return, statement, partner history, owner containers, reports, DEM/DET quote/charge/preview/apply/slab, damage record/post/summary, copilot skills) and saves screenshots in `preview/`.
+- Playwright gotchas: server startup on a fresh DB takes ~15–20 s (poll `/api/health` up to 60 s); always wait for content with `waitForFunction` / `waitFor`, not fixed sleeps; wrap browser usage so `browser.close()` runs in `finally`; do not read a fetch `Response` body twice.
+- Fresh-DB tests must not rely on exact auto-increment ids of owners/containers — look records up by code (e.g. `owner_code === 'OWN-VEN-MSC'`). Note that seeding auto-registers `VEN-MSC` and `VEN-MAERSK` as container owners, so a test registering a brand-new owner should use a partner that is not a booking carrier (smoke uses partner 8 `VEN-EMIR`).
+- After changing backend or `web/app.js`, run both `npm test` and `npm run smoke:ops` before committing.
+
+## 10. Git workflow
+
+- Commit directly on `main` with a short `Feat: ...` / `Fix: ...` message, then `git push origin main`.
+- Include updated `preview/*.png` screenshots when the smoke test regenerates them.
+- Keep `README.md`, `PROGRESS.md` and `ROADMAP.md` in sync with shipped work (update the status table and roadmap checkboxes in the same commit).
+
+## 11. Decision log (answers to previously open questions)
+
+| Question | Decision |
+|---|---|
+| Should SEA booking with a container no auto-create `cntr_containers`? | **Yes, automatically.** Owner = explicit `owner_partner_id` else booking `carrier_id` (registered as `OWN-<code>`); agent = optional `current_agent_id`/`agent_id`; status = `AT_DEPOT` if a depot is given else `GATED_OUT`; a `GATE_OUT` movement and partner history are written. Manual linking still exists via `POST /api/containers/attach` and the "Sync from bookings" button. |
+| Keep `OCEAN_FCL` / `OCEAN_LCL` or add `NVOCC_FCL` / `NVOCC_LCL`? | **Keep `OCEAN_FCL` / `OCEAN_LCL` as-is** with HBL/MBL fields; NVOCC behaviour is modelled through containers, owners, DEM/DET and damage modules. Adding explicit NVOCC service types would require altering the `shipments.service_type` CHECK constraint and is deferred (see `ROADMAP.md`). |
+| Should the uncommitted work be finished/tested/committed first? | Done — commit `6a43301` contains tariff apply, damage/repair, partner history, copilot skills, shipment charge form and auto-registration. |
+| Create `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`? | Created in this commit (repo root). |
+
+## 12. Known quirks / pitfalls
+
+- PGlite returns `DATE` columns as JS `Date` objects — use `dateOnly()` / `String(v).slice(0,10)` only on normalised values.
+- `shipment_booking_details` has **no `id` column** (keyed by `shipment_id`).
+- `shipments.service_type` CHECK allows only `OCEAN_FCL, OCEAN_LCL, AIR, ROAD, CUSTOMS, WAREHOUSE`.
+- `postContainerOperation` posts a `THC` SELL charge; if the job has containers, it also registers missing ones and posts `LOADING`/`DISCHARGE` movements (fee 0, no extra charge).
+- The margin guard can reject pushing big owner costs (demurrage) to a job with small estimated sell — tests use a smaller chargeable amount or a larger free time.
+- The Windows dev environment runs the live server on `:3000`; restart it after backend changes (stop the old `node src/server.mjs`, start a new background process, verify `/api/health`).

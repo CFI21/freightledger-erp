@@ -1,0 +1,104 @@
+# PROGRESS.md — FreightLedger ERP
+
+> Status snapshot: **2026-12-18** · branch `main` · latest commit `6a43301` (pushed to `CFI21/freightledger-erp`)
+> Verification: `npm test` **16/16 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
+> This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
+
+## 1. Milestones shipped
+
+| # | Milestone | Commit | Notes |
+|---|---|---|---|
+| 1 | Foundation: schema + CoA, GL engine, credit gate, events/accruals, settlements, inter-office/SOA, reports, AI extraction, bank recon, Fastify API, SPA console | `e8254b4` | 54 accounts, BigInt money, DB balance triggers, 16 acceptance checks |
+| 2 | Operations Forms workspace (keyboard `8`): quotes, WMS, fleet/HR, JV/FX/period control, inter-office, sub-agents | `932867b` | Every form posts through the real transactional API |
+| 3 | SEA/AIR × IMPORT/EXPORT booking creation + job register | `da9418b` | `POST /api/bookings/freight`, `GET /api/bookings` |
+| 4 | Logistics forms: milestones, container operations, BL/AWB/vessel document updates | `254ce0e` | Three forms on the Logistics tab |
+| 5 | Unified **Create Job** form (SEA, AIR, LOGISTICS, WM, CUSTOMS × IMPORT/EXPORT) | `f451a7d` | Mode-specific fields, prefixes and auto WMS receipt for WM |
+| 6 | Trade documents (customs declaration, packing list, manifest, delivery order) | `c9079ec` | Dynamic form, auto document numbers, optional fee -> job charge |
+| 7 | Container Management view (`9`): depots, container master, movements, agent tasks, branch summary | `7b31b0b` | Movement/task fees post billable charges to the Job ID |
+| 8 | Container owners: owner register, owner charges/refunds, settlements, stock return, statement, agent stock, movement status reports | `ec1ad5b` | `TO_OWNER` -> COST job line, `FROM_OWNER` -> SELL job line |
+| 9 | NVOCC extension round (see §2) | `6a43301` | Partner history, DEM/DET slabs + apply engine, damage/repair, copilot skills, full shipment charge form, auto-registration, docs |
+
+## 2. Feature status (latest round — commit `6a43301`)
+
+### 2.1 Container partner history & owner container register — DONE
+- Migration `src/db/container_partner_history.sql`: `cntr_partner_history` (container, movement, role OWNER/AGENT, from/to partner, notes) + view `v_owner_containers` (owner code via `cntr_owners`, holding agent, current status, job).
+- `postMovement` records AGENT and OWNER changes; `returnToOwnerStock` releases the agent (`current_agent_id = NULL`) and records the owner assignment; `registerContainer` / `attachContainerToJob` record initial OWNER/AGENT.
+- API: `GET /api/containers/partner-history`, `GET /api/containers/owner-containers`.
+- UI: Movements tab shows "Partner change history"; Reports tab shows "Owner container register — current status".
+
+### 2.2 Detention & demurrage slab tariffs + APPLY engine — DONE
+- Migration `src/db/demurrage_detention.sql`: `cntr_det_slabs` (country, port, applies_to DEMURRAGE/DETENTION, container type, day range, daily rate, currency, active), seeded for AE/JEA, NL/ROT, SG/SIN, US/LAX; DEM/DET cost account `5110`.
+- Migration `src/db/detention_tariff_apply.sql`: `cntr_det_slabs.unlocode`, `cntr_det_applications` (`DTA-YYYY-00001`, QUOTED/POSTED/CANCELLED, slabs_used JSONB, charge_id).
+- Service `src/services/detention_demurrage.mjs`: slab register, quote (free days then day-by-day slabs × containers), post owner charge (`TO_OWNER` COST / `FROM_OWNER` SELL, optional push to job), `previewContainerTariff`, `applyDetentionDemurrageTariff` (resolves country/port from explicit input -> job POL/POD UN/LOCODE -> single port of country; free time from container `free_until`; posts DEM/DET owner charge and marks POSTED), `listApplications`.
+- API: `GET/POST /api/containers/det-slabs`, `POST /det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply`, `GET /det-applications`.
+- UI: DEM/DET tab with Apply tariff, Preview, Quote, Post to owner, Add slab cards, "Applied tariff register" and slab register (with UN/LOCODE).
+
+### 2.3 Damage & repair with payer / collector roles — DONE
+- Migration `src/db/container_damage_repair.sql`: `cntr_damage_repairs` (`DR-YYYY-00001`, damage type, severity, vendor, cost/revenue, payer_role, collector_role, linked charge ids, status) + charge code `REP` (revenue 4140 / cost 5160).
+- Service `src/services/container_damage.mjs`: record, post (COMPANY -> `REP` COST/SELL job charges; OWNER -> owner charge `REPAIR` FROM_OWNER for cost / `DAMAGE` TO_OWNER for revenue; AGENT -> agent receivable/payable), summary by owner and by agent.
+- API: `GET/POST /api/containers/damage-repairs`, `POST /damage-repairs/:id/post`, `GET /damage-summary`.
+- UI: Damage & repair tab with register, Post button and "Cost & revenue by owner / by agent" tables.
+
+### 2.4 Shipment sheet inline charge form — DONE
+- All fields active: charge code (with description), layer, description, qty, unit rate, amount (auto = qty × unit rate, editable), currency, vendor.
+- E2E covers it (`#chQty` 2 × `#chRate` 35 -> `#chAmount` 70.00 -> posted charge visible).
+
+### 2.5 AI copilot — NVOCC skills — DONE
+- `src/services/copilot.mjs` returns `{ skill, title, message, ... }`: `nvocc_container_tariff` (preview or apply), `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`, plus existing SOA and draft vendor bill flows.
+- UI command bar displays the skill message and result.
+
+### 2.6 "ALL REGISTER" — automatic registration across all container registers — DONE
+- `parseContainerNumbers`, `attachContainerToJob` (container master + `ensureOwner` `OWN-<partner code>` + OWNER/AGENT history + initial `GATE_OUT` movement), `backfillContainerRegisters` in `src/services/containers.mjs`.
+- Wired into: `createBooking`, `createFreightBooking`, `updateShippingDocuments`, `postContainerOperation` (registers job containers, logs `LOADING` for stuffing / `DISCHARGE` for destuffing per container), seed end, server startup.
+- API: `POST /api/containers/attach`, `POST /api/containers/backfill`; `GET /api/containers?job_no=...`; `GET /api/shipments/:id` now includes `containers`.
+- UI: Containers register shows an **Owner** column and a "Sync from bookings" card; shipment sheet has a **Containers (n)** tab.
+- Live DB result: 2 demo containers auto-registered on startup (`MSCU7788123` -> `OWN-VEN-MSC`, SHP-3001; `MAEU4455661` -> `OWN-VEN-MAERSK`, SHP-3003).
+
+### 2.7 Documentation — DONE (this commit)
+- `AGENTS.md` (working guide + decision log + quirks), `PROGRESS.md` (this file), `ROADMAP.md` (next phases), updated `README.md`.
+
+## 3. Earlier features (still passing)
+
+- Double-entry GL with immutable posted vouchers, reversals, approval matrix (>= USD 2,500 base), period locks, audit log.
+- Credit control gate (open AR + unbilled WIP + new exposure) with manager override on booking and DO release.
+- Event engine: BOOKING, VESSEL_DEPARTURE/AIR_UPLIFT (WIP + accrual), VENDOR_BILL (accrual reversal + >5% variance flag), AR invoicing with VAT 5% and pass-through outlays.
+- Settlement engine: receipts/payments, partial allocation, advances, discounts, WHT, bank charges, short-pay disputes, realized FX, approval routing.
+- Inter-office charges/settlements/reconciliation, sub-agent SOA + netting, profit share.
+- Reports: TB, P&L, BS, cash flow, shipment profitability, AR/AP aging, tax/VAT, HQ consolidation.
+- Bank statement import (CSV/MT940) + fuzzy auto-reconciliation; anomalies/guardrails.
+- AI document extraction (PDF/XLSX/TXT) with confidence scores and NL command parsing.
+- Container management: depots, master, movements, agent tasks, branch summary, reports (agent stock, owners report, movement status, owner containers).
+- Container owners: owner register, charges/refunds, settlements, stock return, statement.
+- 9 container tabs: Containers, Movements, Depots, Agent tasks, Owners & refunds, DEM/DET slabs, Damage & repair, Branch summary, Reports.
+
+## 4. Verification log (latest run)
+
+| Check | Command | Result |
+|---|---|---|
+| Acceptance suite (15 DB/API + Playwright E2E) | `npm test` | **16/16 passed** |
+| Browser smoke of all Operations + Container Management forms | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`) |
+| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`, 4 offices / 9 shipments / 38 vouchers / 29 posted / 1 open item |
+
+Notes from the last round of fixes:
+- `dateOnly()` handles PGlite `DATE` values returned as JS `Date` (free-time resolution in tariff preview/apply).
+- Backfill query does not reference a non-existent `shipment_booking_details.id`.
+- Smoke registers its own test owner against `VEN-EMIR` because `VEN-MSC` is auto-registered as owner from seeded bookings.
+- E2E waits for the shipment sheet content (`LIVE MARGIN`) and closes Chromium in `finally` (prevents Windows hangs on failure).
+
+## 5. Open questions — answered
+
+| Question | Answer |
+|---|---|
+| Create `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`? | Yes — all three created in this commit (repo root `erp/`). |
+| Finish, test and commit uncommitted work first, or start with Booking -> Containers link? | Both are done: work was tested and committed as `6a43301`, and the Booking -> Containers link is implemented and verified. |
+| Should a SEA booking with a container no auto-create `cntr_containers`? Which defaults? | Yes, automatic. Owner = explicit `owner_partner_id` else booking `carrier_id` (auto-registered as `OWN-<code>`); agent = optional `current_agent_id`/`agent_id`; status = `AT_DEPOT` when a depot is supplied else `GATED_OUT`; writes partner history + a `GATE_OUT` movement. Manual "link/create" also available via `POST /api/containers/attach` / "Sync from bookings". |
+| NVOCC: keep `OCEAN_FCL`/`OCEAN_LCL` or add `NVOCC_FCL`/`NVOCC_LCL`? | Keep `OCEAN_FCL`/`OCEAN_LCL` with HBL/MBL as-is. No change to the `shipments.service_type` CHECK constraint. Explicit NVOCC types remain an optional roadmap item. |
+
+## 6. Known gaps / not implemented yet
+
+- No explicit `NVOCC_FCL` / `NVOCC_LCL` service types (deliberately deferred; see `ROADMAP.md`).
+- DEM/DET is posted against the container owner (`TO_OWNER` / `FROM_OWNER`); customer-facing detention/demurrage invoicing (billing the consignee directly from the slab engine) is not built yet.
+- Tariff slabs are seeded for 4 ports (AE/JEA, NL/ROT, SG/SIN, US/LAX); more ports/countries are added through the form or SQL.
+- No lease accrual automation (daily lease rate is stored on the owner, not accrued daily).
+- No auth/RBAC beyond the `X-User` header demo switch; single-process PGlite (no server PostgreSQL deployment guide yet).
+- `src/routes/` and `src/seed/` are empty placeholder directories (all routes live in `src/server.mjs`, seed in `src/seed.mjs`).
