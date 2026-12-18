@@ -10,21 +10,24 @@ const pct = (v) => `${Number(v || 0).toFixed(2)}%`;
 const when = (v) => v ? new Date(v).toLocaleString(undefined, { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
 
 const state = {
-  view: 'dashboard', user: 'admin', office: '', currency: '', from: '', to: '',
+  view: 'dashboard', authenticated: false, me: null, office: '', currency: '', from: '', to: '',
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
-  vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
+  authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
   cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrPartnerHistory: [], cntrOwnerContainers: [], cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
-  const headers = { 'X-User': state.user, ...(opts.headers || {}) };
+  const headers = { ...(opts.headers || {}) };
   if (opts.body && !(opts.body instanceof FormData)) headers['Content-Type'] = 'application/json';
-  const res = await fetch(url, { ...opts, headers });
+  const res = await fetch(url, { credentials: 'same-origin', ...opts, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     const e = new Error(data?.error?.message || `HTTP ${res.status}`);
+    e.status = res.status;
     e.details = data?.error?.details;
+    // Session expired or missing: go back to the sign-in screen (except for the session probe itself).
+    if (res.status === 401 && !url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/me')) showLogin('Your session expired. Sign in again.');
     throw e;
   }
   return data;
@@ -125,19 +128,82 @@ function filterQuery() {
 }
 
 // ---------------------------------------------------------------- BOOT / NAV
+function showLogin(message = '') {
+  document.body.classList.add('pre-auth');
+  closeModal();
+  $('#login-card').classList.remove('hidden');
+  $('#loginError').classList.toggle('hidden', !message);
+  $('#loginError').textContent = message;
+  setTimeout(() => $('#loginUser')?.focus?.(), 50);
+}
+
+/** Load everything after a successful sign-in. */
+async function afterLogin() {
+  state.meta = await get('/api/meta');
+  $('#officeFilter').innerHTML = '<option value="">All offices</option>' + state.meta.offices.map((o) => `<option value="${o.id}">${esc(o.code)} — ${esc(o.name)}</option>`).join('');
+  $('#whoami').innerHTML = `${esc(state.me.full_name)} <small>${esc(state.me.role)}</small>`;
+  $('#login-card').classList.add('hidden');
+  document.body.classList.remove('pre-auth');
+  state.authenticated = true;
+  await refresh();
+  $('#health').innerHTML = '<span class="dot ok"></span> Connected to PostgreSQL';
+  if (state.me.must_change_password) {
+    setTimeout(() => { if (state.me?.must_change_password && $('#modal').classList.contains('hidden')) pwdModal(true); }, 100);
+  }
+}
+
 async function boot() {
   try {
-    state.meta = await get('/api/meta');
-    const users = state.meta.users;
-    $('#userFilter').innerHTML = users.map((u) => `<option value="${esc(u.username)}">${esc(u.full_name)} · ${esc(u.role)}</option>`).join('');
-    $('#userFilter').value = state.user;
-    $('#officeFilter').innerHTML = '<option value="">All offices</option>' + state.meta.offices.map((o) => `<option value="${o.id}">${esc(o.code)} — ${esc(o.name)}</option>`).join('');
-    await refresh();
-    $('#health').innerHTML = '<span class="dot ok"></span> Connected to PostgreSQL';
+    const me = await get('/api/auth/me');
+    if (me.user) {
+      state.me = me.user;
+      await afterLogin();
+    } else {
+      showLogin('');
+    }
   } catch (e) {
     $('#health').innerHTML = `<span class="dot"></span> ${esc(e.message)}`;
-    toast(e.message, 'error');
+    showLogin(e.message);
   }
+}
+
+$('#login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const err = $('#loginError');
+  err.classList.add('hidden');
+  try {
+    const r = await post('/api/auth/login', { username: $('#loginUser').value.trim(), password: $('#loginPass').value });
+    state.me = r.user;
+    $('#loginPass').value = '';
+    await afterLogin();
+  } catch (ex) {
+    err.textContent = ex.message;
+    err.classList.remove('hidden');
+  }
+});
+
+/** Change own password (also forced on first login when must_change_password is set). */
+function pwdModal(forced = false) {
+  modal(forced ? 'Set a new password before continuing' : 'Change your password', `
+    <p class="delta">${forced ? 'Your account still uses the initial/demo password. Set a personal password (10+ characters with letters and digits).' : 'Passwords are hashed with scrypt and never stored in plain text.'}</p>
+    <label class="field">Current password<input id="pwdCur" type="password" autocomplete="current-password"></label>
+    <label class="field">New password<input id="pwdNew" type="password" autocomplete="new-password"></label>
+    <label class="field">Confirm new password<input id="pwdNew2" type="password" autocomplete="new-password"></label>
+    <div id="pwdErr" class="login-error hidden"></div>`, [
+    ...(forced ? [] : [{ label: 'Cancel', class: 'quiet', run: closeModal }]),
+    { label: forced ? 'Save password' : 'Update password', run: async () => {
+      try {
+        if ($('#pwdNew').value !== $('#pwdNew2').value) throw new Error('New passwords do not match');
+        await post('/api/auth/change-password', { current_password: $('#pwdCur').value, new_password: $('#pwdNew').value });
+        state.me.must_change_password = false;
+        closeModal();
+        toast('Password updated');
+        if (forced) await refresh();
+      } catch (ex) {
+        if (forced) { const el = $('#pwdErr'); el.textContent = ex.message; el.classList.remove('hidden'); } else { $('#pwdErr').textContent = ex.message; $('#pwdErr').classList.remove('hidden'); toast(ex.message, 'error'); }
+      }
+    } },
+  ]);
 }
 async function refresh() {
   const jobs = [
@@ -169,6 +235,7 @@ async function refresh() {
     get('/api/containers/damage-repairs?limit=100').then((d) => state.cntrDamage = d.records).catch(() => { state.cntrDamage = []; }),
     get('/api/containers/damage-summary').then((d) => state.cntrDamageSummary = d).catch(() => { state.cntrDamageSummary = { by_owner: [], by_agent: [] }; }),
   ];
+  if (state.view === 'governance') jobs.push(get('/api/auth/users').then((d) => state.authUsers = d.users).catch(() => { state.authUsers = []; }));
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
   await Promise.all(jobs);
@@ -188,9 +255,10 @@ $('#nav').addEventListener('click', (e) => {
 $('#refreshBtn').onclick = () => refresh();
 $('#officeFilter').onchange = (e) => { state.office = e.target.value; refresh(); };
 $('#currencyFilter').onchange = (e) => { state.currency = e.target.value; refresh(); };
-$('#userFilter').onchange = (e) => { state.user = e.target.value; toast(`Acting as ${e.target.selectedOptions[0].text}`); };
+$('#logoutBtn').onclick = async () => { try { await post('/api/auth/logout', {}); } catch { /* ignore */ } state.authenticated = false; state.me = null; showLogin(''); };
 
 function render() {
+  $$('.view').forEach((v) => v.classList.toggle('hidden', v.id !== `view-${state.view}`));
   ({ dashboard: renderDashboard, shipments: renderShipments, voucher: renderVoucher, settlement: renderSettlement,
      bank: renderBank, reports: renderReports, governance: renderGovernance, operations: renderOperations,
      containers: renderContainers }[state.view] || (() => {}))();
@@ -589,6 +657,49 @@ function renderGovernance() {
         <h3 style="margin-top:18px">Anomalies</h3>${state.anomalies.map((a) => `<div class="bar-row"><span class="pill ${esc(a.severity)}">${esc(a.code)}</span><span>${esc(a.message)}</span></div>`).join('') || '<p class="delta">None</p>'}
       </div>
     </div>`;
+  const isAdminRole = state.me?.role === 'ADMIN';
+  const roles = ['ADMIN', 'MANAGER', 'ACCOUNTANT', 'OPERATOR', 'VIEWER'];
+  const users = state.authUsers || [];
+  const gv = $('#view-governance');
+  gv.insertAdjacentHTML('beforeend', `
+    <div class="grid two" style="margin-top:16px">
+      <div class="card"><h2>Users &amp; roles</h2>
+        <p class="delta" style="margin:0 0 10px">Signed in as <b>${esc(state.me?.username || '')}</b> (${esc(state.me?.role || '')}). ${isAdminRole ? 'Manage user IDs, roles, active status and password resets. New and reset accounts must change password on next login.' : 'Only ADMIN can create users or change roles.'}</p>
+        ${isAdminRole ? `<div class="form-row" style="margin-bottom:10px"><button class="btn" id="userNew">Create user</button><button class="btn quiet" id="pwdChange">Change my password</button><button class="btn quiet" id="sessBtn">Sessions</button></div>` : `<div class="form-row" style="margin-bottom:10px"><button class="btn quiet" id="pwdChange">Change my password</button></div>`}
+        <div class="scroll"><table><thead><tr><th>User ID</th><th>Name</th><th>Role</th><th>Branch</th><th>Status</th><th>Last login</th><th></th></tr></thead><tbody>
+        ${users.map((u) => `<tr><td><b>${esc(u.username)}</b></td><td>${esc(u.full_name)}</td><td><span class="pill">${esc(u.role)}</span></td><td>${esc(u.office_code || '—')}</td><td>${u.active ? (u.must_change_password ? '<span class="pill hold">Must change pwd</span>' : '<span class="pill available">Active</span>') : '<span class="pill damaged">Disabled</span>'}${u.locked_until && new Date(u.locked_until) > new Date() ? ' <span class="pill hold">Locked</span>' : ''}</td><td>${esc(when(u.last_login_at))}</td><td class="actions">${isAdminRole && u.id !== state.me.id ? `<button class="btn quiet uEdit" data-id="${u.id}">Edit</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="7">No users yet</td></tr>'}</tbody></table></div>
+      </div>
+      <div class="card"><h2>Role permissions</h2><div class="scroll"><table><thead><tr><th>Capability</th><th>Allowed roles</th></tr></thead><tbody>
+        <tr><td>Read all screens &amp; reports</td><td>All signed-in users</td></tr>
+        <tr><td>Create / edit operations (jobs, bookings, containers, owners, DEM/DET, damage, AI draft)</td><td>ADMIN, MANAGER, ACCOUNTANT, OPERATOR</td></tr>
+        <tr><td>Post / approve / reverse vouchers, settle, lock periods, invoice DEM/DET, backfill, netting</td><td>ADMIN, MANAGER, ACCOUNTANT</td></tr>
+        <tr><td>Manager overrides (credit block, margin guard), user management, tariff slabs, depots, revoke sessions</td><td>ADMIN, MANAGER (users: ADMIN only)</td></tr>
+        <tr><td>Change own password</td><td>All signed-in users</td></tr>
+      </tbody></table></div>
+      <p class="delta" style="margin-top:10px">Sessions are opaque random tokens stored as SHA-256 hashes; the cookie is HttpOnly + SameSite=Strict. Sign-in is throttled and accounts lock after 5 bad passwords.</p></div>
+    </div>`);
+  $('#pwdChange').onclick = () => pwdModal(false);
+  if (isAdminRole) {
+    $('#sessBtn').onclick = async () => {
+      try { const r = await get('/api/auth/sessions'); modal('Active sessions', `<div class="scroll"><table><thead><tr><th>User</th><th>Created</th><th>Expires</th><th>Status</th></tr></thead><tbody>${r.sessions.map((x) => `<tr><td>${esc(x.username)}</td><td>${esc(when(x.created_at))}</td><td>${esc(when(x.expires_at))}</td><td>${x.active ? '<span class="pill available">Active</span>' : '<span class="pill">Revoked</span>'}</td></tr>`).join('')}</tbody></table></div>`, [{ label: 'Close', class: 'quiet', run: closeModal }]); } catch (e) { toast(e.message, 'error'); }
+    };
+    $('#userNew').onclick = () => formModal('Create user', [
+      { id: 'username', label: 'User ID' }, { id: 'full_name', label: 'Full name' },
+      { id: 'role', label: 'Role', type: 'select', options: roles.map((r) => [r, r]) },
+      { id: 'office_id', label: 'Branch', type: 'select', options: officeOpts() },
+      { id: 'password', label: 'Initial password (10+ chars, letters + digits)' },
+    ], async (b) => { const r = await post('/api/auth/users', b); state.authUsers = (await get('/api/auth/users')).users; return r; }, 'Create user');
+    $$('.uEdit').forEach((b) => b.onclick = () => {
+      const u = users.find((x) => x.id === Number(b.dataset.id));
+      formModal(`Edit user — ${u.username}`, [
+        { id: 'full_name', label: 'Full name', value: u.full_name },
+        { id: 'role', label: 'Role', type: 'select', options: roles.map((r) => [r, r]), value: u.role },
+        { id: 'office_id', label: 'Branch', type: 'select', options: officeOpts(), value: u.office_id ?? '' },
+        { id: 'active', label: 'Active', type: 'checkbox', value: !!u.active },
+        { id: 'reset_password', label: 'Reset password (blank = keep)' },
+      ], async (b) => { const r = await post(`/api/auth/users/${u.id}`, b); state.authUsers = (await get('/api/auth/users')).users; return r; }, 'Save user');
+    });
+  }
   $$('.vlink').forEach((a) => a.onclick = async (e) => {
     e.preventDefault();
     try { const v = await get(`/api/vouchers/${a.dataset.id}`); modal(`${v.voucher_no} · ${v.status}`, `<pre>${esc(JSON.stringify(v, null, 2).slice(0, 9000))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]); }
@@ -1551,7 +1662,13 @@ document.addEventListener('keydown', (e) => {
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || '');
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#cmd').focus(); return; }
   if (e.key === 'Escape') { closeModal(); document.activeElement?.blur?.(); return; }
-  if (typing || !$('#modal').classList.contains('hidden')) return;
+  // A forced initial-password change is the only modal that blocks hotkeys; ordinary form modals still let
+  // you switch views with number keys (closing the modal first) so the keyboard-first workflow is preserved.
+  if (typing) return;
+  if (!$('#modal').classList.contains('hidden')) {
+    if (state.me?.must_change_password) return;
+    closeModal();
+  }
   if (e.key === '/') { e.preventDefault(); $('#cmd').focus(); return; }
   if (/^[1-9]$/.test(e.key)) { setView(['dashboard', 'shipments', 'voucher', 'settlement', 'bank', 'reports', 'governance', 'operations', 'containers'][Number(e.key) - 1]); return; }
   if (e.key.toLowerCase() === 'r') { refresh(); return; }

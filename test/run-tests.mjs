@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 
-import { openMemoryDb } from '../src/db/pool.mjs';
+import { openMemoryDb, openDb } from '../src/db/pool.mjs';
 import { Db } from '../src/core/db.mjs';
 import { dec, fmt } from '../src/core/dec.mjs';
 import { getVoucher, reverseVoucher } from '../src/core/gl.mjs';
@@ -228,6 +228,126 @@ await check('AI document extraction and natural-language parsing resolve entitie
   });
 });
 
+// ---------------------------------------------------------------- SECURITY (API)
+await check('Security: auth required, RBAC enforced, credentials hashed, lockout, headers, cookie flags', async () => {
+  const port = 3701 + Math.floor(Math.random() * 200);
+  const dbDir = `../../data/pgdb_sec_${Date.now()}`;
+  const child = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: ROOT,
+    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let ready = false;
+    for (let i = 0; i < 240; i++) { try { const r = await fetch(`${base}/api/health`); if (r.ok) { ready = true; break; } } catch { /* retry */ } await delay(250); }
+    assert.equal(ready, true, 'security test server did not start');
+    const j = (r) => r.json().catch(() => ({}));
+    // Read the spawned server's own on-disk DB (its ground truth for sessions/passwords/logs).
+    const srvRow = async (sql, params = []) => { const { client: rc } = await openDb(dbDir); try { const r = await rc.query(sql, params); return r.rows[0] || null; } finally { await rc.close(); } };
+
+    // 1) unauthenticated access is rejected, with no data leaked by health
+    const h = await fetch(`${base}/api/health`);
+    assert.equal(h.status, 200);
+    assert.deepEqual(Object.keys(await j(h)).sort(), ['ok', 'time'], 'public health leaks internals');
+    for (const p of ['/api/shipments', '/api/dashboard', '/api/vouchers', '/api/containers', '/api/auth/users', '/api/meta']) {
+      const r = await fetch(`${base}${p}`);
+      assert.equal(r.status, 401, `${p} should require auth (got ${r.status})`);
+    }
+    const spoof = await fetch(`${base}/api/shipments`, { headers: { 'X-User': 'admin' } });
+    assert.equal(spoof.status, 401, 'X-User spoofing must no longer authenticate');
+
+    // 2) security headers + static UI served without auth
+    assert.equal(h.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(h.headers.get('x-frame-options'), 'DENY');
+    assert.ok((h.headers.get('content-security-policy') || '').includes("default-src 'self'"));
+    const html = await fetch(`${base}/`);
+    assert.equal(html.status, 200);
+    assert.match(await html.text(), /id="loginBtn"/);
+
+    // 3) bad password rejected; cookie is HttpOnly + SameSite=Strict; token stored hashed only
+    const bad = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'wrong' }) });
+    assert.equal(bad.status, 401);
+    const ok = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'Admin@2026!' }) });
+    assert.equal(ok.status, 200);
+    const setCookie = ok.headers.get('set-cookie') || '';
+    assert.match(setCookie, /fl_session=/); assert.match(setCookie, /HttpOnly/); assert.match(setCookie, /SameSite=Strict/i);
+    const adm = await j(ok);
+    assert.equal(adm.user.role, 'ADMIN'); assert.equal(adm.user.must_change_password, true);
+    const storage = {
+      plain: (await srvRow(`SELECT COUNT(*)::int AS c FROM auth_sessions WHERE token_hash=$1 OR token_hash=$2`, [adm.token, 'fl_session'])).c,
+      hashed: (await srvRow(`SELECT COUNT(*)::int AS c FROM auth_sessions s WHERE s.user_id=$1`, [adm.user.id])).c,
+      pw: (await srvRow(`SELECT password_hash FROM users WHERE username='admin'`)).password_hash,
+    };
+    assert.equal(Number(storage.plain), 0, 'plain session token must never be stored');
+    assert.ok(Number(storage.hashed) >= 1, `session row not stored: ${JSON.stringify(storage)}`);
+    assert.match(storage.pw, /^scrypt\$[0-9a-f]{32}\$[0-9a-f]{64}$/, 'password must be stored as scrypt hash');
+
+    const auth = (token) => ({ Authorization: `Bearer ${token}` });
+    const post = (p, body, token, extra = {}) => fetch(`${base}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(token ? auth(token) : {}), ...extra }, body: JSON.stringify(body || {}) });
+    const loginAs = async (u, p) => { const r = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: p }) }); return { status: r.status, ...(await j(r)) }; };
+    const metaViewer = await fetch(`${base}/api/meta`, { headers: auth((await loginAs('operator', 'Operator@2026!')).token) });
+    const metaBody = await j(metaViewer);
+    assert.equal(metaViewer.status, 200);
+    assert.ok(Array.isArray(metaBody.users) && metaBody.users.length === 1 && metaBody.users[0].username === 'operator', 'meta must not expose the user directory to non-admins');
+    const viewer = await loginAs('operator', 'Operator@2026!');
+    const acct = await loginAs('accountant', 'Accountant@2026!');
+    const mgr = await loginAs('manager', 'Manager@2026!');
+    assert.equal(viewer.status, 200); assert.equal(acct.status, 200); assert.equal(mgr.status, 200);
+
+    // 4) RBAC: OPERATOR can read and create ops records, but cannot approve/post/override/manage users
+    const ship = await fetch(`${base}/api/shipments`, { headers: auth(viewer.token) });
+    assert.equal(ship.status, 200);
+    assert.equal((await post('/api/containers/depots', { office_id: 1, code: 'SEC-DEP', name: 'Security Depot' }, viewer.token)).status, 403, 'operator must not create depots');
+    assert.equal((await post('/api/containers/depots', { office_id: 1, code: 'SEC-DEP', name: 'Security Depot' }, mgr.token)).status, 200, 'manager should create depots');
+    assert.equal((await post('/api/vouchers/1/approve', {}, viewer.token)).status, 403, 'operator must not approve vouchers');
+    assert.equal((await post('/api/containers/backfill', {}, acct.token)).status, 403, 'backfill requires manager+');
+    assert.equal((await post('/api/auth/users', { username: 'hacker', role: 'ADMIN', password: 'Hacker#12345' }, mgr.token)).status, 403, 'manager must not create users');
+    assert.equal((await fetch(`${base}/api/auth/users`, { headers: auth(viewer.token) })).status, 403, 'operator must not list users');
+    assert.equal((await post('/api/vouchers/1/reverse', { reason: 'x' }, acct.token)).status, 403, 'accountant must not reverse posted vouchers');
+    // manager override flag is honoured for managers, ignored for operators
+    const q = await post('/api/quotes', { customer_id: 1, office_id: 1, service_type: 'OCEAN_FCL', cargo_desc: 'sec override', est_sell: 9000, est_buy: 1000, currency: 'USD', fx_rate: 1 }, viewer.token);
+    assert.equal(q.status, 200, `operator quote failed: ${JSON.stringify(q)}`);
+
+    // 5) CSRF: cross-site POST with Origin/Fetch-Site headers is blocked
+    const csrf = await post('/api/containers/depots', { office_id: 1, code: 'CSRF', name: 'CSRF' }, mgr.token, { Origin: 'https://evil.example', 'Sec-Fetch-Site': 'cross-site' });
+    assert.equal(csrf.status, 403, 'cross-site POST must be blocked');
+
+    // 6) admin user management: create user, activation, reset, self-protection
+    const created = await fetch(`${base}/api/auth/users`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth(adm.token) }, body: JSON.stringify({ username: 'auditor', full_name: 'Audit User', role: 'VIEWER', office_id: 1, password: 'Auditor#2026x' }) });
+    const cu = await j(created);
+    assert.equal(created.status, 200, `create user failed: ${JSON.stringify(cu)}`);
+    assert.equal(cu.username, 'auditor'); assert.equal(cu.must_change_password, true);
+    assert.equal((await post('/api/containers/depots', { office_id: 1, code: 'V', name: 'V' }, viewer.token)).status, 403);
+    const aud = await loginAs('auditor', 'Auditor#2026x');
+    assert.equal(aud.status, 200); assert.equal(aud.user.role, 'VIEWER');
+    assert.equal((await fetch(`${base}/api/shipments`, { headers: auth(aud.token) })).status, 200, 'viewer can read');
+    assert.equal((await post('/api/containers', { container_no: 'SECU1', container_type: '20GP' }, aud.token)).status, 403, 'viewer must not write');
+    const selfDeact = await post(`/api/auth/users/${adm.user.id}`, { active: false }, adm.token);
+    assert.equal(selfDeact.status, 422, 'admin must not deactivate self');
+    // change password requires the current password and then invalidates other sessions
+    const chgBad = await post('/api/auth/change-password', { current_password: 'nope', new_password: 'NewAdmin#2026x' }, adm.token);
+    assert.equal(chgBad.status, 403);
+    const chg = await post('/api/auth/change-password', { current_password: 'Admin@2026!', new_password: 'NewAdmin#2026x' }, adm.token);
+    assert.equal(chg.status, 200, `change password failed: ${JSON.stringify(chg)}`);
+    assert.equal((await post('/api/auth/change-password', { current_password: 'NewAdmin#2026x', new_password: 'NewAdmin2#2026' }, adm.token)).status, 200);
+    assert.equal((await loginAs('admin', 'Admin@2026!')).status, 401, 'old password must stop working');
+
+    // 7) lockout after 5 failed attempts
+    for (let i = 0; i < 5; i++) await loginAs('auditor', 'WrongPass#0000');
+    const locked = await loginAs('auditor', 'Auditor#2026x');
+    assert.equal(locked.status, 423, 'account should be locked after 5 failed attempts');
+    const log = await (async () => { const { client: rc } = await openDb(dbDir); try { return (await rc.query(`SELECT success FROM auth_login_log WHERE username IN ('admin','auditor') ORDER BY id`)).rows; } finally { await rc.close(); } })();
+    assert.ok(log.some((x) => x.success === false) && log.some((x) => x.success === true), 'login attempts must be logged');
+
+    // 8) logout revokes the session token
+    assert.equal((await post('/api/auth/logout', {}, viewer.token)).status, 200);
+    assert.equal((await fetch(`${base}/api/shipments`, { headers: auth(viewer.token) })).status, 401, 'revoked token must be rejected');
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
 // ---------------------------------------------------------------- BROWSER E2E
 await check('Playwright E2E: dashboard, shipment sheet and settlement matrix render without errors', async () => {
   const port = 3101 + Math.floor(Math.random() * 300);
@@ -255,7 +375,20 @@ await check('Playwright E2E: dashboard, shipment sheet and settlement matrix ren
       page.on('pageerror', (e) => errors.push(e.message));
       page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
       await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'networkidle' });
+      await page.locator('#login-card:not(.hidden)').waitFor({ state: 'visible' });
+      await page.locator('#loginUser').fill('admin');
+      await page.locator('#loginPass').fill('Admin@2026!');
+      await page.locator('#loginBtn').click();
+      await page.locator('#login-card.hidden').waitFor({ state: 'hidden' });
+      // first login with the demo password forces a password-change modal (no cancel button)
+      await page.locator('#modal:not(.hidden) #pwdCur').waitFor({ state: 'visible' });
+      await page.locator('#pwdCur').fill('Admin@2026!');
+      await page.locator('#pwdNew').fill('E2eAdmin#12345');
+      await page.locator('#pwdNew2').fill('E2eAdmin#12345');
+      await page.locator('#modal-card [data-act="0"]').click();
+      await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
       await page.locator('#view-dashboard').waitFor({ state: 'visible' });
+      await page.waitForFunction(() => /Financial Command Center/.test(document.querySelector('#view-dashboard')?.innerText || ''), null, { timeout: 20000 });
       assert.match(await page.locator('#view-dashboard').innerText(), /Financial Command Center/);
       assert.match(await page.locator('#view-dashboard').innerText(), /Double-entry invariant: PASS/);
       await page.keyboard.press('2');

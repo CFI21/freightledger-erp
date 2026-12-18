@@ -1,6 +1,6 @@
 # ROADMAP.md — FreightLedger ERP
 
-> Last updated: **2026-12-18** (commit `77e4ea3`). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
+> Last updated: **2026-12-18** (commit `77e4ea3` plus production auth/RBAC commit). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
 > Working rules and conventions: `AGENTS.md`. Status snapshot: `PROGRESS.md`.
 
 ## Phase 0 — Foundation & accounting core — SHIPPED
@@ -67,8 +67,9 @@
 
 ## Phase 5 — Platform, integration & scale — PLANNED
 
-- [ ] **Authentication & RBAC** — replace the `X-User` demo header with real login, roles and per-office data scoping.
-- [ ] **Server PostgreSQL deployment** — run against a PostgreSQL server (not only PGlite on disk), connection pooling, backups, migration runner.
+- [x] **Authentication & RBAC** — real login with user ID + password, scrypt hashes, hashed opaque session tokens, login lockout, CSRF protection, security headers, role-based permissions and user management UI. Replaces the old `X-User` header. (Shipped in this commit.)
+- [ ] **Server PostgreSQL deployment** — run against a PostgreSQL server (not only PGlite on disk), connection pooling, backups, migration runner. The schema and migrations are PostgreSQL-compatible; `src/db/pool.mjs` is the only file that needs a connection-pool swap.
+- [ ] **Per-office data scoping** — filter lists by the user's `office_id` unless role is ADMIN; restrict cross-branch reads/writes and add office-level dashboards.
 - [ ] **Carrier / agent EDI & imports** — container movement EDI (EDIFACT/JSON), CSV import for bookings, container lists and tariff slabs.
 - [ ] **Outbound documents** — House Bill of Lading, Arrival Notice, Delivery Order, Debit/Credit notes as generated PDFs.
 - [ ] **Notifications & automations** — scheduled free-time alerts, detention reminders, month-end period close checklist, email/WeCom notifications.

@@ -1,7 +1,7 @@
 # PROGRESS.md — FreightLedger ERP
 
 > Status snapshot: **2026-12-18** · branch `main` · latest commit `77e4ea3` (pushed to `CFI21/freightledger-erp`)
-> Verification: `npm test` **16/16 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
+> Verification: `npm test` **17/17 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
 ## 1. Milestones shipped
@@ -22,8 +22,42 @@
 | 12 | Global container stock & availability by branch, country, region and continent | `14bf61d` | `geo_country_map` reference, `GET /api/containers/global-stock`, Reports tab roll-ups, copilot `nvocc_global_stock` |
 | 13 | Container journey starting from acquisition: purchase, exchange, lease or one-way lease | `14bf61d` | `container_journey.sql`, `POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal, copilot `nvocc_container_journey` |
 | 14 | Booking projection & sourcing decision engine (demand vs available stock, surplus/shortfall, purchase/lease/rent/one-way recommendations) | `77e4ea3` | `src/services/container_projection.mjs`, `GET /api/containers/booking-projection`, Reports tab `#bookingProjectionCard`, copilot `nvocc_booking_projection` |
+| 15 | **Production authentication, RBAC, user management & security hardening** | *(this commit)* | `src/core/security.mjs`, `src/db/auth_sessions.sql`, login form, user management on Governance view, security headers, lockout, session revocation, audit log |
 
-## 2. Feature status (latest round — commit `6a43301`)
+## 2. Feature status (latest round — production auth & RBAC)
+
+### 2.12 Production authentication, RBAC, user management & security hardening — DONE
+
+- New module `src/core/security.mjs`:
+  - scrypt password hashes (`scrypt$<salt>$<hash>`) with timing-safe verify.
+  - Opaque random session tokens; only SHA-256 `token_hash` is stored in `auth_sessions` (no plain tokens).
+  - `checkLogin` / `login`: verify credentials, clear failed counters on success, increment/lock on failure.
+  - `changePassword`: requires current password, hashes new password, clears lockout, revokes all other sessions.
+  - `permissionFor(method, path)` maps every route to a permission; `can(role, perm)` enforces it (ADMIN always true).
+  - `ensureSeedCredentials` / `defaultCredentialCount`: first-run hashing of demo passwords; warns when demo passwords remain.
+- Migration `src/db/auth_sessions.sql`:
+  - Adds `password_hash`, `must_change_password`, `failed_login_count`, `locked_until`, `last_login_at` to `users`.
+  - Creates `auth_sessions` (id, token_hash, user_id, created_at, expires_at, revoked_at).
+  - Creates `auth_login_log` (username, user_id, success, ip, user_agent, created_at).
+- Server changes (`src/server.mjs`):
+  - Removed `X-User` header auth; every route resolves the user from `Authorization: Bearer <token>` or the `fl_session` HttpOnly cookie.
+  - Security headers on every response: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: same-origin`, `Permissions-Policy`, `Content-Security-Policy`, `Cache-Control: no-store`.
+  - CSRF hook blocks cross-origin POSTs unless `CORS_ORIGIN` explicitly allows the origin.
+  - Public routes: `GET /api/health` (minimal when anonymous), `GET /api/auth/me`, `POST /api/auth/login`, `POST /api/auth/logout`.
+  - Auth routes: login, logout, me, change-password, sessions/revoke, users (CRUD + reset), login-log.
+  - `/api/meta` exposes the full user directory only to admins; other signed-in users see only themselves.
+- Frontend (`web/app.js`, `web/index.html`, `web/app.css`):
+  - Sign-in overlay (`#login-card`) with user ID + password; `boot()` probes `/api/auth/me` and shows login when needed.
+  - `afterLogin()` loads meta, renders UI and forces a password-change modal when `must_change_password` is set.
+  - Governance view (`7`) now contains **Users & roles**: table of users with status/lock/last-login, Create user button, Edit user modal, Change my password, Sessions button.
+- Lockout & throttling:
+  - Per-user failed login counter: `LOGIN_MAX_FAILS` (default 5) → account locked for `LOGIN_LOCK_MINUTES` (default 15).
+  - In-memory IP+username throttle: 10 attempts / 15 min → HTTP 429.
+  - Login log records every success and failure.
+- Verification:
+  - `npm test` security check covers: anonymous rejection, public health minimal, X-User spoof rejected, security headers, bad password 401, good login returns cookie + token, plain token never stored, password hash format, RBAC 403s, manager-vs-operator permissions, CSRF 403, admin user CRUD, self-deactivation guard, change password invalidates old password, lockout after 5 failures, login audit log, logout revokes session. Browser E2E covers forced password change, dashboard, shipment sheet and settlement matrix.
+  - `npm run smoke:ops` signs in through the real login flow (demo password → forced change to `SmokeAdmin#12345`), uses the new Bearer token for API calls and exercises all forms.
+- Demo credentials (must change password on first login): `admin / Admin@2026!`, `manager / Manager@2026!`, `accountant / Accountant@2026!`, `operator / Operator@2026!`, `rot.manager / RotManager@2026!`.
 
 ### 2.1 Container partner history & owner container register — DONE
 - Migration `src/db/container_partner_history.sql`: `cntr_partner_history` (container, movement, role OWNER/AGENT, from/to partner, notes) + view `v_owner_containers` (owner code via `cntr_owners`, holding agent, current status, job).
@@ -108,18 +142,22 @@
 - AI document extraction (PDF/XLSX/TXT) with confidence scores and NL command parsing.
 - Container management: depots, master, movements, agent tasks, branch summary, reports (global stock by branch/country/region/continent, booking projection & sourcing decision, agent stock, owners report, movement status, owner containers, container journey timeline).
 - Container owners: owner register, charges/refunds, settlements, stock return, statement.
+- **Production authentication & RBAC**: scrypt password hashes, opaque session tokens, lockout, CSRF protection, security headers, user management.
 - 9 container tabs: Containers, Movements, Depots, Agent tasks, Owners & refunds, DEM/DET slabs, Damage & repair, Branch summary, Reports.
 
 ## 4. Verification log (latest run)
 
 | Check | Command | Result |
 |---|---|---|
-| Acceptance suite (15 DB/API + Playwright E2E) | `npm test` | **16/16 passed** |
-| Browser smoke of all Operations + Container Management forms | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`) |
-| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; `/api/containers/global-stock`, `/api/containers/booking-projection` and copilot `nvocc_booking_projection` respond |
+| Acceptance suite (15 DB/API + Security + Playwright E2E) | `npm test` | **17/17 passed** |
+| Browser smoke of all Operations + Container Management forms incl. real login | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`) |
+| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; protected routes require Bearer/cookie; `/api/auth/login`, `/api/auth/logout`, `/api/auth/users` verified |
 
 Notes from the last round of fixes:
-- `dateOnly()` handles PGlite `DATE` values returned as JS `Date` (free-time resolution in tariff preview/apply).
+- Login failure counter is committed inside the login transaction so a 401 response no longer rolls back the lockout state.
+- Security check reads the spawned server's on-disk DB file (`openDb(dbDir)`) for ground-truth assertions about sessions/password hashes/login log; the in-memory PGlite used by the test process is not reliable for cross-process state checks.
+- Demo passwords are hashed at first startup via `ensureSeedCredentials`; every seeded account has `must_change_password=TRUE` and is forced to set a personal password on first UI login.
+- Governance view is rendered to `#view-governance` and includes Users & roles, role permissions table, Change my password and active sessions (ADMIN only).
 - `do` is a reserved SQL word — table aliases must not use it (global stock query uses `doff`).
 - Acquisition cost (`PURCHASE` price, one-way fee, exchange value) is recorded on the container only; no GL/owner-charge posting yet. Lease rent is still not accrued automatically.
 - Backfill query does not reference a non-existent `shipment_booking_details.id`.
@@ -134,6 +172,7 @@ Notes from the last round of fixes:
 | Finish, test and commit uncommitted work first, or start with Booking -> Containers link? | Both are done: work was tested and committed as `6a43301`, and the Booking -> Containers link is implemented and verified. |
 | Should a SEA booking with a container no auto-create `cntr_containers`? Which defaults? | Yes, automatic. Owner = explicit `owner_partner_id` else booking `carrier_id` (auto-registered as `OWN-<code>`); agent = optional `current_agent_id`/`agent_id`; status = `AT_DEPOT` when a depot is supplied else `GATED_OUT`; writes partner history + a `GATE_OUT` movement. Manual "link/create" also available via `POST /api/containers/attach` / "Sync from bookings". |
 | NVOCC: keep `OCEAN_FCL`/`OCEAN_LCL` or add `NVOCC_FCL`/`NVOCC_LCL`? | Keep `OCEAN_FCL`/`OCEAN_LCL` with HBL/MBL as-is. No change to the `shipments.service_type` CHECK constraint. Explicit NVOCC types remain an optional roadmap item. |
+| How should authentication and user rights work? | **Production sign-in with user ID + password**: scrypt hashes, opaque session tokens, RBAC permission map (`read`, `write`, `gl.write`, `approve`, `master`, `users.manage`, `session.revoke`, `self`), user management UI under Governance. The old `X-User` header is removed. |
 
 ## 6. Known gaps / not implemented yet
 
@@ -144,5 +183,5 @@ Notes from the last round of fixes:
 - Global stock geography is derived from the container's current branch (office) country, falling back to its depot's branch; there is no per-container location-country override or container-level lat/long.
 - Booking projection assumptions are USD per-day/per-unit defaults or historical-derived; the projection is a planning view only (it does not create containers, charges or POs).
 - Container acquisition cost is metadata only (no asset capitalisation or owner charge); a container created by booking auto-registration has no acquisition origin until "Start container journey" adopts it (journey then shows a "registered, origin not recorded" event).
-- No auth/RBAC beyond the `X-User` header demo switch; single-process PGlite (no server PostgreSQL deployment guide yet).
+- Single-process PGlite (no server PostgreSQL deployment guide yet); `src/core/security.mjs` uses scrypt, so migrations are compatible with server PostgreSQL when the connection layer is swapped.
 - `src/routes/` and `src/seed/` are empty placeholder directories (all routes live in `src/server.mjs`, seed in `src/seed.mjs`).

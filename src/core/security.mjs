@@ -1,0 +1,188 @@
+// Production authentication & RBAC: scrypt password hashes, hashed opaque session tokens,
+// login lockout, first-run bootstrap, per-route permission enforcement.
+import { randomBytes, scryptSync, timingSafeEqual, createHash } from 'node:crypto';
+import { fail } from './db.mjs';
+
+const SCRYPT_N = 16384, SCRYPT_R = 8, SCRYPT_P = 1, KEY_LEN = 32;
+const SESSION_HOURS = Number(process.env.SESSION_HOURS || 12);
+const MAX_FAILS = Number(process.env.LOGIN_MAX_FAILS || 5);
+const LOCK_MINUTES = Number(process.env.LOGIN_LOCK_MINUTES || 15);
+
+/** Demo users seeded by seed.mjs and their initial passwords (only used to create the hash on first run). */
+export const SEED_USERS = {
+  admin: { password: 'Admin@2026!', role: 'ADMIN' },
+  manager: { password: 'Manager@2026!', role: 'MANAGER' },
+  accountant: { password: 'Accountant@2026!', role: 'ACCOUNTANT' },
+  operator: { password: 'Operator@2026!', role: 'OPERATOR' },
+  'rot.manager': { password: 'RotManager@2026!', role: 'MANAGER' },
+};
+
+export function scryptHash(password, saltHex = randomBytes(16).toString('hex')) {
+  const derived = scryptSync(String(password), Buffer.from(saltHex, 'hex'), KEY_LEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  return `scrypt$${saltHex}$${derived.toString('hex')}`;
+}
+
+export function verifyPassword(password, stored) {
+  if (!stored) return false;
+  const parts = String(stored).split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  try {
+    const expected = Buffer.from(parts[2], 'hex');
+    const actual = scryptSync(String(password), Buffer.from(parts[1], 'hex'), expected.length, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+    return actual.length === expected.length && timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
+}
+
+export const hashToken = (token) => createHash('sha256').update(String(token)).digest('hex');
+
+/** Create the password hash for every seed user that does not have one yet (idempotent; works on empty DBs too). */
+export async function ensureSeedCredentials(tx) {
+  for (const [username, spec] of Object.entries(SEED_USERS)) {
+    const existing = await tx.one(`SELECT id, password_hash FROM users WHERE username=$1`, [username]);
+    if (!existing) continue;
+    if (!existing.password_hash) await tx.run(`UPDATE users SET password_hash=$2, must_change_password=TRUE WHERE id=$1`, [existing.id, scryptHash(spec.password)]);
+  }
+}
+
+/** Number of active users still using an initial/demo password. */
+export async function defaultCredentialCount(tx) {
+  return Number(await tx.val(`SELECT COUNT(*)::int FROM users WHERE active=TRUE AND must_change_password=TRUE`));
+}
+
+export async function createSession(tx, user) {
+  const token = randomBytes(32).toString('base64url');
+  const expiresAt = new Date(Date.now() + SESSION_HOURS * 3600 * 1000).toISOString();
+  await tx.run(`INSERT INTO auth_sessions(token_hash, user_id, expires_at) VALUES ($1,$2,$3)`, [hashToken(token), user.id, expiresAt]);
+  return { token, expires_at: expiresAt };
+}
+
+export async function revokeSession(tx, token) {
+  if (!token) return 0;
+  return Number(await tx.run(`UPDATE auth_sessions SET revoked_at=now() WHERE token_hash=$1 AND revoked_at IS NULL`, [hashToken(token)]));
+}
+
+export async function revokeUserSessions(tx, userId) {
+  return Number(await tx.run(`UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL`, [userId]));
+}
+
+/** Resolve a session token to an active user. Returns null when invalid / expired / revoked / locked. */
+export async function sessionUser(tx, token) {
+  if (!token) return null;
+  const row = await tx.one(
+    `SELECT s.id AS session_id, s.expires_at, u.id, u.username, u.full_name, u.role, u.office_id, u.active, u.must_change_password
+       FROM auth_sessions s JOIN users u ON u.id=s.user_id
+      WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at > now() AND u.active=TRUE`,
+    [hashToken(token)]
+  );
+  return row || null;
+}
+
+export async function listSessions(tx, user) {
+  const isAdmin = user?.role === 'ADMIN';
+  return tx.q(
+    `SELECT s.id, s.user_id, u.username, s.created_at, s.expires_at, s.revoked_at,
+            (s.expires_at > now() AND s.revoked_at IS NULL) AS active
+       FROM auth_sessions s JOIN users u ON u.id=s.user_id
+      WHERE ($1::boolean OR s.user_id=$2) ORDER BY s.id DESC LIMIT 100`,
+    [isAdmin, user?.id || -1]
+  );
+}
+
+/** Pure password check: never throws for a wrong password, so the caller can commit the failure counter
+ *  (failed_login_count / locked_until) and login log inside its own transaction, then answer 401/423 itself. */
+export async function checkLogin(tx, username, password) {
+  const u = await tx.one(`SELECT * FROM users WHERE username=$1`, [String(username || '').trim()]);
+  // Always run a hash comparison to keep timing uniform for unknown users.
+  const ok = verifyPassword(String(password || ''), u?.password_hash || scryptHash('invalid-placeholder'));
+  if (!u || !u.active || !u.password_hash || !ok) {
+    if (u && u.locked_until && new Date(u.locked_until).getTime() > Date.now()) {
+      return { ok: false, status: 423, message: `Account locked until ${u.locked_until}. Too many failed attempts.` };
+    }
+    if (u) {
+      const fails = Number(u.failed_login_count || 0) + 1;
+      const lockUntil = fails >= MAX_FAILS ? new Date(Date.now() + LOCK_MINUTES * 60000).toISOString() : (u.locked_until || null);
+      await tx.run(`UPDATE users SET failed_login_count=$2, locked_until=$3 WHERE id=$1`, [u.id, fails, lockUntil]);
+      if (fails >= MAX_FAILS) return { ok: false, status: 423, message: `Account locked for ${LOCK_MINUTES} minutes after ${MAX_FAILS} failed attempts` };
+    }
+    return { ok: false, status: 401, message: 'Invalid username or password' };
+  }
+  if (u.locked_until && new Date(u.locked_until).getTime() > Date.now()) {
+    return { ok: false, status: 423, message: `Account locked until ${u.locked_until}. Too many failed attempts.` };
+  }
+  await tx.run(`UPDATE users SET failed_login_count=0, locked_until=NULL, last_login_at=now() WHERE id=$1`, [u.id]);
+  const session = await createSession(tx, u);
+  return {
+    ok: true,
+    token: session.token, expires_at: session.expires_at,
+    user: { id: u.id, username: u.username, full_name: u.full_name, role: u.role, office_id: u.office_id, must_change_password: !!u.must_change_password },
+  };
+}
+
+/** Throwing variant for direct callers: verifies credentials and returns the session, or throws 401/423. */
+export async function login(tx, username, password) {
+  const r = await checkLogin(tx, username, password);
+  if (!r.ok) fail(r.status, r.message);
+  return r;
+}
+
+export async function changePassword(tx, userId, currentPassword, newPassword) {
+  const u = await tx.one(`SELECT * FROM users WHERE id=$1`, [userId]);
+  if (!u) fail(404, 'user not found');
+  if (!verifyPassword(String(currentPassword || ''), u.password_hash)) fail(403, 'Current password is incorrect');
+  if (String(newPassword || '').length < 10) fail(422, 'New password must be at least 10 characters');
+  if (!/[A-Za-z]/.test(newPassword) || !/\d/.test(newPassword)) fail(422, 'New password must contain letters and digits');
+  await tx.run(`UPDATE users SET password_hash=$2, must_change_password=FALSE, failed_login_count=0, locked_until=NULL WHERE id=$1`, [u.id, scryptHash(newPassword)]);
+  await tx.run(`UPDATE auth_sessions SET revoked_at=now() WHERE user_id=$1 AND revoked_at IS NULL AND id <> (SELECT id FROM auth_sessions WHERE user_id=$1 AND revoked_at IS NULL ORDER BY id DESC LIMIT 1)`, [u.id]);
+  return { ok: true };
+}
+
+// ---------------------------------------------------------------- RBAC
+/** Permission map. ADMIN has everything (enforced in can()). */
+const WRITE = ['ADMIN', 'MANAGER', 'ACCOUNTANT', 'OPERATOR'];
+const APPROVE = ['ADMIN', 'MANAGER'];
+const GL_WRITE = ['ADMIN', 'MANAGER', 'ACCOUNTANT'];
+const MASTER = ['ADMIN', 'MANAGER'];
+
+export function permissionFor(method, path) {
+  const m = String(method || 'GET').toUpperCase();
+  const p = String(path || '').split('?')[0];
+  // Admin-only surfaces are restricted for reads too (the user directory, login audit log).
+  if (/^\/api\/auth\/(users|login-log)(\/|$)/.test(p)) return 'users.manage';
+  if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return 'read';
+  if (/^\/(api\/)?(auth\/)?sessions\/\d+\/(revoke|delete)$/.test(p)) return 'session.revoke';
+  if (p === '/api/auth/change-password') return 'self';
+  if (p === '/api/auth/users' || p.startsWith('/api/auth/users/')) return 'users.manage';
+  if (p === '/api/auth/sessions/revoke' || p === '/api/auth/revoke-all') return 'users.manage';
+  if (/\/(approve|reject|post|reverse)(\/|$)/.test(p) || /^\/api\/periods\/.+\/lock$/.test(p)) return 'approve';
+  if (/^\/api\/(vouchers|settlements|interoffice|advances|bank|fx-revaluation|credit-notes|payroll|wms\/storage\/post|periods|interoffice\/recon)/.test(p)) return 'gl.write';
+  if (/\/api\/(ai\/confirm|containers\/owner-settlements|containers\/det-applications\/.+\/invoice|containers\/backfill)/.test(p)) return 'approve';
+  if (/^\/api\/(auth\/users|containers\/det-slabs|containers\/depots)/.test(p)) return 'master';
+  if (/^\/api\/(quotes|shipments|bookings|events|settlements|interoffice|subagents|logistics|containers|containers\/owner|containers\/attach|containers\/journey|containers\/damage|containers\/det|wms|fleet|payroll|credit-notes|fx-revaluation|bank|ai\/(draft|confirm)|periods)/.test(p)) return 'write';
+  return 'write';
+}
+
+const PERMS = {
+  self: ['ADMIN', 'MANAGER', 'ACCOUNTANT', 'OPERATOR', 'VIEWER'],
+  read: ['ADMIN', 'MANAGER', 'ACCOUNTANT', 'OPERATOR', 'VIEWER'],
+  write: WRITE,
+  'gl.write': GL_WRITE,
+  approve: APPROVE,
+  master: MASTER,
+  'users.manage': ['ADMIN'],
+  'session.revoke': ['ADMIN', 'MANAGER'],
+};
+
+export function can(role, permission) {
+  if (!role) return false;
+  if (role === 'ADMIN') return true;
+  return (PERMS[permission] || []).includes(role);
+}
+
+export function requirePermission(role, permission) {
+  if (!can(role, permission)) fail(403, `FORBIDDEN: role ${role || 'anonymous'} lacks permission "${permission}"`);
+}
+
+/** Override / maker-checker helper: only MANAGER or ADMIN. */
+export const isApprover = (user) => ['ADMIN', 'MANAGER'].includes(user?.role);

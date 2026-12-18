@@ -21,6 +21,9 @@ child.stdout.on('data', (d) => { serverLog += d.toString(); });
 child.stderr.on('data', (d) => { serverLog += d.toString(); });
 
 const log = (...a) => console.log('  ', ...a);
+const AUTH = { headers: {} };
+const apiFetch = (url, opts = {}) => fetch(url.startsWith('http') ? url : `${base}${url}`, { ...opts, headers: { ...(opts.headers || {}), ...AUTH.headers } });
+const NEW_PW = 'SmokeAdmin#12345';
 let browser;
 try {
   let ready = false;
@@ -33,11 +36,29 @@ try {
   browser = await chromium.launch({ headless: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
   const errors = [];
-  page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
-  page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push(`console: ${m.text()}`); });
-  page.on('response', (r) => { if (r.status() >= 500) errors.push(`HTTP ${r.status()} ${r.url()}`); });
+
+  // Sign in with user ID + password (session cookie). The app no longer uses the demo X-User header.
   await page.goto(base, { waitUntil: 'networkidle' });
+  await page.locator('#login-card:not(.hidden)').waitFor({ state: 'visible' });
+  await page.locator('#loginUser').fill('admin');
+  await page.locator('#loginPass').fill('Admin@2026!');
+  await page.locator('#loginBtn').click();
+  await page.locator('#login-card.hidden').waitFor({ state: 'hidden' });
+  // First login with the demo password forces a password-change modal: change it through the real modal.
+  await page.locator('#modal:not(.hidden) #pwdCur').waitFor({ state: 'visible' });
+  await page.locator('#pwdCur').fill('Admin@2026!');
+  await page.locator('#pwdNew').fill(NEW_PW);
+  await page.locator('#pwdNew2').fill(NEW_PW);
+  await page.locator('#modal-card [data-act="0"]').click();
+  await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
+  await page.locator('#officeFilter option').first().waitFor({ state: 'attached' });
   await page.locator('#health .dot.ok').waitFor();
+
+  // Session token for API calls made outside the browser (the cookie is HttpOnly, so take the token from login).
+  const loginRes = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: NEW_PW }) });
+  const loginBody = await loginRes.json();
+  assert.equal(loginRes.ok, true, `admin re-login failed: ${JSON.stringify(loginBody)}`);
+  AUTH.headers = { Authorization: `Bearer ${loginBody.token}` };
 
   const closeModal = async () => {
     if (await page.locator('#modal.hidden').count()) return;
@@ -119,7 +140,7 @@ try {
     log(`tab ${tab}: ${ids.length} form(s) opened cleanly`);
   }
 
-  const shipments = await (await fetch(`${base}/api/shipments`)).json();
+  const shipments = await (await apiFetch(`/api/shipments`)).json();
   const sid = shipments.shipments[0].id;
   const job = shipments.shipments[0].job_no;
   const stamp = Date.now().toString().slice(-7);
@@ -153,13 +174,13 @@ try {
   }
 
   // Auto-registration: the booked SEA container is in the container register with owner + movement
-  const autoContainers = await (await fetch(`${base}/api/containers`)).json();
+  const autoContainers = await (await apiFetch(`/api/containers`)).json();
   const autoC = autoContainers.containers.find((c) => c.container_no === 'MSCU1234567');
   assert.ok(autoC, 'booked container MSCU1234567 was not auto-registered');
   assert.ok(autoC.job_no, 'auto-registered container is not linked to its job');
-  const autoMovements = await (await fetch(`${base}/api/containers/movements?container_id=${autoC.id}`)).json();
+  const autoMovements = await (await apiFetch(`/api/containers/movements?container_id=${autoC.id}`)).json();
   assert.ok(autoMovements.movements.some((m) => m.movement_type === 'GATE_OUT'), 'auto-registered container has no gate-out movement');
-  const autoOwners = await (await fetch(`${base}/api/containers/owners`)).json();
+  const autoOwners = await (await apiFetch(`/api/containers/owners`)).json();
   assert.ok(autoOwners.owners.some((o) => o.owner_code === 'OWN-VEN-MSC'), 'booking carrier VEN-MSC was not auto-registered as container owner');
   log('auto-registration: booking container, lessor owner and gate-out movement registered');
 
@@ -208,7 +229,7 @@ try {
   await fill({ office_id: 2, code: `CY-${stamp}`, name: `Smoke Depot ${stamp}`, address: 'Jebel Ali Free Zone', contact: 'depot@smoke.test' });
   const depotResult = await submitForm('create depot');
   assert.match(depotResult, new RegExp(`"code"\\s*:\\s*"CY-${stamp}"`));
-  const depotId = (await (await fetch(`${base}/api/containers/depots`)).json()).depots[0].id;
+  const depotId = (await (await apiFetch(`/api/containers/depots`)).json()).depots[0].id;
 
   await page.locator('[data-cntrtab="containers"]').click();
   await openForm('cntrNew');
@@ -219,7 +240,7 @@ try {
   });
   const cntrRegisterResult = await submitForm('register container');
   assert.match(cntrRegisterResult, new RegExp(`"container_no"\\s*:\\s*"SMCU${stamp}"`));
-  const containerId = (await (await fetch(`${base}/api/containers`)).json()).containers[0].id;
+  const containerId = (await (await apiFetch(`/api/containers`)).json()).containers[0].id;
 
   await page.locator('[data-cntrtab="movements"]').click();
   await openForm('cntrMove');
@@ -234,7 +255,7 @@ try {
   assert.match(movementResult, /"charge_code"\s*:\s*"THC"/);
   assert.match(movementResult, /"partner_changes"/);
   assert.match(movementResult, /"role"\s*:\s*"AGENT"/);
-  const agentStockAfterMove = await (await fetch(`${base}/api/containers/agent-stock`)).json();
+  const agentStockAfterMove = await (await apiFetch(`/api/containers/agent-stock`)).json();
   assert.ok(agentStockAfterMove.agents.find((a) => a.agent_code === 'AG-DUBAI')?.total >= 1, 'agent stock report missing AG-DUBAI after movement');
 
   // Container journey: starts at acquisition — one-way lease (lessor + drop-off branch) and purchase (owned)
@@ -252,18 +273,18 @@ try {
   assert.match(journeyStart, /"owner_code"\s*:\s*"OWN-VEN-ROTTERDAM"/);
   assert.match(journeyStart, /"return_office_code"\s*:\s*"ROT"/);
   assert.match(journeyStart, /"stage"\s*:\s*"ACQUISITION"/);
-  const journeyList = await (await fetch(`${base}/api/containers`)).json();
+  const journeyList = await (await apiFetch(`/api/containers`)).json();
   const journeyC = journeyList.containers.find((c) => c.container_no === `JRNU${stamp}`);
   assert.ok(journeyC && journeyC.acquisition_type === 'ONE_WAY', 'journey container missing from register with acquisition type');
   assert.equal(Number(journeyC.acquisition_cost), 450, 'journey acquisition cost not stored');
-  const purchaseRes = await fetch(`${base}/api/containers/journey/start`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ container_no: `PURU${stamp}`, acquisition_type: 'PURCHASE', partner_id: 7, acquisition_date: '2026-02-11', acquisition_cost: 3200, current_office_id: 1 }) });
+  const purchaseRes = await apiFetch(`/api/containers/journey/start`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ container_no: `PURU${stamp}`, acquisition_type: 'PURCHASE', partner_id: 7, acquisition_date: '2026-02-11', acquisition_cost: 3200, current_office_id: 1 }) });
   const purchase = await purchaseRes.json();
   assert.equal(purchaseRes.status, 200, `purchase journey failed: ${JSON.stringify(purchase)}`);
   assert.equal(purchase.acquisition.type, 'PURCHASE');
   assert.equal(purchase.container.owner_type, 'OWNED');
   assert.equal(purchase.container.owner_partner_id, null);
   assert.equal(purchase.acquisition.partner_code, 'VEN-MAERSK');
-  const smcuJourney = await (await fetch(`${base}/api/containers/journey/${containerId}`)).json();
+  const smcuJourney = await (await apiFetch(`/api/containers/journey/${containerId}`)).json();
   assert.ok(smcuJourney.timeline.some((e) => e.source === 'MOVEMENT' && e.event_type === 'GATE_OUT'), 'journey missing gate-out movement');
   assert.ok(smcuJourney.timeline.some((e) => e.source === 'PARTNER_HISTORY' && e.event_type === 'AGENT'), 'journey missing agent partner change');
   await page.waitForFunction((id) => Boolean(document.querySelector(`.cntrJourney[data-id="${id}"]`)), journeyC.id, { timeout: 10000 });
@@ -298,7 +319,7 @@ try {
   await fill({ partner_id: 8, owner_code: '', currency: 'USD', payment_terms: 30, daily_lease_rate: 25, deposit_required: 500, active: true, notes: `Smoke owner ${stamp}` });
   const ownerRegisterResult = await submitForm('register container owner');
   assert.match(ownerRegisterResult, /"owner_code"\s*:\s*"OWN-VEN-EMIR"/);
-  const ownerId = (await (await fetch(`${base}/api/containers/owners`)).json()).owners.find((o) => o.owner_code === 'OWN-VEN-EMIR').id;
+  const ownerId = (await (await apiFetch(`/api/containers/owners`)).json()).owners.find((o) => o.owner_code === 'OWN-VEN-EMIR').id;
 
   await openForm('cntrOwnerCharge');
   await fill({
@@ -325,7 +346,7 @@ try {
   const returnResult = await submitForm('return to owner stock');
   assert.match(returnResult, /"status"\s*:\s*"AVAILABLE"/);
   assert.match(returnResult, /"direction"\s*:\s*"FROM_OWNER"/);
-  const ownersAfterReturn = await (await fetch(`${base}/api/containers/owners`)).json();
+  const ownersAfterReturn = await (await apiFetch(`/api/containers/owners`)).json();
   assert.ok(ownersAfterReturn.owners.find((o) => o.id === ownerId)?.in_stock >= 1, 'owner stock count not updated');
 
   await openForm('cntrOwnerStatement');
@@ -335,12 +356,12 @@ try {
   assert.match(statementResult, /"stock"/);
 
   // partner change history + live owner-container register
-  const history = await (await fetch(`${base}/api/containers/partner-history?container_id=${containerId}`)).json();
+  const history = await (await apiFetch(`/api/containers/partner-history?container_id=${containerId}`)).json();
   const histRoles = history.history.map((h) => `${h.role}:${h.from_partner_code || '∅'}→${h.to_partner_code || '∅'}`);
   assert.ok(histRoles.includes('AGENT:∅→AG-DUBAI'), `movement agent assignment missing from history: ${histRoles.join(' | ')}`);
   assert.ok(histRoles.includes('AGENT:AG-DUBAI→∅'), `agent release on owner-stock return missing from history: ${histRoles.join(' | ')}`);
   assert.ok(histRoles.includes('OWNER:∅→VEN-EMIR'), `owner assignment missing from history: ${histRoles.join(' | ')}`);
-  const ownerContainers = await (await fetch(`${base}/api/containers/owner-containers`)).json();
+  const ownerContainers = await (await apiFetch(`/api/containers/owner-containers`)).json();
   const oc = ownerContainers.containers.find((c) => c.container_no === `SMCU${stamp}`);
   assert.equal(oc?.owner_code, 'OWN-VEN-EMIR', 'owner container register missing owner');
   assert.equal(oc?.agent_code, null, 'owner container register still shows an agent after stock return');
@@ -355,7 +376,7 @@ try {
   assert.match(reportText, /Global container stock/i);
   assert.match(reportText, /Stock & availability by continent/i);
   assert.match(reportText, /Stock & availability by branch/i);
-  const globalStock = await (await fetch(`${base}/api/containers/global-stock`)).json();
+  const globalStock = await (await apiFetch(`/api/containers/global-stock`)).json();
   assert.ok(globalStock.totals.containers >= 2, 'global stock total missing containers');
   assert.ok(globalStock.totals.available >= 1, 'global stock available count missing');
   assert.ok(globalStock.totals.in_owner_stock >= 1, 'global stock owner-stock count missing');
@@ -368,14 +389,14 @@ try {
   assert.ok(gsAe && gsAe.country_name === 'United Arab Emirates' && gsAe.region_name === 'Middle East', 'global stock missing AE country roll-up');
   const gsJea = globalStock.by_branch.find((b) => b.office_code === 'JEA');
   assert.ok(gsJea && gsJea.country_code === 'AE' && gsJea.containers >= 1, 'global stock missing JEA branch roll-up');
-  const gsFiltered = await (await fetch(`${base}/api/containers/global-stock?country_code=NL`)).json();
+  const gsFiltered = await (await apiFetch(`/api/containers/global-stock?country_code=NL`)).json();
   assert.ok(gsFiltered.by_country.every((c) => c.country_code === 'NL'), 'global stock country filter not applied');
   await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').toLowerCase().includes('global container stock'), null, { timeout: 10000 });
   await page.locator('#globalStockCard').screenshot({ path: path.join(ROOT, 'preview/container-global-stock.png') });
   log('global container stock: availability rolled up by branch, country, region and continent');
 
   // ---------------------------------------------------------------- booking projection & sourcing decision
-  const projJobRes = await fetch(`${base}/api/bookings/freight`, {
+  const projJobRes = await apiFetch(`/api/bookings/freight`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       mode: 'SEA', direction: 'EXPORT', service_type: 'OCEAN_FCL', customer_id: 1, office_id: 4,
@@ -388,7 +409,7 @@ try {
   const projJob = await projJobRes.json();
   assert.equal(projJobRes.status, 200, `planned FCL job for projection failed: ${JSON.stringify(projJob)}`);
   const projUrl = (hold) => `${base}/api/containers/booking-projection?from_date=2026-02-01&to_date=2026-02-28&holding_days=${hold}`;
-  const proj10 = await (await fetch(projUrl(10))).json();
+  const proj10 = await (await apiFetch(projUrl(10))).json();
   assert.ok(proj10.summary.demand >= 1, `booking projection missing open demand: ${JSON.stringify(proj10.summary)}`);
   assert.ok(proj10.summary.available_now >= 2, 'booking projection missing available stock');
   assert.ok(proj10.summary.surplus >= 2, 'booking projection missing surplus');
@@ -404,11 +425,11 @@ try {
   assert.equal(rec10.recommended, 'RENT', 'short 10-day need should recommend rent');
   assert.equal(rec10.options.length, 4, 'sourcing options must list purchase, lease, rent and one-way');
   assert.ok(rec10.options.some((o) => o.mode === 'PURCHASE') && rec10.options.some((o) => o.mode === 'LEASE') && rec10.options.some((o) => o.mode === 'ONE_WAY'));
-  const proj13 = await (await fetch(projUrl(13))).json();
+  const proj13 = await (await apiFetch(projUrl(13))).json();
   assert.equal(sinRec(proj13).recommended, 'ONE_WAY', '13-day one-way lane need should recommend one-way lease');
-  const proj60 = await (await fetch(projUrl(60))).json();
+  const proj60 = await (await apiFetch(projUrl(60))).json();
   assert.equal(sinRec(proj60).recommended, 'LEASE', '60-day need should recommend lease');
-  const proj200 = await (await fetch(projUrl(200))).json();
+  const proj200 = await (await apiFetch(projUrl(200))).json();
   assert.equal(sinRec(proj200).recommended, 'PURCHASE', '200-day need should recommend purchase');
   await page.locator('.projRun').click();
   await page.locator('#modal:not(.hidden)').waitFor();
@@ -422,9 +443,9 @@ try {
   }, null, { timeout: 10000 });
   await page.locator('#bookingProjectionCard').screenshot({ path: path.join(ROOT, 'preview/container-projection.png') });
   log('booking projection: demand vs available stock, surplus/shortfall and purchase/lease/rent/one-way decision');
-  const agentStock = await (await fetch(`${base}/api/containers/agent-stock`)).json();
+  const agentStock = await (await apiFetch(`/api/containers/agent-stock`)).json();
   assert.ok(!agentStock.agents.find((a) => a.agent_code === 'AG-DUBAI'), 'returned container still counted as agent stock');
-  const movementStatus = await (await fetch(`${base}/api/containers/movement-status`)).json();
+  const movementStatus = await (await apiFetch(`/api/containers/movement-status`)).json();
   const moved = movementStatus.containers.find((c) => c.container_no === `SMCU${stamp}`);
   assert.ok(moved?.owner_stock_since, 'movement status missing owner-stock date');
   assert.equal(moved?.owner_partner_code, 'VEN-EMIR', 'movement status missing owner');
@@ -439,7 +460,7 @@ try {
   await page.locator('[data-cntrtab="branches"]').click();
   const branchText = await page.locator('#view-containers').innerText();
   assert.match(branchText, /Branch summary|Movements in|Tasks open/i);
-  const branches = await (await fetch(`${base}/api/containers/branch-summary`)).json();
+  const branches = await (await apiFetch(`/api/containers/branch-summary`)).json();
   assert.ok(branches.branches.find((b) => b.code === 'JEA')?.containers >= 1, 'JEA branch container count missing');
   assert.ok(branches.branches.find((b) => b.code === 'JEA')?.tasks_done >= 1, 'JEA completed task missing');
   assert.ok(branches.branches.find((b) => b.code === 'HQ')?.movements_out >= 1, 'HQ movement-out count missing');
@@ -491,7 +512,7 @@ try {
   assert.match(applyResult, /"bill_to"\s*:\s*"BOTH"/);
   assert.match(applyResult, /"customer_charge"[\s\S]*?"layer"\s*:\s*"SELL"/);
   const appliedNo = (applyResult.match(/"applied_no"\s*:\s*"([^"]+)"/) || [])[1];
-  const detApps = await (await fetch(`${base}/api/containers/det-applications`)).json();
+  const detApps = await (await apiFetch(`/api/containers/det-applications`)).json();
   const applied = detApps.applications.find((a) => a.applied_no === appliedNo);
   assert.ok(applied, 'applied tariff register missing posted application');
   assert.equal(Number(applied.chargeable_days), 3, 'applied tariff wrong chargeable days');
@@ -500,7 +521,7 @@ try {
   assert.equal(applied.customer_charge_code, 'DET');
   assert.equal(applied.customer_charge_status, 'WIP');
   assert.equal(Number(applied.customer_charge_amount), 180, 'customer DEM/DET charge amount wrong');
-  const jobAfterApply = await (await fetch(`${base}/api/shipments/${sid}`)).json();
+  const jobAfterApply = await (await apiFetch(`/api/shipments/${sid}`)).json();
   const customerSell = jobAfterApply.charges.find((c) => c.id === applied.customer_charge_id);
   assert.ok(customerSell && customerSell.layer === 'SELL' && customerSell.status === 'WIP', 'customer DEM/DET SELL charge not on the Job ID');
   await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').includes('DTA-'), null, { timeout: 10000 });
@@ -514,10 +535,10 @@ try {
   const detInvoiceResult = await submitForm('invoice customer DEM/DET');
   assert.match(detInvoiceResult, /"voucher_no"\s*:\s*"INV-/);
   assert.match(detInvoiceResult, /"subtotal"\s*:\s*"180/);
-  const detAppsAfterInv = await (await fetch(`${base}/api/containers/det-applications`)).json();
+  const detAppsAfterInv = await (await apiFetch(`/api/containers/det-applications`)).json();
   const appliedAfterInv = detAppsAfterInv.applications.find((a) => a.applied_no === appliedNo);
   assert.equal(appliedAfterInv.customer_charge_status, 'INVOICED', 'customer DEM/DET charge not invoiced');
-  const jobAfterInv = await (await fetch(`${base}/api/shipments/${sid}`)).json();
+  const jobAfterInv = await (await apiFetch(`/api/shipments/${sid}`)).json();
   const openDetSell = jobAfterInv.charges.filter((c) => c.layer === 'SELL' && c.charge_code === 'DET' && c.status === 'WIP');
   assert.ok(!openDetSell.length, 'customer detention invoice left unbilled DET sell charges on the job');
   await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').includes('invoiced'), null, { timeout: 10000 });
@@ -571,7 +592,7 @@ try {
   const agentPostResult = await submitForm('post agent damage to owner');
   assert.match(agentPostResult, /"direction"\s*:\s*"TO_OWNER"/);
   assert.match(agentPostResult, /"agent_code"\s*:\s*"AG-DUBAI"/);
-  const damageSummary = await (await fetch(`${base}/api/containers/damage-summary`)).json();
+  const damageSummary = await (await apiFetch(`/api/containers/damage-summary`)).json();
   const ownerDamage = damageSummary.by_owner.find((o) => o.owner_code === 'OWN-VEN-EMIR');
   assert.ok(ownerDamage?.records >= 2, 'damage summary missing owner records');
   assert.ok(ownerDamage?.revenue_collected_by_owner >= 150, 'damage summary missing owner-collected revenue');
@@ -585,7 +606,7 @@ try {
 
   // ---------------------------------------------------------------- AI copilot NVOCC skills
   const skill = async (text) => {
-    const r = await fetch(`${base}/api/ai/draft`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    const r = await apiFetch(`/api/ai/draft`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
     const body = await r.text();
     assert.equal(r.status, 200, `copilot skill failed for "${text}": ${body}`);
     return JSON.parse(body);
@@ -668,7 +689,7 @@ try {
   await fill({ shipment_id: sid, goods_desc: `Smoke cargo ${stamp}`, cbm: 10, pallets: 2, free_days: 7, received_at: '2026-01-01' });
   await submitForm('WMS receipt');
   const receiptId = await page.evaluate(() => Number(document.querySelector('#view-operations tbody tr:last-child td')?.textContent || 0)).catch(() => 0);
-  const receipts = await (await fetch(`${base}/api/wms/receipts`)).json();
+  const receipts = await (await apiFetch(`/api/wms/receipts`)).json();
   const rid = receipts.receipts[0].id;
   void receiptId;
   await openForm('opStorageQuote');
@@ -753,7 +774,7 @@ try {
   await closeModal();
   log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-movements.png, container-form.png, container-owners.png, container-reports.png, container-det.png and container-damage.png');
 
-  const health = await (await fetch(`${base}/api/health`)).json();
+  const health = await (await apiFetch(`/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);
   console.log('\nOPERATIONS FORMS SMOKE: PASS');
 } catch (e) {

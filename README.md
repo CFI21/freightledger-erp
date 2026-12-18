@@ -19,17 +19,37 @@ Useful environment variables:
 
 - `ERP_DB_DIR` – alternate database directory (relative to `erp/`), e.g. `../../data/pgdb_demo1`
 - `PORT` / `HOST` – listen address (default `3000` / `0.0.0.0`)
-- `X-User` header – act as `admin`, `manager`, `accountant`, `operator` or `rot.manager` (default `admin`)
+- `SESSION_HOURS` – session lifetime in hours (default `12`)
+- `COOKIE_SECURE` – set to `1` to add `Secure` flag to the session cookie (recommended behind HTTPS)
+- `CORS_ORIGIN` – comma-separated allowed origins for cross-origin API calls; empty = same-origin only
+- `LOGIN_MAX_FAILS` – failed attempts before account lockout (default `5`)
+- `LOGIN_LOCK_MINUTES` – lockout duration in minutes (default `15`)
+
+## Sign in
+
+The first time you start the server, seeded demo users have initial passwords that must be changed on sign-in:
+
+| User ID | Initial password | Role |
+|---|---|---|
+| `admin` | `Admin@2026!` | ADMIN |
+| `manager` | `Manager@2026!` | MANAGER |
+| `accountant` | `Accountant@2026!` | ACCOUNTANT |
+| `operator` | `Operator@2026!` | OPERATOR |
+| `rot.manager` | `RotManager@2026!` | MANAGER (Rotterdam) |
+
+After login the server returns a Bearer token and sets an `HttpOnly; SameSite=Strict` cookie. Subsequent API calls must include the cookie or `Authorization: Bearer <token>`. `/api/health` is public and returns minimal data when anonymous.
 
 ## What is implemented
 
 ### Step 1 — Unified schema + Logistics CoA
+
 - `src/db/schema.sql` — organisations, partners, shipments/charges, WMS, fleet/HR, GL, settlements, event outbox, AI documents, bank reconciliation, audit/governance.
-- `src/db/booking_ext.sql`, `src/db/booking_modes.sql`, `src/db/trade_documents.sql`, `src/db/container_management.sql`, `src/db/container_owner.sql`, `src/db/container_partner_history.sql`, `src/db/demurrage_detention.sql`, `src/db/detention_tariff_apply.sql`, `src/db/container_damage_repair.sql` — additive migrations for job-mode metadata, import/export flow, trade documents, container management, container owners/refunds, partner-change history, DEM/DET slab tariffs + tariff applications, and damage/repair records. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
+- `src/db/booking_ext.sql`, `src/db/booking_modes.sql`, `src/db/trade_documents.sql`, `src/db/container_management.sql`, `src/db/container_owner.sql`, `src/db/container_partner_history.sql`, `src/db/demurrage_detention.sql`, `src/db/detention_tariff_apply.sql`, `src/db/container_damage_repair.sql`, `src/db/det_customer_billing.sql`, `src/db/geo_regions.sql`, `src/db/container_journey.sql`, `src/db/auth_sessions.sql` — additive migrations for job-mode metadata, import/export flow, trade documents, container management, container owners/refunds, partner-change history, DEM/DET slab tariffs + tariff applications, damage/repair records, customer DEM/DET billing, geography, container journey and production auth/RBAC. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
 - `NUMERIC(18,4)` money and `NUMERIC(18,8)` FX; deferred DB constraint triggers enforce balanced vouchers in voucher, transaction and base currency.
 - `src/db/coa_seed.sql` — 54 accounts across Assets / Liabilities / Revenue / COGS / expenses, charge-code → revenue/cost account mapping, free-time slabs.
 
 ### Step 2 — Core engines
+
 - `src/core/dec.mjs` — exact BigInt decimal arithmetic (no floating-point money).
 - `src/core/gl.mjs` — draft/submit/approve/post/reverse, maker-checker, period locks, approval matrix, audit log. Posted vouchers are immutable; corrections are mirror reversals.
 - `src/core/credit.mjs` — credit gate over Open AR + Unbilled WIP + new exposure with manager override.
@@ -38,15 +58,17 @@ Useful environment variables:
 - `src/services/interoffice.mjs` — inter-office charges/settlements, dual-role sub-agent SOA, profit share, one-voucher netting.
 
 ### Step 3 — AI layer
+
 - `src/services/ai_extract.mjs` — PDF/XLSX/TXT document text extraction, field/line-item mapping with confidence, natural-language command parser.
 - `src/services/copilot.mjs` — NL command → reviewed draft voucher → `VENDOR_BILL` event, plus NVOCC skills: container status, detention/demurrage tariff preview & apply, agent stock, owner containers, owner statement, job house bill (HBL) and damage/repair register.
 - `src/services/ops.mjs` — fuzzy bank-statement reconciliation (CSV/MT940), fee proposals, anomaly guardrails.
 
 ### Step 4 — Application
+
 - `src/server.mjs` — Fastify routes covering masters, freight bookings, quotes, shipments, events, GL, settlements, inter-office, WMS, fleet, payroll, reports, AI, bank import and dashboard.
 - `web/` — keyboard-first split-screen console:
   - **Operations Forms** — one unified **Create Job** form with a job-mode selector (SEA, AIR, LOGISTICS, WM, CUSTOMS) and import/export flow, plus Logistics (milestones, container stuffing/destuffing, BL/AWB references, trade documents), quotes, WMS, fleet/HR, JV/FX/period control, inter-office and sub-agent forms. Every button calls the same transactional API as the rest of the ERP.
-  - **Dashboard** — TB/BS/P&L invariants, AR aging, anomalies, shipment margins.
+  - **Dashboard** — TB/BS/P\&L invariants, AR aging, anomalies, shipment margins.
   - **Shipment sheet** — Estimated / Accrued / Actual / live margin, charge grid with an inline **+ Charge** form (charge code with description, layer, description, qty, unit rate, auto-computed amount, currency, vendor), linked **Containers** tab, timeline, invoice & milestone actions.
   - **AI voucher entry** — document viewer beside the confidence-scored extraction grid.
   - **Settlement matrix** — open AR/AP, deductions, advance application, preview/post.
@@ -68,6 +90,7 @@ Useful environment variables:
 
 - `POST /api/logistics/trade-documents` — issue a customs declaration, packing list, manifest or delivery order. Document numbers auto-generate if left blank. An optional fee posts a billable SELL charge (`CLR` for declarations, `DOC` for the others) to the same Job ID; a `CLEARED` declaration also records the customs-cleared milestone.
 - `GET /api/logistics/trade-documents` — the document register.
+
 
 ### Container management
 
@@ -122,17 +145,28 @@ Dedicated view (`9`) with nine tabs: Containers, Movements, Depots, Agent tasks,
 
 ## Reports
 
-Trial Balance, P&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Aging, Sub-Agent SOA, Inter-Office Reconciliation, Tax/VAT register and HQ Consolidation. All filterable by office, shipment, currency and date.
+Trial Balance, P\&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Aging, Sub-Agent SOA, Inter-Office Reconciliation, Tax/VAT register and HQ Consolidation. All filterable by office, shipment, currency and date.
 
 ## Tests
 
 ```bash
-npm test           # 16 ledger/API/browser acceptance checks
-npm run smoke:ops  # browser smoke test of every form, trade documents, container management, owner refunds, DEM/DET tariffs, damage/repair, copilot skills and reports
+npm test           # 17 ledger/API/browser acceptance checks (incl. authentication & RBAC)
+npm run smoke:ops  # browser smoke test of login + forced password change, every form, trade documents, container management, owner refunds, DEM/DET tariffs, damage/repair, copilot skills and reports
 ```
 
-Runs 16 acceptance checks on an in-memory PostgreSQL: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, bank reconciliation, AI extraction/NL parsing, plus a Playwright E2E smoke test of the UI.
+Runs 17 acceptance checks on an in-memory PostgreSQL plus the live server: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, bank reconciliation, AI extraction/NL parsing, NVOCC container/DEM-DET/damage skills, **authentication & RBAC** (no anonymous access, `X-User` ignored, scrypt passwords, session revocation, lockout after 5 failed attempts, login audit log, operator cannot manage users or see the user directory), and a Playwright E2E smoke test of the UI (login, forced first-login password change, navigation).
 
 ## Demo data
 
 `npm run seed` loads HQ + Jebel Ali + Rotterdam + Singapore, dual-role sub-agents, FX rates, 7 shipments, posted accruals/invoices/settlements, WMS slab billing, fleet/payroll, FX revaluation, bank reconciliation and anomaly examples. Seed is idempotent: it skips a database that already has offices.
+
+The seeded users are listed under **[Sign in](#sign-in)**. Every demo account starts with `must_change_password = TRUE`, so the first sign-in opens a modal that forces a new password (min 10 chars, mixed case, a digit and a symbol) before the console is usable. The server log prints `[security] N user(s) still use a demo password` while any demo password remains in use.
+
+## Authentication & user management
+
+- **Login** (`POST /api/auth/login`) with user ID + password. Passwords are stored as scrypt hashes (N=16384, r=8, p=1) with per-user salts and compared timing-safely. Five wrong attempts lock the account for 15 minutes (`423`); the IP + username pair is also throttled (`429`). Every attempt is written to `auth_login_log` (username, success, IP, user agent).
+- **Sessions** are opaque 256-bit tokens kept server-side only as SHA-256 hashes in `auth_sessions` with an expiry (`SESSION_HOURS`, default 12 h). Logout revokes the session; changing a password, resetting one or deactivating a user revokes that user's sessions.
+- **Roles / rights** — `ADMIN`, `MANAGER`, `ACCOUNTANT`, `OPERATOR`, `VIEWER`. Every `/api` route is mapped to a permission in `permissionFor()` (`src/core/security.mjs`): read for all signed-in roles, write for ADMIN/MANAGER/ACCOUNTANT/OPERATOR, approve for ADMIN/MANAGER, GL posting for ADMIN/MANAGER/ACCOUNTANT, master data for ADMIN/MANAGER/ACCOUNTANT, user management for ADMIN only. `ADMIN` implicitly holds every permission.
+- **Security headers** on every response: CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store`. Cross-origin state-changing requests are rejected (CSRF) unless the origin is whitelisted via `CORS_ORIGIN`; the session cookie is `HttpOnly; SameSite=Strict` (add `Secure` with `COOKIE_SECURE=1` behind HTTPS). Anonymous `/api/health` returns only `{ ok, time }`.
+- **User management UI** — the Governance view (`7`) has a **Users & roles** card (ADMIN only): create a user (user ID, full name, role, office, initial password), edit role / office / full name / active flag, reset a password, list active sessions and revoke any session. Every signed-in user can **Change my password** there.
+- **API**: `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password`, `GET /api/auth/sessions`, `POST /api/auth/sessions/:id/revoke`, `GET/POST /api/auth/users`, `POST /api/auth/users/:id`, `GET /api/auth/login-log`.

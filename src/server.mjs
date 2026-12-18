@@ -10,6 +10,10 @@ import { fileURLToPath } from 'node:url';
 
 import { openDb, DATA_DIR } from './db/pool.mjs';
 import { Db, fail } from './core/db.mjs';
+import {
+  ensureSeedCredentials, defaultCredentialCount, checkLogin, login, sessionUser, revokeSession, revokeUserSessions,
+  changePassword, listSessions, permissionFor, can, isApprover, scryptHash, hashToken,
+} from './core/security.mjs';
 import { checkCredit } from './core/credit.mjs';
 import { getUser as lookupUser, getShipment } from './core/masters.mjs';
 import {
@@ -80,33 +84,192 @@ try {
   console.warn('[containers] backfill skipped:', e.message);
 }
 
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'warn' }, bodyLimit: 30 * 1024 * 1024 });
-await app.register(cors, { origin: true, exposedHeaders: ['X-Request-Id'] });
+// Production credentials: hash the demo passwords for seeded users that have no hash yet (never overwrites).
+try {
+  await db.tx(async (tx) => { await ensureSeedCredentials(tx); });
+  const n = await db.tx(async (tx) => defaultCredentialCount(tx));
+  if (n) console.warn(`[security] ${n} user(s) still use a demo password (must change on next login)`);
+} catch (e) {
+  console.warn('[security] credential init skipped:', e.message);
+}
+
+const app = Fastify({ logger: { level: process.env.LOG_LEVEL || 'warn' }, bodyLimit: 30 * 1024 * 1024, trustProxy: true });
+
+// Production security defaults: same-origin CORS (override with CORS_ORIGIN), security headers, no X-Powered-By.
+const CORS_ORIGIN = (process.env.CORS_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean);
+await app.register(cors, {
+  origin: CORS_ORIGIN.length ? CORS_ORIGIN : (origin, cb) => cb(null, !origin || origin === `http://${HOST}:${PORT}` || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)),
+  credentials: true,
+  exposedHeaders: ['X-Request-Id'],
+});
+app.addHook('onSend', async (req, reply, payload) => {
+  reply.header('X-Content-Type-Options', 'nosniff');
+  reply.header('X-Frame-Options', 'DENY');
+  reply.header('Referrer-Policy', 'same-origin');
+  reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
+  reply.header('Cache-Control', 'no-store');
+  return payload;
+});
 
 const num = (v, d = null) => (v === undefined || v === null || v === '' ? d : Number(v));
-const userRef = (req) => req.headers['x-user'] || req.headers['x-user-id'] || 'admin';
-
-async function resolveUser(tx, req) {
-  const ref = userRef(req);
-  const u = await lookupUser(tx, ref);
-  if (u) return u;
-  return { id: null, username: String(ref), role: 'VIEWER', full_name: String(ref) };
-}
 const clean = (o) => Object.fromEntries(Object.entries(o || {}).filter(([, v]) => v !== undefined));
 
-/** Register a transactional JSON route. */
-function api(method, url, handler) {
+// ---- Authentication: hashed session token in an httpOnly cookie or Authorization: Bearer.
+const COOKIE_NAME = 'fl_session';
+const parseCookies = (h) => Object.fromEntries(String(h || '').split(';').map((p) => p.trim()).filter(Boolean).map((p) => { const i = p.indexOf('='); return i < 0 ? [p, ''] : [p.slice(0, i), decodeURIComponent(p.slice(i + 1))]; }));
+function sessionToken(req) {
+  const auth = String(req.headers.authorization || '');
+  if (auth.toLowerCase().startsWith('bearer ')) return auth.slice(7).trim();
+  return parseCookies(req.headers.cookie)[COOKIE_NAME] || null;
+}
+function setSessionCookie(reply, token) {
+  reply.header('Set-Cookie', `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Number(process.env.SESSION_HOURS || 12) * 3600}${process.env.COOKIE_SECURE === '1' ? '; Secure' : ''}`);
+}
+function clearSessionCookie(reply) {
+  reply.header('Set-Cookie', `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);
+}
+async function resolveUser(tx, req) {
+  const token = sessionToken(req);
+  if (token) {
+    const u = await sessionUser(tx, token);
+    if (u) return u;
+  }
+  return null;
+}
+
+// ---- Simple in-memory rate limiter for login attempts (per IP+username) and AI/copilot calls.
+const loginAttempts = new Map();
+function loginThrottled(ip, username) {
+  const key = `${ip}:${String(username || '').toLowerCase()}`;
+  const now = Date.now();
+  const rec = loginAttempts.get(key) || { count: 0, at: now };
+  if (now - rec.at > 15 * 60 * 1000) { rec.count = 0; rec.at = now; }
+  return { key, rec, blocked: rec.count >= 10 };
+}
+function loginFailed(key, rec) { loginAttempts.set(key, { count: rec.count + 1, at: rec.at }); }
+
+// ---- Public routes (no session needed). Everything else requires a valid session.
+const PUBLIC_ROUTES = new Set(['GET /api/health', 'POST /api/auth/login', 'POST /api/auth/logout', 'GET /api/auth/me']);
+const isPublic = (method, path) => PUBLIC_ROUTES.has(`${method} ${path}`);
+
+/** Register a transactional JSON route. Every route is authenticated + permission-checked before it runs. */
+function api(method, url, handler, opts = {}) {
+  const publicRoute = opts.public === true || isPublic(method, url);
   app.route({
     method, url,
-    handler: async (req) => db.tx(async (tx) => {
-      const user = await resolveUser(tx, req);
-      return handler(tx, req.body || {}, { ...(req.query || {}), ...(req.params || {}) }, user, req);
-    }),
+    handler: async (req, reply) => {
+      return db.tx(async (tx) => {
+        const user = await resolveUser(tx, req);
+        if (!publicRoute) {
+          if (!user) fail(401, 'AUTH_REQUIRED: sign in to access this resource');
+          const perm = permissionFor(method, url);
+          const allowed = perm === 'self' ? true : can(user.role, perm);
+          if (!allowed) fail(403, `FORBIDDEN: role ${user.role} cannot ${method} ${url}`);
+        }
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        return handler(tx, body, { ...(req.query || {}), ...(req.params || {}) }, user, req, reply);
+      });
+    },
   });
 }
 const GET = (u, h) => api('GET', u, h);
 const POST = (u, h) => api('POST', u, h);
 
+// ---------------------------------------------------------------- AUTH & USER MANAGEMENT
+// The /api/auth/login route is registered explicitly so the generic api() wrapper does not shadow it.
+app.post('/api/auth/login', async (req, reply) => {
+  const ip = req.ip || 'unknown';
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const throttle = loginThrottled(ip, body.username);
+  if (throttle.blocked) return reply.code(429).send({ error: { message: 'Too many login attempts. Try again later.', status: 429 } });
+  const ua = String(req.headers['user-agent'] || '').slice(0, 300);
+  let r;
+  try {
+    r = await db.tx(async (tx) => {
+      const out = await checkLogin(tx, body.username, body.password);
+      if (!out.ok) {
+        // Commit the failure counter / lockout and the audit row (do NOT throw inside the tx).
+        loginFailed(throttle.key, throttle.rec);
+        await tx.run(`INSERT INTO auth_login_log(username, success, ip, user_agent) VALUES ($1,FALSE,$2,$3)`, [String(body.username || '').slice(0, 100), ip, ua]);
+        return out;
+      }
+      await tx.run(`INSERT INTO auth_login_log(username, user_id, success, ip, user_agent) VALUES ($1,$2,TRUE,$3,$4)`, [String(body.username || '').slice(0, 100), out.user.id, ip, ua]);
+      return out;
+    });
+  } catch (e) {
+    const status = Number(e.status || e.statusCode || 500);
+    if (status >= 500) req.log.error(e);
+    return reply.code(status).send({ error: { message: e.message || 'Login failed', status } });
+  }
+  if (!r.ok) return reply.code(r.status).send({ error: { message: r.message, status: r.status } });
+  setSessionCookie(reply, r.token);
+  return { token: r.token, expires_at: r.expires_at, user: r.user };
+});
+POST('/api/auth/logout', async (tx, b, q, user, req, reply) => {
+  const token = sessionToken(req);
+  await revokeSession(tx, token);
+  clearSessionCookie(reply);
+  return { ok: true };
+});
+GET('/api/auth/me', async (tx, b, q, user) => ({ user: user ? { id: user.id, username: user.username, full_name: user.full_name, role: user.role, office_id: user.office_id, must_change_password: !!user.must_change_password } : null }), { public: true });
+POST('/api/auth/change-password', async (tx, b, q, user) => changePassword(tx, user.id, b.current_password, b.new_password));
+GET('/api/auth/sessions', async (tx, b, q, user) => ({ sessions: await listSessions(tx, user) }));
+POST('/api/auth/sessions/:id/revoke', async (tx, b, q, user) => {
+  const s = await tx.one(`SELECT * FROM auth_sessions WHERE id=$1`, [num(q.id)]);
+  if (!s) fail(404, 'session not found');
+  if (s.user_id !== user.id && !can(user.role, 'users.manage')) fail(403, 'FORBIDDEN: cannot revoke another user session');
+  await tx.run(`UPDATE auth_sessions SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL`, [s.id]);
+  return { id: s.id, revoked: true };
+});
+GET('/api/auth/users', async (tx) => ({
+  users: await tx.q(`SELECT u.id, u.username, u.full_name, u.role, u.office_id, o.code AS office_code, u.active, u.must_change_password, u.last_login_at, u.failed_login_count, u.locked_until
+                       FROM users u LEFT JOIN offices o ON o.id=u.office_id ORDER BY u.id`),
+}));
+POST('/api/auth/users', async (tx, b, q, user) => {
+  const username = String(b.username || '').trim().toLowerCase();
+  if (!/^[a-z0-9._-]{3,40}$/.test(username)) fail(422, 'username must be 3-40 chars: letters, digits, dot, dash, underscore');
+  if (!['ADMIN', 'MANAGER', 'ACCOUNTANT', 'OPERATOR', 'VIEWER'].includes(b.role)) fail(422, 'invalid role');
+  if (String(b.password || '').length < 10 || !/[A-Za-z]/.test(b.password) || !/\d/.test(b.password)) fail(422, 'password must be at least 10 characters with letters and digits');
+  if (await tx.one(`SELECT id FROM users WHERE username=$1`, [username])) fail(409, `username ${username} already exists`);
+  const u = await tx.one(
+    `INSERT INTO users(username, full_name, role, office_id, active, password_hash, must_change_password) VALUES ($1,$2,$3,$4,TRUE,$5,TRUE) RETURNING id, username, full_name, role, office_id, active, must_change_password`,
+    [username, String(b.full_name || username), b.role, num(b.office_id), scryptHash(b.password)]
+  );
+  return u;
+});
+POST('/api/auth/users/:id', async (tx, b, q, user) => {
+  const id = num(q.id);
+  const u = await tx.one(`SELECT * FROM users WHERE id=$1`, [id]);
+  if (!u) fail(404, 'user not found');
+  if (u.id === user.id && b.active === false) fail(422, 'cannot deactivate your own account');
+  if (b.role && !['ADMIN', 'MANAGER', 'ACCOUNTANT', 'OPERATOR', 'VIEWER'].includes(b.role)) fail(422, 'invalid role');
+  if (b.role === undefined && b.active === undefined && b.full_name === undefined && b.office_id === undefined && b.reset_password === undefined) fail(422, 'nothing to update');
+  const newRole = b.role || u.role;
+  const newActive = b.active === undefined ? u.active : !!b.active;
+  const newName = b.full_name || u.full_name;
+  const newOffice = b.office_id === undefined ? u.office_id : (b.office_id === '' || b.office_id === null ? null : num(b.office_id));
+  await tx.run(`UPDATE users SET role=$2, active=$3, full_name=$4, office_id=$5 WHERE id=$1`, [u.id, newRole, newActive, newName, newOffice]);
+  if (b.reset_password !== undefined) {
+    const pw = String(b.reset_password || '');
+    if (pw.length < 10 || !/[A-Za-z]/.test(pw) || !/\d/.test(pw)) fail(422, 'new password must be at least 10 characters with letters and digits');
+    await tx.run(`UPDATE users SET password_hash=$2, must_change_password=TRUE, failed_login_count=0, locked_until=NULL WHERE id=$1`, [u.id, scryptHash(pw)]);
+    await revokeUserSessions(tx, u.id);
+  }
+  if (newActive === false) await revokeUserSessions(tx, u.id);
+  return await tx.one(`SELECT id, username, full_name, role, office_id, active, must_change_password FROM users WHERE id=$1`, [u.id]);
+});
+GET('/api/auth/login-log', async (tx) => ({ entries: await tx.q(`SELECT * FROM auth_login_log ORDER BY id DESC LIMIT 100`) }));
+
+app.addHook('preHandler', async (req, reply) => {
+  if (!req.url.startsWith('/api/')) return;
+  if (req.method === 'POST' && (req.headers.origin || req.headers['sec-fetch-site'])) {
+    const origin = req.headers.origin || '';
+    const sameOrigin = !origin || origin === `${req.protocol}://${req.headers.host}` || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+    if (!sameOrigin && !CORS_ORIGIN.includes(origin)) return reply.code(403).send({ error: { message: 'CSRF: cross-origin request blocked', status: 403 } });
+    if (req.headers['sec-fetch-site'] === 'cross-site') return reply.code(403).send({ error: { message: 'CSRF: cross-site request blocked', status: 403 } });
+  }
+});
 app.setErrorHandler((e, req, reply) => {
   const status = Number(e.status || e.statusCode || 500);
   if (status >= 500) req.log.error(e);
@@ -116,7 +279,7 @@ app.setErrorHandler((e, req, reply) => {
 });
 
 // ---------------------------------------------------------------- HEALTH / META
-GET('/api/health', async (tx) => ({
+api('GET', '/api/health', async (tx, b, q, user) => user ? ({
   ok: true,
   database: DB_DIR,
   time: new Date().toISOString(),
@@ -127,11 +290,12 @@ GET('/api/health', async (tx) => ({
     posted: await tx.val(`SELECT COUNT(*)::int FROM journal_vouchers WHERE status='POSTED'`),
     open_items: await tx.val(`SELECT COUNT(*)::int FROM open_items WHERE status <> 'CLOSED'`),
   },
-}));
+}) : ({ ok: true, time: new Date().toISOString() }), { public: true });
 
-GET('/api/meta', async (tx) => ({
+GET('/api/meta', async (tx, b, q, user) => ({
   offices: await tx.q('SELECT * FROM offices ORDER BY id'),
-  users: await tx.q('SELECT id, username, full_name, role, office_id FROM users ORDER BY id'),
+  // The user directory is admin-only (/api/auth/users); everyone else gets the list without other accounts.
+  users: can(user?.role, 'users.manage') ? await tx.q('SELECT id, username, full_name, role, office_id FROM users WHERE active=TRUE ORDER BY id') : (user ? [{ id: user.id, username: user.username, full_name: user.full_name, role: user.role, office_id: user.office_id }] : []),
   partners: await tx.q('SELECT * FROM partners ORDER BY code'),
   chart_of_accounts: await tx.q('SELECT * FROM chart_of_accounts ORDER BY account_code'),
   charge_codes: await tx.q('SELECT * FROM charge_codes ORDER BY code'),
@@ -431,10 +595,12 @@ async function receiveFile(req) {
   });
 }
 app.post('/api/ai/extract', async (req, reply) => {
-  const file = await receiveFile(req);
-  if (!file) return reply.code(400).send({ error: { message: 'Upload a file in the "file" field', status: 400 } });
   return db.tx(async (tx) => {
     const user = await resolveUser(tx, req);
+    if (!user) fail(401, 'AUTH_REQUIRED: sign in to access this resource');
+    if (!can(user.role, 'write')) fail(403, `FORBIDDEN: role ${user.role} cannot upload documents`);
+    const file = await receiveFile(req);
+    if (!file) return reply.code(400).send({ error: { message: 'Upload a file in the "file" field', status: 400 } });
     const docType = String(req.raw.body?.doc_type || req.body?.doc_type || 'VENDOR_BILL');
     const text = await extractText(file.buffer, file.originalname, file.mimetype);
     const extracted = await extractVendorBill(tx, text, docType);

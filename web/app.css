@@ -124,3 +124,15 @@ input[type=checkbox] { accent-color:var(--brand-2); }
 @keyframes spin { to { transform:rotate(360deg); } }
 @media (max-width:1000px) { .grid.split,.grid.two { grid-template-columns:1fr; } .top-actions .filter:nth-child(2) { display:none; } }
 @media print { .topbar,.sidebar,.actions { display:none; } .shell { display:block; } }
+
+/* ---- Auth & user management */
+.who { font-size:12px; color:var(--ink); font-weight:600; white-space:nowrap; }
+.who small { color:var(--muted); font-weight:400; margin-left:4px; }
+.login { position:fixed; inset:0; z-index:200; background:linear-gradient(135deg,#e8f0f4,#f4f6f9 55%,#e4f0ee); display:grid; place-items:center; }
+.login-box { width:min(400px,92vw); padding:26px; display:flex; flex-direction:column; gap:10px; }
+.login-box .field { display:flex; flex-direction:column; gap:4px; font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; }
+.login-box .field input { height:38px; border:1px solid var(--line); border-radius:8px; padding:0 10px; font-size:14px; color:var(--ink); text-transform:none; letter-spacing:0; }
+.login-error { font-size:12px; color:var(--danger); background:#fdecec; border:1px solid #f3c1c1; border-radius:8px; padding:8px 10px; }
+.pwd-warn { background:#fff7e6; border:1px solid #f1d28a; color:#7a5200; border-radius:10px; padding:10px 14px; font-size:12px; display:flex; align-items:center; gap:10px; justify-content:space-between; }
+
+body.pre-auth .topbar, body.pre-auth .shell { display:none; }

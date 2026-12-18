@@ -18,7 +18,7 @@ cd erp
 npm install
 npm run seed          # seed default DB (data/pgdb_working); idempotent, skips if offices exist
 npm start             # http://localhost:3000 (default DB data/pgdb_working)
-npm test              # 16 acceptance checks (in-memory DB + Playwright E2E on a random port)
+npm test              # 17 acceptance checks (in-memory DB + Playwright E2E on a random port)
 npm run smoke:ops     # browser smoke of every Operations / Container Management form (fresh DB)
 ```
 
@@ -29,7 +29,11 @@ Environment variables:
 | `ERP_DB_DIR` | Database directory (relative to `erp/`), e.g. `../../data/pgdb_demo1` |
 | `PORT` / `HOST` | Listen address (default `3000` / `0.0.0.0`) |
 | `LOG_LEVEL` | Fastify log level (`silent` in tests) |
-| `X-User` header | Act as `admin`, `manager`, `accountant`, `operator` or `rot.manager` (default `admin`) |
+| `SESSION_HOURS` | Session lifetime in hours (default `12`) |
+| `COOKIE_SECURE` | Set to `1` to add `Secure` flag to the session cookie (recommended behind HTTPS) |
+| `CORS_ORIGIN` | Comma-separated allowed origins for cross-origin API calls; empty = same-origin only |
+| `LOGIN_MAX_FAILS` | Failed attempts before account lockout (default `5`) |
+| `LOGIN_LOCK_MINUTES` | Lockout duration in minutes (default `15`) |
 
 **Never delete or overwrite anything under `erp/data/*`.** The working database `data/pgdb_working` is the user's live demo data. For experiments use a new directory name (`ERP_DB_DIR=../../data/pgdb_tmp_<name>`) or the in-memory DB used by tests.
 
@@ -45,6 +49,7 @@ erp/
       dec.mjs                  Exact BigInt decimal money: dec(), fmt(), rate(), fmtRate(), mulRate(), divRate(), sum(), today()
       gl.mjs                   Voucher lifecycle: draft/submit/approve/post/reverse, approval matrix, period locks, audit
       credit.mjs               Credit gate: open AR + unbilled WIP + new exposure, manager override
+      security.mjs             Production auth/RBAC: scrypt hashes, hashed opaque session tokens, lockout, permission map
       masters.mjs              getOffice/getPartner/getShipment/getUser, idempotent()
     services/
       ops.mjs                  Quotes, shipments, charges, bookings (createBooking, createFreightBooking), milestones,
@@ -68,6 +73,8 @@ erp/
       logic.sql / logic_margin.sql / logic_views.sql   Triggers, margin guard, views
       pool.mjs                 openDb/openMemoryDb; SCHEMA_FILES + MIGRATION_FILES
       <migration>.sql          Additive migrations (see section 5)
+    auth/
+      auth_sessions.sql        Users password fields, auth_sessions, auth_login_log
   web/
     index.html, app.js, app.css  Keyboard-first SPA (state, refresh(), formModal(), opCard(), resultModal())
   test/
@@ -84,7 +91,7 @@ erp/
 3. **Double-entry** — posted vouchers are immutable; corrections are mirror reversals. DB triggers enforce balanced vouchers and period locks. All GL changes go through `core/gl.mjs`.
 4. **Margin guard** — trigger `trg_shipment_charge_margin` (`logic_margin.sql`) rejects at COMMIT when ESTIMATED `COST` exceeds ESTIMATED `SELL` (base USD) on a job. Posting a large owner cost (e.g. demurrage) to a job needs enough estimated sell on that job.
 5. **Charges need a mapped account** — `addShipmentCharge` rejects charge codes without a revenue/cost account. `DEM`/`DET` cost account is `5110`; `REP` (damage/repair) was added in `container_damage_repair.sql`.
-6. **Every API route is one transaction** — `api()` in `server.mjs` runs the handler inside `db.tx()`, resolves the user from `X-User`, and maps `fail(status, msg, extra)` to JSON errors.
+6. **Every API route is one transaction and permission-checked** — `api()` in `server.mjs` runs the handler inside `db.tx()`, resolves the user from the session token (Bearer or `fl_session` cookie), enforces `permissionFor(method, path)` via `can(role, perm)`, and maps `fail(status, msg, extra)` to JSON errors. There is no `X-User` header bypass in production; the old header is ignored.
 7. **Additive migrations only** — new tables/columns go in a new `src/db/*.sql` file added to `MIGRATION_FILES` in `src/db/pool.mjs`, written with `IF NOT EXISTS` / `ADD COLUMN IF NOT EXISTS`. Never edit `schema.sql` in a way that changes the schema signature unless a rebuild is intended (it wipes the `app` schema when the signature changes). Never wipe data.
 8. **Owner stock vs agent stock** — `cntr_containers.owner_partner_id` is the lessor, `current_agent_id` the holding agent, `owner_stock_since` is set when returned to owner stock (agent cleared). `v_owner_containers` view exposes `owner_code` / `agent_code` / current status.
 9. **Partner change history** — every movement or stock return that changes OWNER or AGENT writes a `cntr_partner_history` row (from → to, movement id, notes). New flows that change owner/agent must call `recordPartnerChange` (or go through `postMovement` / `returnToOwnerStock`).
@@ -104,7 +111,8 @@ erp/
 9. `container_damage_repair.sql` — `cntr_damage_repairs`, charge code `REP`
 10. `det_customer_billing.sql` — `bill_to`, `customer_id`, `customer_charge_id`, `customer_amount`, `customer_currency` on `cntr_det_applications`
 11. `geo_regions.sql` — `geo_country_map` (country -> region -> continent reference, ~95 countries) for the global stock report
-12. `container_journey.sql` — acquisition origin on `cntr_containers`: `acquisition_type` (`PURCHASE|EXCHANGE|LEASE|ONE_WAY`), `acquisition_date`, `acquired_from_partner_id`, `acquisition_location`, `acquisition_ref`, `acquisition_cost`, `acquisition_currency`, `return_office_id`, `journey_started_at`
+12. `container_journey.sql` — acquisition origin on `cntr_containers`: `acquisition_type` (PURCHASE|EXCHANGE|LEASE|ONE_WAY), `acquisition_date`, `acquired_from_partner_id`, `acquisition_location`, `acquisition_ref`, `acquisition_cost`, `acquisition_currency`, `return_office_id`, `journey_started_at`
+13. `auth_sessions.sql` — adds `users.password_hash`, `must_change_password`, `failed_login_count`, `locked_until`, `last_login_at`; creates `auth_sessions` (hashed session tokens) and `auth_login_log` (audit). Production login replaces the old `X-User` header.
 
 `openDb()` runs `ensureSchema()` (core schema) then all migrations on every start; `openMemoryDb()` runs them for tests.
 
@@ -126,9 +134,15 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - Damage: `/api/containers/damage-repairs`, `/damage-repairs/:id/post`, `/damage-summary`
 - WMS / fleet / payroll / FX / bank / reports / dashboard / anomalies
 - AI: `/api/ai/extract`, `/api/ai/documents`, `/api/ai/draft` (copilot), `/api/ai/confirm`, `/api/ai/parse-command`
+- Auth: `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, `/api/auth/change-password`, `/api/auth/sessions`, `/api/auth/sessions/:id/revoke`, `/api/auth/users`, `/api/auth/login-log`
 
 ## 7. Service conventions
 
+- `POST /api/auth/login` returns `{ token, expires_at, user }` and sets an `HttpOnly; SameSite=Strict` cookie `fl_session`; send the token as `Authorization: Bearer <token>` or rely on the cookie.
+- Permission map (`src/core/security.mjs`): `read` (all roles), `write` (ADMIN/MANAGER/ACCOUNTANT/OPERATOR), `gl.write` (ADMIN/MANAGER/ACCOUNTANT), `approve` (ADMIN/MANAGER), `master` (ADMIN/MANAGER), `users.manage` (ADMIN only), `session.revoke` (ADMIN/MANAGER), `self` (change own password). ADMIN implicitly passes all checks.
+- `GET /api/auth/me` is public so the SPA can detect an existing cookie session; `/api/health` is public and returns minimal data only when anonymous. All other `/api/*` routes require a valid session.
+- User management is on the **Governance** view (`7`): create user, edit role/office/active status, reset password (forces `must_change_password` on next login), view active sessions. Only ADMIN can manage users; MANAGER can view sessions.
+- Failed login attempts are counted per user; after `LOGIN_MAX_FAILS` the account is locked for `LOGIN_LOCK_MINUTES`. IP+username in-memory throttle blocks at 10 attempts / 15 min. Every login (success or failure) is written to `auth_login_log`.
 - Lookup helpers: `getShipment(tx, idOrJobNo)`, `getPartner(tx, idOrCode)`, `getOffice(tx, idOrCode)` throw 404 via `fail`.
 - Optional inputs use `nullIf(v)`, `intOrNull(v)`, `upperOr(v, fallback)`.
 - Charges: `addShipmentCharge(tx, shipmentIdOrJob, { charge_code, layer: 'SELL'|'COST', qty, unit_rate | amount, description, vendor_id, source_type }, user)` defaults `charge_type` to `ESTIMATED`.
@@ -143,18 +157,21 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 ## 8. Frontend conventions (`web/app.js`)
 
 - Single file SPA. Global `state` object holds lists loaded by `refresh()`; call `await refresh()` after mutations.
-- Views switched by `setView(name)`; keyboard shortcuts `1`–`9` (containers = `9`, operations = `8`, shipments = `2`, settlement = `4`).
+- Authentication: `boot()` probes `/api/auth/me`; if no session, the login overlay (`#login-card`) is shown. After `POST /api/auth/login` the server returns a Bearer token and sets an `HttpOnly; SameSite=Strict` cookie; the SPA stores the user in `state.me` and calls `afterLogin()`. If any API call returns 401, `showLogin()` brings the user back to the sign-in screen.
+- `pwdModal(forced)` is used for both voluntary password changes and the forced `must_change_password` flow; forced mode has no Cancel button.
+- Views switched by `setView(name)`; keyboard shortcuts `1`–`9` (containers = `9`, operations = `8`, shipments = `2`, settlement = `4`, governance = `7`).
 - Building blocks: `formModal(title, fields, onSubmit, submitLabel)` (awaits `refresh()` then shows `resultModal`), `opCard(id, title, desc, label)`, `resultModal(title, result)`, `toast(msg, type)`, `money()`, `esc()`.
 - Field descriptors: `{ id, label, type: 'select'|'date'|'number'|'textarea', options: [[value, label]], value }`.
 - Operations view: tabs `[data-optab]`, cards `opCreateJob`, `opMilestone`, `opContainerOp`, `opDocs`, `opTradeDoc`, etc.
+- Governance view (`7`) now contains **Users & roles** and a **Role permissions** table. ADMIN can create users, edit role/office/active status, reset passwords and view active sessions. All signed-in users can change their own password.
 - Container view: tabs `[data-cntrtab]` = `containers`, `movements`, `depots`, `tasks`, `owners`, `det`, `damage`, `branches`, `reports` (9 tabs). Cards: `cntrNew`, `cntrJourneyStart`, `cntrBackfill`, `cntrMove`, `cntrDepot`, `cntrTask`, `cntrOwnerNew`, `cntrOwnerCharge`, `cntrOwnerSettle`, `cntrOwnerReturn`, `cntrOwnerStatement`, `cntrDetQuote`, `cntrDetCharge`, `cntrDetPreview`, `cntrDetApply`, `cntrDetSlab`, `cntrDamageNew`; row actions `.taskAct`, `.dmgPost`, `.detInvoice`, `.cntrJourney` (opens `journeyModal(journey)`). Reports tab starts with the **Global container stock & availability** card `#globalStockCard` (KPI cards, status mix, tables by continent / region / country / branch) fed by `state.cntrGlobalStock`, followed by the **Booking projection & sourcing decision** card `#bookingProjectionCard` (KPI cards, sourcing mix, monthly table, recommendations; "Projection settings" form modal -> `formModal`) fed by `state.cntrProjection`.
 - Shipment sheet: inline charge form `#chargeForm` (`#chCode`, `#chLayer`, `#chDesc`, `#chQty`, `#chRate`, `#chAmount` auto = qty × rate, `#chCcy`, `#chVendor`, `#btnCharge`), tabs `[data-tab]` = `charges`, `containers`, `timeline`, `docs`.
 - Copilot command bar posts `/api/ai/draft`; NVOCC skills return `{ skill, message, ... }` (`nvocc_container_tariff`, `nvocc_booking_projection`, `nvocc_container_journey`, `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_global_stock`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`). The booking-projection check must stay **before** the global-stock check (it mentions "available stock"), the global-stock check must stay **before** the agent-stock check, and the journey check before the generic container-status check.
 
 ## 9. Testing rules
 
-- `npm test` — 16 checks: DB constraint, immutability, credit gate, accrual/variance, settlements/FX, SOA netting, inter-office elimination, TB/BS/P&L, aging, idempotency, bank recon, AI extraction, and one Playwright E2E. All must pass.
-- `npm run smoke:ops` — starts a fresh server on a random port with a fresh DB `data/pgdb_ops_smoke_<ts>`, drives every Operations form, then the full Container Management flow (depot, container, movement, task, owner, charges, settlement, stock return, statement, partner history, owner containers, reports, DEM/DET quote/charge/preview/apply/slab, damage record/post/summary, copilot skills) and saves screenshots in `preview/`.
+- `npm test` — 17 checks: DB constraint, immutability, credit gate, accrual/variance, settlements/FX, SOA netting, inter-office elimination, TB/BS/P&L, aging, idempotency, bank recon, AI extraction, **auth/RBAC/lockout/security headers/cookie/user management**, and one Playwright E2E. All must pass.
+- `npm run smoke:ops` — starts a fresh server on a random port with a fresh DB `data/pgdb_ops_smoke_<ts>`, signs in with user ID + password (forced password change), then drives every Operations form and the full Container Management flow (depot, container, movement, task, owner, charges, settlement, stock return, statement, partner history, owner containers, reports, DEM/DET quote/charge/preview/apply/slab, damage record/post/summary, copilot skills) and saves screenshots in `preview/`.
 - Playwright gotchas: server startup on a fresh DB takes ~15–20 s (poll `/api/health` up to 60 s); always wait for content with `waitForFunction` / `waitFor`, not fixed sleeps; wrap browser usage so `browser.close()` runs in `finally`; do not read a fetch `Response` body twice.
 - Fresh-DB tests must not rely on exact auto-increment ids of owners/containers — look records up by code (e.g. `owner_code === 'OWN-VEN-MSC'`). Note that seeding auto-registers `VEN-MSC` and `VEN-MAERSK` as container owners, and smoke's one-way journey auto-registers `OWN-VEN-ROTTERDAM` (partner 10), so a test registering a brand-new owner must use a partner that is neither a booking carrier nor used by a lease journey (smoke uses partner 8 `VEN-EMIR`).
 - Chromium `innerText` reflects CSS `text-transform: uppercase`; `waitForFunction` text checks must be case-insensitive (`.toLowerCase().includes(...)`) or use a regex.
@@ -175,6 +192,8 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 | Should the uncommitted work be finished/tested/committed first? | Done — commit `6a43301` contains tariff apply, damage/repair, partner history, copilot skills, shipment charge form and auto-registration. |
 | Create `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`? | Created in this commit (repo root). |
 | How does a container journey start? | With an **acquisition**: `PURCHASE` (owned, seller kept as `acquired_from_partner_id`), `EXCHANGE` (owned, swap partner), `LEASE` (leased, lessor auto-registered as owner) or `ONE_WAY` (leased, lessor + `return_office_id` drop-off branch). Acquisition cost is recorded on the container only (no ledger posting yet). |
+| How does authentication work? | **Production sign-in** via `POST /api/auth/login` with scrypt-hashed passwords. The server returns an opaque Bearer token and stores its SHA-256 hash in `auth_sessions`; it also sets an `HttpOnly; SameSite=Strict` cookie. RBAC is enforced by `permissionFor()` in `src/core/security.mjs`. There is no `X-User` header bypass. |
+| What are the demo credentials? | `admin / Admin@2026!`, `manager / Manager@2026!`, `accountant / Accountant@2026!`, `operator / Operator@2026!`, `rot.manager / RotManager@2026!`. Every seeded account has `must_change_password=TRUE` and must set a personal password on first login. |
 
 ## 12. Known quirks / pitfalls
 
@@ -184,3 +203,8 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - `postContainerOperation` posts a `THC` SELL charge; if the job has containers, it also registers missing ones and posts `LOADING`/`DISCHARGE` movements (fee 0, no extra charge).
 - The margin guard can reject pushing big owner costs (demurrage) to a job with small estimated sell — tests use a smaller chargeable amount or a larger free time.
 - The Windows dev environment runs the live server on `:3000`; restart it after backend changes (stop the old `node src/server.mjs`, start a new background process, verify `/api/health`).
+- A forced password-change modal has no Cancel button; Playwright tests click `[data-act="0"]` after filling `#pwdCur`, `#pwdNew`, `#pwdNew2`.
+- The `X-User` header is **ignored**; attempting to use it returns 401 (tested explicitly).
+- Governance view users list is loaded only when the view is active; re-rendering resets `#view-governance.innerHTML` first.
+- The login failure counter is committed inside the request transaction (`/api/auth/login` returns the failure result without throwing), so the lockout survives a 401 response.
+- Session expiry is checked in SQL (`s.expires_at > now()`); old sessions become invalid automatically but remain in `auth_sessions` for audit.

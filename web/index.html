@@ -1,4 +1,4 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -6,7 +6,7 @@
   <title>FreightLedger ERP</title>
   <link rel="stylesheet" href="/app.css" />
 </head>
-<body>
+<body class="pre-auth">
   <header class="topbar">
     <div class="brand"><span class="brand-mark">FL</span><div><strong>FreightLedger</strong><small>AI-Native Logistics ERP</small></div></div>
     <div class="command-wrap">
@@ -17,10 +17,22 @@
     <div class="top-actions">
       <label class="filter">Office <select id="officeFilter"><option value="">All offices</option></select></label>
       <label class="filter">Currency <select id="currencyFilter"><option value="">All currencies</option><option>USD</option><option>AED</option><option>EUR</option></select></label>
-      <label class="filter">User <select id="userFilter"></select></label>
+      <span class="who" id="whoami"></span>
       <button id="refreshBtn" class="btn quiet" title="Refresh (R)">↻</button>
+      <button id="logoutBtn" class="btn quiet" title="Sign out">Sign out</button>
     </div>
   </header>
+
+  <div id="login-card" class="login">
+    <form id="login-form" class="card login-box" autocomplete="off">
+      <div class="brand" style="margin-bottom:14px"><span class="brand-mark">FL</span><div><strong>FreightLedger ERP</strong><small>Sign in with your user ID</small></div></div>
+      <label class="field">User ID<input id="loginUser" type="text" name="username" autocapitalize="none" autocomplete="username" required></label>
+      <label class="field">Password<input id="loginPass" type="password" name="password" autocomplete="current-password" required></label>
+      <div id="loginError" class="login-error hidden"></div>
+      <button id="loginBtn" class="btn" type="submit" style="width:100%;margin-top:6px">Sign in</button>
+      <p class="delta" style="margin:12px 0 0">Demo (change on first login): admin / Admin@2026! · manager / Manager@2026! · accountant / Accountant@2026! · operator / Operator@2026!</p>
+    </form>
+  </div>
 
   <div class="shell">
     <nav class="sidebar" id="nav">
