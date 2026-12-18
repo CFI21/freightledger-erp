@@ -7,8 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 import { openMemoryDb, openDb } from '../src/db/pool.mjs';
 import { Db } from '../src/core/db.mjs';
-import { dec, fmt } from '../src/core/dec.mjs';
-import { getVoucher, reverseVoucher } from '../src/core/gl.mjs';
+import { dec, fmt, mulRate } from '../src/core/dec.mjs';
+import { getVoucher, reverseVoucher, fxRate } from '../src/core/gl.mjs';
 import { idempotent } from '../src/core/masters.mjs';
 import { checkCredit } from '../src/core/credit.mjs';
 import { seedAll } from '../src/seed.mjs';
@@ -184,6 +184,20 @@ await check('Settlement: FX gain, discount, WHT, bank charge and open dispute pe
     assert.ok(adj.length >= 1);
     const item = await tx.one(`SELECT * FROM open_items WHERE document_no='INV-2026-12-0001'`);
     assert.equal(item.disputed_amount, '182.3400');
+  });
+});
+
+await check('FX rate lookup: direct rate, 8dp reciprocal (1/rate) and same currency', async () => {
+  await db.tx(async (tx) => {
+    // Seeded: EUR->USD 1.08 on 2025-01-01, EUR->USD 1.095 on 2026-12-31 (no direct USD->EUR rows).
+    assert.equal(await fxRate(tx, 'EUR', 'USD', '2026-03-04'), '1.08000000');
+    assert.equal(await fxRate(tx, 'USD', 'EUR', '2026-03-04'), '0.92592593', 'reciprocal USD->EUR must be 1/1.08 half-up at 8dp');
+    assert.equal(await fxRate(tx, 'USD', 'EUR', '2027-01-15'), '0.91324201', 'reciprocal picks the latest EUR->USD row (1.095)');
+    assert.equal(await fxRate(tx, 'USD', 'USD', '2026-03-04'), '1');
+    assert.equal(await fxRate(tx, 'AED', 'USD', '2026-03-04'), '0.27229415');
+    assert.equal(await fxRate(tx, 'USD', 'AED', '2026-03-04'), '3.67249904', 'reciprocal USD->AED must be ~3.6725');
+    // 180.0000 USD * 0.92592593 = 166.6666 EUR (rounded 8dp reciprocal used for the DEM/DET customer conversion)
+    assert.equal(fmt(mulRate('180.0000', '0.92592593')), '166.6666');
   });
 });
 

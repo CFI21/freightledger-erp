@@ -42,6 +42,17 @@ export function divRound(a, b) {
   return neg ? -q : q;
 }
 
+/** Invert an 8dp FX rate: 1/rate at 8dp, half-up (0.92592593 for 1/1.08). */
+export function invRate(r) {
+  const n = rate(r);
+  if (!n) throw new RangeError('FX rate is zero');
+  const neg = n < 0n;
+  const m = neg ? -n : n;
+  const half = RATE_SCALE / 2n;
+  const q = (RATE_SCALE * RATE_SCALE + half) / m;
+  return neg ? -q : q;
+}
+
 /** Parse an FX rate into an 8dp BigInt (no thousands rounding). */
 export function rate(v) {
   if (v === null || v === undefined || v === '') return RATE_SCALE;

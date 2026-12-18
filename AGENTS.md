@@ -18,7 +18,7 @@ cd erp
 npm install
 npm run seed          # seed default DB (data/pgdb_working); idempotent, skips if offices exist
 npm start             # http://localhost:3000 (default DB data/pgdb_working)
-npm test              # 17 acceptance checks (in-memory DB + Playwright E2E on a random port)
+npm test              # 18 acceptance checks (in-memory DB + Playwright E2E on a random port)
 npm run smoke:ops     # browser smoke of every Operations / Container Management form (fresh DB)
 ```
 
@@ -78,7 +78,7 @@ erp/
   web/
     index.html, app.js, app.css  Keyboard-first SPA (state, refresh(), formModal(), opCard(), resultModal())
   test/
-    run-tests.mjs              16 acceptance checks (15 API/DB + 1 Playwright E2E)
+    run-tests.mjs              18 acceptance checks (17 API/DB incl. Security + 1 Playwright E2E)
     ops-forms-smoke.mjs        Full browser smoke incl. containers, owners, DEM/DET, damage, copilot skills
   preview/                     Screenshots produced by the smoke test (committed)
   README.md, AGENTS.md, PROGRESS.md, ROADMAP.md
@@ -87,7 +87,7 @@ erp/
 ## 4. Core invariants (do not break)
 
 1. **Job ID spine** — `shipments` is the Job ID every operational and financial record hangs off: `shipment_charges`, `shipment_milestones`, `shipment_events`, `bookings`, `shipment_booking_details`, `wh_operations`, `cntr_containers.shipment_id`, `cntr_movements.shipment_id`, owner charges, DEM/DET applications, damage records.
-2. **Money is BigInt 4-dp** — use `dec()`, `fmt()`, `rate()`, `fmtRate()`, `mulRate()`, `divRate()` from `core/dec.mjs`. Never use JS floating point for amounts. SQL columns are `NUMERIC(18,4)`; `dec()` understands raw SQL numeric strings.
+2. **Money is BigInt 4-dp** — use `dec()`, `fmt()`, `rate()`, `fmtRate()`, `mulRate()`, `divRate()`, `invRate()` from `core/dec.mjs`. Never use JS floating point for amounts. SQL columns are `NUMERIC(18,4)`; `dec()` understands raw SQL numeric strings. `mulRate(amount, r)` takes a raw 4-dp amount (text/number), **not** a scaled BigInt from `dec()`; pass `fmt(dec(total))`.
 3. **Double-entry** — posted vouchers are immutable; corrections are mirror reversals. DB triggers enforce balanced vouchers and period locks. All GL changes go through `core/gl.mjs`.
 4. **Margin guard** — trigger `trg_shipment_charge_margin` (`logic_margin.sql`) rejects at COMMIT when ESTIMATED `COST` exceeds ESTIMATED `SELL` (base USD) on a job. Posting a large owner cost (e.g. demurrage) to a job needs enough estimated sell on that job.
 5. **Charges need a mapped account** — `addShipmentCharge` rejects charge codes without a revenue/cost account. `DEM`/`DET` cost account is `5110`; `REP` (damage/repair) was added in `container_damage_repair.sql`.
@@ -113,6 +113,9 @@ erp/
 11. `geo_regions.sql` — `geo_country_map` (country -> region -> continent reference, ~95 countries) for the global stock report
 12. `container_journey.sql` — acquisition origin on `cntr_containers`: `acquisition_type` (PURCHASE|EXCHANGE|LEASE|ONE_WAY), `acquisition_date`, `acquired_from_partner_id`, `acquisition_location`, `acquisition_ref`, `acquisition_cost`, `acquisition_currency`, `return_office_id`, `journey_started_at`
 13. `auth_sessions.sql` — adds `users.password_hash`, `must_change_password`, `failed_login_count`, `locked_until`, `last_login_at`; creates `auth_sessions` (hashed session tokens) and `auth_login_log` (audit). Production login replaces the old `X-User` header.
+14. `det_customer_fx.sql` — `customer_tariff_amount`, `customer_tariff_currency`, `customer_fx_rate` on `cntr_det_applications`; backfills existing rows (`customer_tariff_amount = customer_amount`, `customer_tariff_currency = customer_currency`, `customer_fx_rate = 1`).
+
+**FX note:** `fxRate(tx, from, to, date)` (`core/gl.mjs`) returns the latest `fx_rates` row on/before the date, or the reciprocal (`invRate()` in `core/dec.mjs`, 1/rate rounded half-up at 8dp) when only the reverse pair exists. Customer DEM/DET billing converts the slab-currency tariff into the Job currency with `fxRate(tariff → job, end_date)` and stores both sides on the application. `addShipmentCharge` accepts `doc_currency` (default Job currency), `doc_fx_rate` (default 1) and `base_fx_rate`.
 
 `openDb()` runs `ensureSchema()` (core schema) then all migrations on every start; `openMemoryDb()` runs them for tests.
 
@@ -130,7 +133,7 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - Owners: `/api/containers/owners`, `/owner-charges`, `/owner-settlements`, `/owner-stock-return`, `/owner-statement`, `/agent-stock`, `/global-stock`, `/movement-status`, `/partner-history`, `/owner-containers`
 - Planning: `/api/containers/booking-projection` (`from_date`, `to_date`, `holding_days`, optional assumption overrides)
 - Journey: `/api/containers/journey/start`, `/api/containers/journey/:id`
-- DEM/DET: `/api/containers/det-slabs`, `/det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply`, `/det-applications`, `/det-applications/:id/invoice`
+- DEM/DET: `/api/containers/det-slabs`, `/det-quote`, `/det-owner-charge`, `/det-preview`, `/det-apply` (returns `customer_fx: { tariff_currency, tariff_amount, job_currency, amount, fx, converted }` when `bill_to` is `CUSTOMER`/`BOTH`), `/det-applications` (incl. `customer_tariff_amount`, `customer_tariff_currency`, `customer_fx_rate`), `/det-applications/:id/invoice`
 - Damage: `/api/containers/damage-repairs`, `/damage-repairs/:id/post`, `/damage-summary`
 - WMS / fleet / payroll / FX / bank / reports / dashboard / anomalies
 - AI: `/api/ai/extract`, `/api/ai/documents`, `/api/ai/draft` (copilot), `/api/ai/confirm`, `/api/ai/parse-command`
@@ -170,7 +173,7 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 
 ## 9. Testing rules
 
-- `npm test` — 17 checks: DB constraint, immutability, credit gate, accrual/variance, settlements/FX, SOA netting, inter-office elimination, TB/BS/P&L, aging, idempotency, bank recon, AI extraction, **auth/RBAC/lockout/security headers/cookie/user management**, and one Playwright E2E. All must pass.
+- `npm test` — 18 checks: DB constraint, immutability, credit gate, accrual/variance, settlements/FX, SOA netting, inter-office elimination, TB/BS/P&L, aging, idempotency, FX rate lookup (direct + 8dp reciprocal), bank recon, AI extraction, **auth/RBAC/lockout/security headers/cookie/user management**, and one Playwright E2E. All must pass.
 - `npm run smoke:ops` — starts a fresh server on a random port with a fresh DB `data/pgdb_ops_smoke_<ts>`, signs in with user ID + password (forced password change), then drives every Operations form and the full Container Management flow (depot, container, movement, task, owner, charges, settlement, stock return, statement, partner history, owner containers, reports, DEM/DET quote/charge/preview/apply/slab, damage record/post/summary, copilot skills) and saves screenshots in `preview/`.
 - Playwright gotchas: server startup on a fresh DB takes ~15–20 s (poll `/api/health` up to 60 s); always wait for content with `waitForFunction` / `waitFor`, not fixed sleeps; wrap browser usage so `browser.close()` runs in `finally`; do not read a fetch `Response` body twice.
 - Fresh-DB tests must not rely on exact auto-increment ids of owners/containers — look records up by code (e.g. `owner_code === 'OWN-VEN-MSC'`). Note that seeding auto-registers `VEN-MSC` and `VEN-MAERSK` as container owners, and smoke's one-way journey auto-registers `OWN-VEN-ROTTERDAM` (partner 10), so a test registering a brand-new owner must use a partner that is neither a booking carrier nor used by a lease journey (smoke uses partner 8 `VEN-EMIR`).

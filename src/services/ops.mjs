@@ -69,10 +69,13 @@ export async function addShipmentCharge(tx, shipmentIdOrJob, c, user) {
   const unitRate = dec(c.unit_rate ?? c.amount ?? 0);
   const amount = c.amount != null && c.qty == null ? dec(c.amount) : (qty * unitRate + 5000n) / 10000n;
   const fx = c.base_fx_rate || s.exchange_rate_cust;
+  // A charge priced in another currency (doc_currency) is stored in Job currency using doc_fx_rate.
+  const docCcy = c.doc_currency || s.currency;
+  const docFx = fmtRate(c.doc_fx_rate || 1);
   const row = await tx.one(
     `INSERT INTO shipment_charges(shipment_id, charge_code, description, layer, charge_type, source_type, vendor_id, account_code, qty, unit_rate, amount, amount_ccy, doc_currency, doc_fx_rate, amount_base, base_fx_rate, status, created_by, occurred_at)
-     VALUES ($1,$2,$3,$4,'ESTIMATED',$5,$6,$7,$8,$9,$10,$10,$11,1,$12,$13,'WIP',$14,now()) RETURNING *`,
-    [s.id, c.charge_code, c.description || cc.description, layer, c.source_type || 'MANUAL', c.vendor_id || null, account, fmt(qty), fmt(unitRate), fmt(amount), s.currency, fmt(mulRate(amount, fx)), fmtRate(fx), user?.id || null]
+     VALUES ($1,$2,$3,$4,'ESTIMATED',$5,$6,$7,$8,$9,$10,$10,$11,$12,$13,$14,'WIP',$15,now()) RETURNING *`,
+    [s.id, c.charge_code, c.description || cc.description, layer, c.source_type || 'MANUAL', c.vendor_id || null, account, fmt(qty), fmt(unitRate), fmt(amount), docCcy, docFx, fmt(mulRate(amount, fx)), fmtRate(fx), user?.id || null]
   );
   // keep summary columns on shipment
   if (layer === 'SELL') await tx.run(`UPDATE shipments SET sell_est_total = sell_est_total + $2, updated_at=now() WHERE id=$1`, [s.id, fmt(amount)]);

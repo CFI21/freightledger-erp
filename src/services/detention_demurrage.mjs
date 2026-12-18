@@ -1,9 +1,10 @@
 // Demurrage & detention: tiered free-time slabs by country/port, quoted against a container
 // and applied as a tariff: the container owner can be billed (cost), the customer can be
 // billed on the Job ID (SELL), or both legs can be posted from one application.
-import { dec, fmt } from '../core/dec.mjs';
+import { dec, fmt, fmtRate, mulRate, divRate, rate } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
 import { getShipment } from '../core/masters.mjs';
+import { fxRate } from '../core/gl.mjs';
 import { addShipmentCharge } from './ops.mjs';
 import { createOwnerCharge } from './container_owners.mjs';
 import { invoiceShipment } from './events.mjs';
@@ -238,6 +239,23 @@ export async function previewContainerTariff(tx, p) {
   };
 }
 
+// ---------------------------------------------------------------- CUSTOMER FX CONVERSION
+/**
+ * Convert a tariff total stated in the slab currency into the Job currency using the latest
+ * fx_rates on/before the given date. `fxRate` returns the multiplier tariff -> job, so
+ * job_amount = round(tariff_total * fx). When both currencies match, fx = 1 and nothing changes.
+ */
+async function convertTariffForJob(tx, tariffCurrency, tariffTotal, jobCurrency, dateStr) {
+  const from = String(tariffCurrency || 'USD').toUpperCase();
+  const to = String(jobCurrency || 'USD').toUpperCase();
+  if (from === to) return { tariff_currency: from, tariff_amount: fmt(dec(tariffTotal)), job_currency: to, amount: fmt(dec(tariffTotal)), fx: '1', converted: false };
+  const fx = fmtRate(await fxRate(tx, from, to, dateStr));
+  // addShipmentCharge always re-applies base_fx_rate to unit_rate; pass the Job->USD rate so the
+  // Job-currency amount (already converted from the tariff) is stored unchanged in amount/amount_base.
+  const amount = fmt(mulRate(fmt(dec(tariffTotal)), fx)); // mulRate takes raw 4dp text, not a scaled BigInt
+  return { tariff_currency: from, tariff_amount: fmt(dec(tariffTotal)), job_currency: to, amount, fx, converted: true };
+}
+
 /** Apply the container's applicable DEM/DET tariff, record it and bill the owner, the customer or both. */
 export async function applyDetentionDemurrageTariff(tx, p, user) {
   const ctx = await containerTariffContext(tx, p);
@@ -260,43 +278,63 @@ export async function applyDetentionDemurrageTariff(tx, p, user) {
   if (billCustomer && !shipmentId) fail(422, 'customer billing requires a Job ID; pass shipment_id');
 
   const chargeCode = quote.charge_type === 'DEMURRAGE' ? 'DEM' : 'DET';
+  // Customer leg is always posted in the Job currency: convert the slab-currency tariff with the
+  // job-date FX rate when the two currencies differ, and keep both amounts on the application.
+  const jobCurrency = shipment?.currency || quote.currency;
+  const conversion = billCustomer
+    ? await convertTariffForJob(tx, quote.currency, quote.total, jobCurrency, ctx.dates.end_date)
+    : { tariff_currency: quote.currency, tariff_amount: fmt(dec(quote.total)), job_currency: jobCurrency, amount: fmt(dec(quote.total)), fx: '1', converted: false };
   const n = await tx.val(`SELECT COUNT(*)::int FROM cntr_det_applications`);
   const appliedNo = `DTA-${new Date().getFullYear()}-${String(Number(n) + 1).padStart(5, '0')}`;
-  const customerAmount = billCustomer ? fmt(dec(quote.total)) : '0';
+  const customerAmount = billCustomer ? conversion.amount : '0';
   const application = await tx.one(
     `INSERT INTO cntr_det_applications(
        applied_no, container_id, owner_id, shipment_id, office_id, charge_type, country_code, port_code,
        container_type, free_days, start_date, end_date, total_days, chargeable_days, containers,
-       currency, total, slabs_used, status, notes, created_by, bill_to, customer_id, customer_amount, customer_currency
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,'QUOTED',$19,$20,$21,$22,$23,$24) RETURNING *`,
+       currency, total, slabs_used, status, notes, created_by, bill_to, customer_id, customer_amount, customer_currency,
+       customer_tariff_amount, customer_tariff_currency, customer_fx_rate
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,'QUOTED',$19,$20,$21,$22,$23,$24,
+       $25,$26,$27) RETURNING *`,
     [
       appliedNo, c.id, owner?.id || null, shipmentId, p.office_id || c.current_office_id || null,
       quote.charge_type, quote.country_code, quote.port_code, quote.container_type, quote.free_days,
       ctx.dates.start_date, ctx.dates.end_date, quote.total_days, quote.chargeable_days, quote.containers,
       quote.currency, quote.total, JSON.stringify(quote.slabs_used), p.notes ? String(p.notes) : null, user?.id || null,
-      billTo, shipment?.customer_id || null, customerAmount, billCustomer ? quote.currency : null,
+      billTo, shipment?.customer_id || null, customerAmount, billCustomer ? conversion.job_currency : null,
+      conversion.tariff_amount, conversion.tariff_currency, conversion.fx,
     ]
   );
   const base = {
     application, quote, bill_to: billTo,
     container: { id: c.id, container_no: c.container_no },
     owner: owner ? { id: owner.id, owner_code: owner.owner_code } : null,
+    customer_fx: billCustomer ? conversion : null,
   };
   if (p.post === false) return { ...base, posted: false };
   if (dec(quote.total) <= 0n) return { ...base, posted: false, reason: 'no chargeable days within free time' };
 
   // Customer leg: a SELL line on the Job ID (WIP) that the next AR invoice picks up.
+  // It is priced in the Job currency (converted with customer_fx when the tariff currency differs).
   let customerCharge = null;
   if (billCustomer) {
+    const fxNote = conversion.converted
+      ? ` · ${conversion.tariff_currency} ${fmt(dec(conversion.tariff_amount))} × ${conversion.fx} = ${conversion.job_currency} ${conversion.amount}`
+      : '';
     const row = await addShipmentCharge(tx, shipment.id, {
       charge_code: chargeCode,
       layer: 'SELL',
       qty: 1,
-      unit_rate: quote.total,
-      description: `${quote.charge_type} ${c.container_no} · ${quote.country_code}/${quote.port_code} tariff ${appliedNo} · ${quote.chargeable_days} chargeable day(s)${p.notes ? ` · ${p.notes}` : ''}`,
+      unit_rate: conversion.amount,
+      base_fx_rate: shipment.exchange_rate_cust,
+      doc_currency: conversion.job_currency,
+      doc_fx_rate: conversion.fx,
+      description: `${quote.charge_type} ${c.container_no} · ${quote.country_code}/${quote.port_code} tariff ${appliedNo} · ${quote.chargeable_days} chargeable day(s)${fxNote}${p.notes ? ` · ${p.notes}` : ''}`,
       source_type: 'MANUAL',
     }, user);
-    customerCharge = { id: row.id, charge_code: row.charge_code, layer: row.layer, amount: row.amount, status: row.status };
+    customerCharge = {
+      id: row.id, charge_code: row.charge_code, layer: row.layer, amount: row.amount, status: row.status,
+      currency: conversion.job_currency, tariff_amount: conversion.tariff_amount, tariff_currency: conversion.tariff_currency, fx_rate: conversion.fx,
+    };
   }
 
   // Owner leg: cost (TO_OWNER) or refund (FROM_OWNER) with optional push to the Job ID.
@@ -351,6 +389,8 @@ export async function invoiceDetentionApplication(tx, id, p, user) {
     application: {
       id: app.id, applied_no: app.applied_no, bill_to: app.bill_to,
       customer_amount: app.customer_amount, customer_currency: app.customer_currency,
+      customer_tariff_amount: app.customer_tariff_amount, customer_tariff_currency: app.customer_tariff_currency,
+      customer_fx_rate: app.customer_fx_rate,
     },
     invoice,
   };

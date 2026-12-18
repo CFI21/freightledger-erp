@@ -520,7 +520,19 @@ try {
   assert.ok(applied.customer_charge_id, 'customer SELL charge missing from applied tariff');
   assert.equal(applied.customer_charge_code, 'DET');
   assert.equal(applied.customer_charge_status, 'WIP');
-  assert.equal(Number(applied.customer_charge_amount), 180, 'customer DEM/DET charge amount wrong');
+  // The first smoke job (shipments[0]) is SHP-3007 in EUR; the USD 180 slab tariff is converted
+  // with the 2026-03-04 fx_rates reciprocal (EUR->USD 1.08 => USD->EUR 0.92592593) -> EUR 166.6666.
+  const firstJob = await (await apiFetch(`/api/shipments/${sid}`)).json();
+  const firstJobCcy = firstJob.currency || firstJob.shipment?.currency || 'USD';
+  if (firstJobCcy === 'USD') {
+    assert.equal(Number(applied.customer_charge_amount), 180, 'customer DEM/DET charge amount wrong');
+  } else {
+    assert.equal(applied.customer_currency, firstJobCcy, 'customer DEM/DET charge must be in Job currency');
+    assert.equal(applied.customer_tariff_currency, 'USD', 'tariff currency not kept on application');
+    assert.equal(Number(applied.customer_tariff_amount), 180, 'tariff amount not kept on application');
+    assert.equal(Number(applied.customer_fx_rate), Number((1 / 1.08).toFixed(8)), 'USD->EUR reciprocal FX rate wrong');
+    assert.equal(Number(applied.customer_charge_amount), 166.6666, 'converted customer DEM/DET charge amount wrong');
+  }
   const jobAfterApply = await (await apiFetch(`/api/shipments/${sid}`)).json();
   const customerSell = jobAfterApply.charges.find((c) => c.id === applied.customer_charge_id);
   assert.ok(customerSell && customerSell.layer === 'SELL' && customerSell.status === 'WIP', 'customer DEM/DET SELL charge not on the Job ID');
@@ -534,7 +546,7 @@ try {
   await page.locator('#modal:not(.hidden)').waitFor();
   const detInvoiceResult = await submitForm('invoice customer DEM/DET');
   assert.match(detInvoiceResult, /"voucher_no"\s*:\s*"INV-/);
-  assert.match(detInvoiceResult, /"subtotal"\s*:\s*"180/);
+  assert.match(detInvoiceResult, firstJobCcy === 'USD' ? /"subtotal"\s*:\s*"180/ : /"subtotal"\s*:\s*"166\.6666/);
   const detAppsAfterInv = await (await apiFetch(`/api/containers/det-applications`)).json();
   const appliedAfterInv = detAppsAfterInv.applications.find((a) => a.applied_no === appliedNo);
   assert.equal(appliedAfterInv.customer_charge_status, 'INVOICED', 'customer DEM/DET charge not invoiced');
@@ -542,6 +554,61 @@ try {
   const openDetSell = jobAfterInv.charges.filter((c) => c.layer === 'SELL' && c.charge_code === 'DET' && c.status === 'WIP');
   assert.ok(!openDetSell.length, 'customer detention invoice left unbilled DET sell charges on the job');
   await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').includes('invoiced'), null, { timeout: 10000 });
+
+  // customer DEM/DET FX conversion: USD slab tariff billed to a customer on an EUR job
+  const fxJobRes = await apiFetch(`/api/bookings/freight`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      mode: 'SEA', direction: 'EXPORT', service_type: 'OCEAN_FCL', customer_id: 1, office_id: 1,
+      container_type: '20GP', container_no: '', cargo_desc: `FX DEM/DET job ${stamp}`, incoterm: 'FOB',
+      pol: 'AEJEA', pod: 'NLRTM', booking_date: '2026-02-12', etd: '2026-02-18', eta: '2026-03-05',
+      currency: 'EUR', fx_rate: 1.095, est_sell_local: 50, est_buy_local: 20, est_sell_freight: 900, est_buy_freight: 600,
+      override: true, notes: `Smoke FX conversion ${stamp}`,
+    }),
+  });
+  const fxJob = await fxJobRes.json();
+  assert.equal(fxJobRes.status, 200, `EUR job for FX conversion failed: ${JSON.stringify(fxJob)}`);
+  const fxJobId = fxJob.shipment.id;
+  const fxJobRow = await (await apiFetch(`/api/shipments/${fxJobId}`)).json();
+  assert.equal(fxJobRow.shipment.currency, 'EUR', 'FX conversion job not in EUR');
+  const fxApplyRes = await apiFetch(`/api/containers/det-apply`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      container_id: containerId, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-04',
+      free_days: 0, country_code: 'AE', port_code: 'JEA', containers: 1, owner_id: '', shipment_id: fxJobId,
+      bill_to: 'CUSTOMER', due_date: '2026-03-20', reference_no: `DTA-FX-${stamp}`, notes: `Smoke FX DEM/DET ${stamp}`,
+    }),
+  });
+  const fxApply = await fxApplyRes.json();
+  assert.equal(fxApplyRes.status, 200, `FX DEM/DET apply failed: ${JSON.stringify(fxApply)}`);
+  // Customer DEM/DET FX conversion: on the EUR job the USD slab tariff is converted with the
+  // reciprocal fx_rates on the tariff date (EUR->USD 1.08 on 2026-03-04 => USD->EUR 0.92592593):
+  // 180.0000 USD * 0.92592593 = 166.6666 EUR. Both currencies are stored on the application.
+  assert.equal(fxApply.customer_fx.tariff_currency, 'USD');
+  assert.equal(fxApply.customer_fx.tariff_amount, '180.0000');
+  assert.equal(fxApply.customer_fx.job_currency, 'EUR');
+  assert.equal(fxApply.customer_fx.fx, '0.92592593', 'FX rate USD->EUR not taken as the reciprocal of fx_rates EUR->USD 1.08');
+  assert.equal(fxApply.customer_fx.amount, '166.6666', 'USD 180 converted at 1/1.08 must be EUR 166.6666');
+  assert.equal(fxApply.customer_charge.amount, '166.6666', 'customer SELL charge not in Job currency');
+  assert.equal(fxApply.customer_charge.currency, 'EUR');
+  const fxApps = await (await apiFetch(`/api/containers/det-applications`)).json();
+  const fxApp = fxApps.applications.find((a) => a.id === fxApply.application.id);
+  assert.ok(fxApp, 'FX application missing from the register');
+  assert.equal(fxApp.customer_currency, 'EUR');
+  assert.equal(Number(fxApp.customer_amount), 166.6666);
+  assert.equal(fxApp.customer_tariff_currency, 'USD');
+  assert.equal(Number(fxApp.customer_tariff_amount), 180);
+  assert.equal(Number(fxApp.customer_fx_rate), 0.92592593);
+  const fxInvRes = await apiFetch(`/api/containers/det-applications/${fxApp.id}/invoice`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}),
+  });
+  const fxInv = await fxInvRes.json();
+  assert.equal(fxInvRes.status, 200, `FX DEM/DET invoice failed: ${JSON.stringify(fxInv)}`);
+  assert.equal(fxInv.invoice.currency, 'EUR');
+  assert.equal(fxInv.invoice.subtotal, '166.6666', 'invoice subtotal must equal the converted DEM/DET amount');
+  assert.equal(fxInv.application.customer_fx_rate, '0.92592593');
+  assert.match(await page.locator('#view-containers').innerText(), /Tariff \/ FX/i);
+  log('DEM/DET FX conversion: USD slab tariff billed to a customer on an EUR job at the reciprocal fx_rates rate + invoice');
 
   await openForm('cntrDetSlab');
   await fill({
@@ -624,8 +691,14 @@ try {
   assert.equal(sTariffApply.charge, null);
   assert.equal(sTariffApply.customer_charge.layer, 'SELL');
   assert.equal(sTariffApply.customer_charge.charge_code, 'DET');
-  assert.equal(Number(sTariffApply.customer_charge.amount), 120);
-  assert.match(sTariffApply.message, /customer SELL DET/);
+  // SHP-3007 is EUR; the USD 120 slab tariff converts at the reciprocal USD->EUR 0.92592593 -> 111.1111 EUR.
+  assert.equal(Number(sTariffApply.customer_charge.amount), 111.1111);
+  assert.equal(sTariffApply.customer_charge.currency, 'EUR');
+  assert.equal(sTariffApply.customer_fx.tariff_currency, 'USD');
+  assert.equal(Number(sTariffApply.customer_fx.tariff_amount), 120);
+  assert.equal(sTariffApply.customer_fx.fx, '0.92592593');
+  assert.match(sTariffApply.message, /customer SELL DET 111\.1111 EUR/);
+  assert.match(sTariffApply.message, /converted from USD 120\.0000/);
   const sStock = await skill('agent stock');
   assert.equal(sStock.skill, 'nvocc_agent_stock');
   const sGlobal = await skill('global stock by country');

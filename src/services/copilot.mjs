@@ -52,11 +52,12 @@ export async function copilot(tx, text, user) {
       const res = await mod.applyDetentionDemurrageTariff(tx, params, user);
       const legs = [];
       if (res.charge) legs.push(`owner ${res.owner?.owner_code || ''}`.trim());
-      if (res.customer_charge) legs.push(`customer SELL ${res.customer_charge.charge_code} ${res.customer_charge.amount}`);
+      if (res.customer_charge) legs.push(`customer SELL ${res.customer_charge.charge_code} ${res.customer_charge.amount}${res.customer_fx?.converted ? ` ${res.customer_fx.job_currency}` : ''}`);
+      const fxMsg = res.customer_fx?.converted ? ` (converted from ${res.customer_fx.tariff_currency} ${res.customer_fx.tariff_amount} × ${res.customer_fx.fx})` : '';
       return {
         intent: 'APPLY_CONTAINER_TARIFF', skill: 'nvocc_container_tariff', title: 'Apply container DEM/DET tariff',
-        message: `${res.application.applied_no}: ${res.quote.charge_type} tariff ${res.quote.country_code}/${res.quote.port_code} on ${containerNo} — ${res.quote.free_days} free day(s), ${res.quote.chargeable_days} chargeable day(s), total ${res.quote.total} ${res.quote.currency}. ${res.posted ? `Posted to ${legs.join(' + ') || 'ledger'}.` : (res.reason || 'Quoted only — not posted.')}`,
-        params, application: res.application, quote: res.quote, charge: res.charge || null, customer_charge: res.customer_charge || null, bill_to: res.bill_to, posted: res.posted,
+        message: `${res.application.applied_no}: ${res.quote.charge_type} tariff ${res.quote.country_code}/${res.quote.port_code} on ${containerNo} — ${res.quote.free_days} free day(s), ${res.quote.chargeable_days} chargeable day(s), total ${res.quote.total} ${res.quote.currency}. ${res.posted ? `Posted to ${legs.join(' + ') || 'ledger'}.${fxMsg}` : (res.reason || 'Quoted only — not posted.')}`,
+        params, application: res.application, quote: res.quote, charge: res.charge || null, customer_charge: res.customer_charge || null, customer_fx: res.customer_fx || null, bill_to: res.bill_to, posted: res.posted,
       };
     }
     const preview = await mod.previewContainerTariff(tx, params);

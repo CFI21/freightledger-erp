@@ -41,11 +41,11 @@
 - [x] Container journey starting from acquisition: purchase, exchange, lease or one-way lease (`POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal) — shipped in `14bf61d`
 - [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
 
-## Phase 3 — NVOCC billing depth — IN PROGRESS
+## Phase 3 — NVOCC billing depth — IN PROGRESS (2 of 8 done)
 
 - [x] **Customer-side DEM/DET billing** — shipped in `b84879a`. `POST /api/containers/det-apply` accepts `bill_to: 'OWNER' | 'CUSTOMER' | 'BOTH'`; the customer leg posts a `DEM`/`DET` SELL charge (WIP) on the Job ID; `POST /api/containers/det-applications/:id/invoice` (UI **Invoice customer**) bills only that charge with VAT/margin guard; copilot understands "bill customer"/"bill both". Smoke test covers BOTH + invoice + copilot customer apply.
-- [ ] **Customer DEM/DET FX conversion** — when the slab currency differs from the Job currency, convert the customer leg with the job's FX rate (currently the tariff amount is posted in Job currency, same as owner-charge push-to-job) and show both amounts on the application.
-  - Acceptance: application stores `customer_amount` in job currency + tariff currency total; invoice totals match converted amounts.
+- [x] **Customer DEM/DET FX conversion** — shipped in this commit. When the slab currency differs from the Job currency, the customer leg is converted with the `fx_rates` rate on/before the tariff end date (direct pair or exact 8dp reciprocal via `invRate()` — the old reciprocal returned `0.00009259` for USD→EUR) and posted in the Job currency (`doc_currency`, `doc_fx_rate` on the SELL `DEM`/`DET` charge). The application stores `customer_amount` / `customer_currency` (Job currency) **and** `customer_tariff_amount` / `customer_tariff_currency` / `customer_fx_rate` (`det_customer_fx.sql`); `/det-apply` returns `customer_fx`; the register shows both under **Customer charge (Job ccy)** and **Tariff / FX**; the copilot message shows `(converted from USD … × fx)`.
+  - Acceptance met: `customer_amount` stored in job currency + tariff currency total; invoice subtotal equals the converted amount (smoke: USD 180 → EUR 166.6666 at `0.92592593` on `SHP-3007`).
 - [ ] **Lease accrual automation** — accrue daily lease rent per owner from `daily_lease_rate` and container holding period; expose "lease accrued vs charged" in owner statement.
   - Acceptance: a period job generates lease charges for containers held by an agent; idempotent per container/period.
 - [ ] **Free-time expiry alerts / dashboard** — list containers whose `free_until` is within N days or overdue, with estimated exposure using the applicable slabs.

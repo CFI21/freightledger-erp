@@ -1,7 +1,7 @@
 # PROGRESS.md — FreightLedger ERP
 
 > Status snapshot: **2026-12-18** · branch `main` · latest commit `77e4ea3` (pushed to `CFI21/freightledger-erp`)
-> Verification: `npm test` **17/17 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
+> Verification: `npm test` **18/18 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
 ## 1. Milestones shipped
@@ -22,9 +22,10 @@
 | 12 | Global container stock & availability by branch, country, region and continent | `14bf61d` | `geo_country_map` reference, `GET /api/containers/global-stock`, Reports tab roll-ups, copilot `nvocc_global_stock` |
 | 13 | Container journey starting from acquisition: purchase, exchange, lease or one-way lease | `14bf61d` | `container_journey.sql`, `POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal, copilot `nvocc_container_journey` |
 | 14 | Booking projection & sourcing decision engine (demand vs available stock, surplus/shortfall, purchase/lease/rent/one-way recommendations) | `77e4ea3` | `src/services/container_projection.mjs`, `GET /api/containers/booking-projection`, Reports tab `#bookingProjectionCard`, copilot `nvocc_booking_projection` |
-| 15 | **Production authentication, RBAC, user management & security hardening** | *(this commit)* | `src/core/security.mjs`, `src/db/auth_sessions.sql`, login form, user management on Governance view, security headers, lockout, session revocation, audit log |
+| 15 | **Production authentication, RBAC, user management & security hardening** | `4596a10` | `src/core/security.mjs`, `src/db/auth_sessions.sql`, login form, user management on Governance view, security headers, lockout, session revocation, audit log |
+| 16 | **Customer DEM/DET FX conversion** (Phase 3, item 2) | *(this commit)* | `src/db/det_customer_fx.sql`; shelf-currency tariff converted to Job currency at the `fx_rates` rate (or exact 8dp reciprocal); both amounts shown on the application; `fxRate` reciprocal bug fixed (`invRate`) |
 
-## 2. Feature status (latest round — production auth & RBAC)
+## 2. Feature status (latest round — customer DEM/DET FX conversion)
 
 ### 2.12 Production authentication, RBAC, user management & security hardening — DONE
 
@@ -58,6 +59,18 @@
   - `npm test` security check covers: anonymous rejection, public health minimal, X-User spoof rejected, security headers, bad password 401, good login returns cookie + token, plain token never stored, password hash format, RBAC 403s, manager-vs-operator permissions, CSRF 403, admin user CRUD, self-deactivation guard, change password invalidates old password, lockout after 5 failures, login audit log, logout revokes session. Browser E2E covers forced password change, dashboard, shipment sheet and settlement matrix.
   - `npm run smoke:ops` signs in through the real login flow (demo password → forced change to `SmokeAdmin#12345`), uses the new Bearer token for API calls and exercises all forms.
 - Demo credentials (must change password on first login): `admin / Admin@2026!`, `manager / Manager@2026!`, `accountant / Accountant@2026!`, `operator / Operator@2026!`, `rot.manager / RotManager@2026!`.
+
+### 2.13 Customer DEM/DET FX conversion (Phase 3, item 2) — DONE
+
+- **FX lookup fix** — `fxRate(tx, from, to, date)` in `src/core/gl.mjs` previously inverted a missing pair with `fmtRate(divRate('1', inv.rate))`, which treated the 8dp `fx_rates` value as a 4dp amount (USD→EUR at 1.08 returned `0.00009259`). New `invRate(r)` in `src/core/dec.mjs` returns the exact 8dp reciprocal half-up: USD→EUR = `0.92592593`, USD→AED = `3.67249904`. Unit test "FX rate lookup: direct rate, 8dp reciprocal (1/rate) and same currency" added (`npm test` now 18/18).
+- **Conversion helper** — `convertTariffForJob(tx, tariffCurrency, tariffTotal, jobCurrency, dateStr)` in `src/services/detention_demurrage.mjs`: same currency → fx `1`, no change; different currency → `fxRate(tariff → job, end_date)` then `mulRate(tariff_total, fx)` (raw 4dp text, not a scaled BigInt).
+- **Service** — `applyDetentionDemurrageTariff`: customer leg is always posted in the Job currency; when the slab currency differs the converted amount is the SELL `DEM`/`DET` charge (`unit_rate` = converted amount, `base_fx_rate` = the job's `exchange_rate_cust`, `doc_currency` = Job currency, `doc_fx_rate` = conversion fx, with `USD 180.0000 × 0.92592593 = EUR 166.6666` in the description). Application stores both sides. `customer_fx` `{ tariff_currency, tariff_amount, job_currency, amount, fx, converted }` is returned by `/det-apply`; `customer_charge` carries `currency`, `tariff_amount`, `tariff_currency`, `fx_rate`.
+- **Migration** `src/db/det_customer_fx.sql`: `customer_tariff_amount`, `customer_tariff_currency`, `customer_fx_rate` on `cntr_det_applications`; backfills existing rows (`= customer_amount / customer_currency / 1`).
+- **addShipmentCharge** (`src/services/ops.mjs`) accepts `doc_currency` (default Job currency), `doc_fx_rate` (default 1) and `base_fx_rate` so cross-currency charges can be booked without re-multiplying by the job's rate.
+- **Invoice** — `POST /api/containers/det-applications/:id/invoice` returns `application.customer_tariff_amount / customer_tariff_currency / customer_fx_rate`; the AR invoice is in the Job currency and its subtotal equals the converted amount.
+- **Register / UI** — applied tariff register adds a **Tariff / FX** column (`USD 180.0000 × 0.92592593`) next to **Customer charge (Job ccy)**.
+- **Copilot** (`nvocc_container_tariff`) — customer leg message shows the Job-currency amount and `(converted from USD … × fx)`; response includes `customer_fx`.
+- **Verified** (`test/ops-forms-smoke.mjs`): `BOTH` apply on the seeded EUR job `SHP-3007` converts USD 180 → EUR 166.6666 (fx `0.92592593`), invoice subtotal `166.6666`; an EUR booking + `det-apply` `CUSTOMER` checks `customer_fx`, the register row and the invoice; copilot "apply detention tariff … for SHP-3007 and bill customer" produces SELL DET `111.1111 EUR` from USD 120. `npm test` **18/18**, `npm run smoke:ops` **PASS**.
 
 ### 2.1 Container partner history & owner container register — DONE
 - Migration `src/db/container_partner_history.sql`: `cntr_partner_history` (container, movement, role OWNER/AGENT, from/to partner, notes) + view `v_owner_containers` (owner code via `cntr_owners`, holding agent, current status, job).
@@ -149,8 +162,8 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Acceptance suite (15 DB/API + Security + Playwright E2E) | `npm test` | **17/17 passed** |
-| Browser smoke of all Operations + Container Management forms incl. real login | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`) |
+| Acceptance suite (15 DB/API + FX reciprocal + Security + Playwright E2E) | `npm test` | **18/18 passed** |
+| Browser smoke of all Operations + Container Management forms incl. real login | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`; DEM/DET FX conversion block: USD slab → EUR job at reciprocal fx `0.92592593`) |
 | Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; protected routes require Bearer/cookie; `/api/auth/login`, `/api/auth/logout`, `/api/auth/users` verified |
 
 Notes from the last round of fixes:
@@ -177,7 +190,7 @@ Notes from the last round of fixes:
 ## 6. Known gaps / not implemented yet
 
 - No explicit `NVOCC_FCL` / `NVOCC_LCL` service types (deliberately deferred; see `ROADMAP.md`).
-- DEM/DET customer billing posts the tariff amount in the Job currency without FX conversion when the slab currency differs (same convention as owner-charge push-to-job); no customer-side payment tracking beyond the standard AR open item.
+- DEM/DET customer billing converts the slab-currency tariff into the Job currency with the `fx_rates` rate on/before the tariff end date (direct pair or exact 8dp reciprocal via `invRate()`); the converted amount is what is posted and invoiced, both amounts are stored on the application; no customer-side payment tracking beyond the standard AR open item. The owner leg stays in the slab currency (`cntr_owner_charges.currency`).
 - Tariff slabs are seeded for 4 ports (AE/JEA, NL/ROT, SG/SIN, US/LAX); more ports/countries are added through the form or SQL.
 - No lease accrual automation (daily lease rate is stored on the owner, not accrued daily).
 - Global stock geography is derived from the container's current branch (office) country, falling back to its depot's branch; there is no per-container location-country override or container-level lat/long.

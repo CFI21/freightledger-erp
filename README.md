@@ -133,9 +133,9 @@ Dedicated view (`9`) with nine tabs: Containers, Movements, Depots, Agent tasks,
 - `POST /api/containers/det-quote` — quote a period against the slab table (free days then day-by-day slabs × containers).
 - `POST /api/containers/det-owner-charge` — post a quoted DEM/DET charge to the container's owner (TO_OWNER COST / FROM_OWNER SELL) and optionally to the Job ID.
 - `POST /api/containers/det-preview` — resolve the applicable country/port from the job's POL/POD UN/LOCODE and the free time from the container's `free_until`, then price the period without posting.
-- `POST /api/containers/det-apply` — apply the applicable tariff to a container: resolves location/dates, computes slabs and records a `DTA-YYYY-00001` application. `bill_to` selects the legs: `OWNER` (default — DEM/DET owner charge, `TO_OWNER` COST / `FROM_OWNER` SELL), `CUSTOMER` (SELL `DEM`/`DET` charge on the Job ID, WIP, ready for AR invoicing) or `BOTH` (owner cost + customer SELL from one application).
-- `GET /api/containers/det-applications` — applied tariff register with owner charge and customer charge status.
-- `POST /api/containers/det-applications/:id/invoice` — issue the AR invoice for the customer leg only (bills just that DEM/DET SELL charge, with VAT and margin guard; manager override supported); the register shows `INVOICED` and the UI offers an **Invoice customer** action.
+- `POST /api/containers/det-apply` — apply the applicable tariff to a container: resolves location/dates, computes slabs and records a `DTA-YYYY-00001` application. `bill_to` selects the legs: `OWNER` (default — DEM/DET owner charge, `TO_OWNER` COST / `FROM_OWNER` SELL), `CUSTOMER` (SELL `DEM`/`DET` charge on the Job ID, WIP, ready for AR invoicing) or `BOTH` (owner cost + customer SELL from one application). **FX:** when the slab currency differs from the Job currency, the customer leg is converted with the `fx_rates` rate on/before the tariff end date (direct pair, or the exact 8dp reciprocal of the reverse pair — e.g. USD→EUR `0.92592593` from EUR→USD `1.08`) and posted in the Job currency; the response carries `customer_fx: { tariff_currency, tariff_amount, job_currency, amount, fx, converted }` and the application keeps both the tariff-currency total and the converted amount.
+- `GET /api/containers/det-applications` — applied tariff register with owner charge, customer charge status, `customer_amount` / `customer_currency` (Job currency) and `customer_tariff_amount` / `customer_tariff_currency` / `customer_fx_rate`.
+- `POST /api/containers/det-applications/:id/invoice` — issue the AR invoice for the customer leg only (bills just that DEM/DET SELL charge, in the Job currency and equal to the converted amount, with VAT and margin guard; manager override supported); the register shows `INVOICED` and the UI offers an **Invoice customer** action.
 
 **Damage & repair with payer / collector roles:**
 
@@ -150,11 +150,11 @@ Trial Balance, P\&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Agi
 ## Tests
 
 ```bash
-npm test           # 17 ledger/API/browser acceptance checks (incl. authentication & RBAC)
+npm test           # 18 ledger/API/browser acceptance checks (incl. authentication & RBAC, FX reciprocal)
 npm run smoke:ops  # browser smoke test of login + forced password change, every form, trade documents, container management, owner refunds, DEM/DET tariffs, damage/repair, copilot skills and reports
 ```
 
-Runs 17 acceptance checks on an in-memory PostgreSQL plus the live server: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, bank reconciliation, AI extraction/NL parsing, NVOCC container/DEM-DET/damage skills, **authentication & RBAC** (no anonymous access, `X-User` ignored, scrypt passwords, session revocation, lockout after 5 failed attempts, login audit log, operator cannot manage users or see the user directory), and a Playwright E2E smoke test of the UI (login, forced first-login password change, navigation).
+Runs 18 acceptance checks on an in-memory PostgreSQL plus the live server: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, FX rate lookup (direct + 8dp reciprocal), bank reconciliation, AI extraction/NL parsing, NVOCC container/DEM-DET/damage skills, **authentication & RBAC** (no anonymous access, `X-User` ignored, scrypt passwords, session revocation, lockout after 5 failed attempts, login audit log, operator cannot manage users or see the user directory), and a Playwright E2E smoke test of the UI (login, forced first-login password change, navigation).
 
 ## Demo data
 

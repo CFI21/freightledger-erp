@@ -1,4 +1,4 @@
-import { dec, fmt, fmtRate, rate, num, mulRate, divRate, today, periodOf, daysBetween, sum, SCALE } from './dec.mjs';
+import { dec, fmt, fmtRate, rate, num, mulRate, divRate, invRate, today, periodOf, daysBetween, sum, SCALE } from './dec.mjs';
 import { fail, json, parseJson } from './db.mjs';
 
 const VOUCHER_PREFIX = {
@@ -298,6 +298,10 @@ export async function fxRate(tx, from, to, date) {
   const inv = await tx.one(
     `SELECT rate FROM fx_rates WHERE from_currency=$1 AND to_currency=$2 AND effective_date <= $3 ORDER BY effective_date DESC LIMIT 1`, [to, from, date || today()]
   );
-  if (inv) return fmtRate(divRate('1', inv.rate));
+  // Reciprocal: invert the 8dp rate exactly (1 / rate), rounded half-up at 8dp.
+  if (inv) {
+    if (!rate(inv.rate)) fail(422, `FX rate ${to}->${from} is zero`);
+    return fmtRate(invRate(inv.rate));
+  }
   fail(422, `No FX rate ${from}->${to} on/before ${date || today()}`);
 }
