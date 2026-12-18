@@ -77,6 +77,7 @@ erp/
       auth_sessions.sql        Users password fields, auth_sessions, auth_login_log
   web/
     index.html, app.js, app.css  Keyboard-first SPA (state, refresh(), formModal(), opCard(), resultModal())
+  Dockerfile, docker-compose.yml, Caddyfile, .env.example   Production deploy (Node 22 image, Caddy HTTPS, volume at /app/data)
   test/
     run-tests.mjs              18 acceptance checks (17 API/DB incl. Security + 1 Playwright E2E)
     ops-forms-smoke.mjs        Full browser smoke incl. containers, owners, DEM/DET, damage, copilot skills

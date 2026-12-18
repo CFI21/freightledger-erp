@@ -1,0 +1,49 @@
+# FreightLedger ERP - app + Caddy HTTPS reverse proxy, one persistent data volume.
+# Usage:
+#   cp .env.example .env   # set DOMAIN and APP_URL (https://DOMAIN), COOKIE_SECURE=1
+#   docker compose up -d --build
+# Data: named volume freighter_data -> /app/data (backup: docker run --rm -v freighter_data:/d -v $PWD:/b alpine tar czf /b/freighter-data.tgz -C /d .)
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      ERP_DB_DIR: /app/data/pgdb_working
+      LOG_LEVEL: ${LOG_LEVEL:-warn}
+      CORS_ORIGIN: ${CORS_ORIGIN:-}
+      SESSION_HOURS: ${SESSION_HOURS:-12}
+      LOGIN_MAX_FAILS: ${LOGIN_MAX_FAILS:-5}
+      LOGIN_LOCK_MINUTES: ${LOGIN_LOCK_MINUTES:-15}
+      COOKIE_SECURE: ${COOKIE_SECURE:-1}
+    volumes:
+      - freighter_data:/app/data
+    expose:
+      - "3000"
+    networks: [freighter]
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks: [freighter]
+
+volumes:
+  freighter_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  freighter:

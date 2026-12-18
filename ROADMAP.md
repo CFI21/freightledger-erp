@@ -69,6 +69,7 @@
 
 - [x] **Authentication & RBAC** — real login with user ID + password, scrypt hashes, hashed opaque session tokens, login lockout, CSRF protection, security headers, role-based permissions and user management UI. Replaces the old `X-User` header. (Shipped in this commit.)
 - [ ] **Server PostgreSQL deployment** — run against a PostgreSQL server (not only PGlite on disk), connection pooling, backups, migration runner. The schema and migrations are PostgreSQL-compatible; `src/db/pool.mjs` is the only file that needs a connection-pool swap.
+  - Partial: containerised single-node deploy shipped (`Dockerfile`, `docker-compose.yml` with Caddy HTTPS + `freighter_data` volume, `Caddyfile`, `.env.example`, README **Deployment** section). PGlite on a persistent volume, one process.
 - [ ] **Per-office data scoping** — filter lists by the user's `office_id` unless role is ADMIN; restrict cross-branch reads/writes and add office-level dashboards.
 - [ ] **Carrier / agent EDI & imports** — container movement EDI (EDIFACT/JSON), CSV import for bookings, container lists and tariff slabs.
 - [ ] **Outbound documents** — House Bill of Lading, Arrival Notice, Delivery Order, Debit/Credit notes as generated PDFs.

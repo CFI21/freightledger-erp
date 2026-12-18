@@ -170,3 +170,29 @@ The seeded users are listed under **[Sign in](#sign-in)**. Every demo account st
 - **Security headers** on every response: CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`, `Permissions-Policy`, `Cache-Control: no-store`. Cross-origin state-changing requests are rejected (CSRF) unless the origin is whitelisted via `CORS_ORIGIN`; the session cookie is `HttpOnly; SameSite=Strict` (add `Secure` with `COOKIE_SECURE=1` behind HTTPS). Anonymous `/api/health` returns only `{ ok, time }`.
 - **User management UI** — the Governance view (`7`) has a **Users & roles** card (ADMIN only): create a user (user ID, full name, role, office, initial password), edit role / office / full name / active flag, reset a password, list active sessions and revoke any session. Every signed-in user can **Change my password** there.
 - **API**: `POST /api/auth/login`, `POST /api/auth/logout`, `GET /api/auth/me`, `POST /api/auth/change-password`, `GET /api/auth/sessions`, `POST /api/auth/sessions/:id/revoke`, `GET/POST /api/auth/users`, `POST /api/auth/users/:id`, `GET /api/auth/login-log`.
+
+## Deployment (go live)
+
+The app is one HTTP process (Fastify serves `web/` + `/api`), listens on `PORT`, and keeps its data in a **writable** PGlite directory (`ERP_DB_DIR`, default `data/pgdb_working`). A Docker setup is included:
+
+| File | Purpose |
+|---|---|
+| `Dockerfile` | Node 22 slim image → `npm ci --omit=dev` → `node src/server.mjs`, healthcheck on `GET /api/health`, volume `/app/data` |
+| `docker-compose.yml` | `app` + `caddy` (automatic HTTPS), named volume `freighter_data` for the DB |
+| `Caddyfile` | Reverse proxy for `{$DOMAIN}` (Let's Encrypt / ZeroSSL certs) |
+| `.env.example` | `DOMAIN`, `COOKIE_SECURE=1`, `CORS_ORIGIN`, `SESSION_HOURS`, login throttling |
+
+```bash
+cp .env.example .env        # set DOMAIN=erp.yourdomain.com (DNS A record -> VPS IP)
+docker compose up -d --build
+curl https://erp.yourdomain.com/api/health   # {"ok":true,...}
+```
+
+Production checklist:
+
+- **HTTPS only** — put Caddy/Nginx in front and set `COOKIE_SECURE=1` (the session cookie is `HttpOnly; SameSite=Strict; Secure`). The server trusts `X-Forwarded-*` (`trustProxy`) for rate limiting and origin checks.
+- **Persistent disk** — `ERP_DB_DIR` must survive restarts/redeploys. On the empty database the first start creates the schema and seeds demo users; sign in as `admin` and change every demo password (the log warns while any remains).
+- **Backups** — back up the data directory while the server is stopped: `docker run --rm -v freighter_data:/d -v "$PWD":/b alpine tar czf /b/freightledger-data.tgz -C /d .`
+- **Firewall** — expose only 80/443 (Caddy); the app container port 3000 is not published.
+- **Scale** — PGlite is single-process. Multiple instances / HA need server PostgreSQL (Phase 5 roadmap item; `src/db/pool.mjs` is the only swap point).
+- **Without Docker** — `npm ci --omit=dev`, `PORT=3000 HOST=127.0.0.1 ERP_DB_DIR=/var/lib/freightledger/pgdb COOKIE_SECURE=1 node src/server.mjs` under systemd, with Nginx/Caddy for TLS.
