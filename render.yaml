@@ -4,15 +4,16 @@
 #    trusts the reverse proxy (trustProxy) and the session cookie is HttpOnly + SameSite=Strict.
 #  - Free web services spin down after ~15 min idle and have an EPHEMERAL disk: the PGlite data
 #    directory (ERP_DB_DIR) is recreated on wake, so seeded master data + demo logins come back
-#    fresh. For persistent business data attach a paid disk (uncomment `disk:` below) or host on
-#    any VPS with docker-compose.yml (persistent volume).
+#    fresh. This file keeps the disk block UNCOMMENTED on purpose: `disk:` below attaches the 1 GB
+#    persistent disk (paid add-on, moves the service to the paid `plan: starter` instance).
+#    If you only want a quick free demo instead, comment `disk:`/`plan: starter` back to `plan: free`.
 #  - No paid AI: the rule-based copilot/NL parser works offline. Optional free LLM upgrade:
 #    set GEMINI_API_KEY (Google AI Studio free tier) in the Render dashboard env.
 services:
   - type: web
     name: freightledger-erp
     runtime: node
-    plan: free
+    plan: starter
     region: frankfurt
     buildCommand: npm ci --omit=dev
     startCommand: node src/server.mjs
@@ -37,8 +38,9 @@ services:
       # Optional free LLM upgrade for commands the offline rule parser does not cover.
       - key: GEMINI_API_KEY
         sync: false
-    # --- persistent data (paid disk; uncomment on a paid plan) ---
-    # disk:
-    #   name: freighter-data
-    #   mountPath: /opt/render/project/src/data
-    #   sizeGB: 1
+    # --- persistent data: 1 GB Render disk (paid add-on). Attaching a disk moves the service to
+    # a paid instance at the selected `plan` below (change plan: starter if you want it always-on).
+    disk:
+      name: freighter-data
+      mountPath: /opt/render/project/src/data
+      sizeGB: 1
