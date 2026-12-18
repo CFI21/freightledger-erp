@@ -95,7 +95,7 @@ try {
   log('Operations view opened via keyboard shortcut 8');
 
   const tabs = [
-    ['bookings', ['opSeaExport', 'opSeaImport', 'opAirExport', 'opAirImport']],
+    ['bookings', ['opCreateJob']],
     ['logistics', ['opMilestone', 'opContainerOp', 'opDocs']],
     ['quotes', ['opCreateQuote']],
     ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
@@ -118,27 +118,31 @@ try {
   const job = shipments.shipments[0].job_no;
   const stamp = Date.now().toString().slice(-7);
 
-  // ---------------------------------------------------------------- SEA/AIR bookings
+  // ---------------------------------------------------------------- unified job-mode form
   await page.locator('[data-optab="bookings"]').click();
-  const bookingCases = [
-    ['opSeaExport', 'SEA', 'EXPORT', 'OCEAN_FCL', { vessel_flight: 'MSC AURORA', voyage: 'V-118', mbl_no: `MBL-S-${stamp}`, hbl_no: `HBL-S-${stamp}`, container_no: 'MSCU1234567', container_type: '40HC', pol: 'Jebel Ali', pod: 'Rotterdam', est_sell_freight: 1200, est_buy_freight: 800 }],
-    ['opSeaImport', 'SEA', 'IMPORT', 'OCEAN_LCL', { vessel_flight: 'MAERSK SENTOSA', voyage: 'V-219', mbl_no: `MBL-I-${stamp}`, hbl_no: `HBL-I-${stamp}`, pol: 'Singapore', pod: 'Jebel Ali', est_sell_freight: 900, est_buy_freight: 620 }],
-    ['opAirExport', 'AIR', 'EXPORT', 'AIR', { vessel_flight: 'EK-202', mbl_no: `MAWB-E-${stamp}`, hbl_no: `HAWB-E-${stamp}`, awb_no: `AWB-E-${stamp}`, pol: 'DXB', pod: 'AMS', chargeable_weight: 450, est_sell_freight: 700, est_buy_freight: 480 }],
-    ['opAirImport', 'AIR', 'IMPORT', 'AIR', { vessel_flight: 'SQ-494', mbl_no: `MAWB-I-${stamp}`, hbl_no: `HAWB-I-${stamp}`, awb_no: `AWB-I-${stamp}`, pol: 'SIN', pod: 'DXB', chargeable_weight: 320, est_sell_freight: 650, est_buy_freight: 410 }],
+  const commonJob = (direction) => ({
+    direction,
+    customer_id: 1, office_id: 1,
+    shipper: `Shipper ${stamp}`, consignee: `Consignee ${stamp}`, notify_party: '', carrier_id: '',
+    cargo_desc: `Smoke job ${stamp}`, incoterm: 'FOB',
+    currency: 'USD', fx_rate: 1, est_sell_local: 50, est_buy_local: 20,
+    booking_date: '2026-02-10', override: true, notes: `Smoke ${stamp}`,
+  });
+  const jobCases = [
+    ['SEA', 'EXPORT', 'SE', { ...commonJob('EXPORT'), service_type: 'OCEAN_FCL', vessel_flight: 'MSC AURORA', voyage: 'V-118', mbl_no: `MBL-S-${stamp}`, hbl_no: `HBL-S-${stamp}`, container_no: 'MSCU1234567', container_type: '40HC', pol: 'Jebel Ali', pod: 'Rotterdam', packages: 12, gross_weight: 900, volume_cbm: 18, est_sell_freight: 1200, est_buy_freight: 800 }],
+    ['SEA', 'IMPORT', 'SI', { ...commonJob('IMPORT'), service_type: 'OCEAN_LCL', vessel_flight: 'MAERSK SENTOSA', voyage: 'V-219', mbl_no: `MBL-I-${stamp}`, hbl_no: `HBL-I-${stamp}`, pol: 'Singapore', pod: 'Jebel Ali', packages: 8, gross_weight: 600, volume_cbm: 12, est_sell_freight: 900, est_buy_freight: 620 }],
+    ['AIR', 'EXPORT', 'AE', { ...commonJob('EXPORT'), service_type: 'AIR', vessel_flight: 'EK-202', mbl_no: `MAWB-E-${stamp}`, hbl_no: `HAWB-E-${stamp}`, awb_no: `AWB-E-${stamp}`, pol: 'DXB', pod: 'AMS', packages: 12, gross_weight: 450, chargeable_weight: 450, est_sell_freight: 700, est_buy_freight: 480 }],
+    ['AIR', 'IMPORT', 'AI', { ...commonJob('IMPORT'), service_type: 'AIR', vessel_flight: 'SQ-494', mbl_no: `MAWB-I-${stamp}`, hbl_no: `HAWB-I-${stamp}`, awb_no: `AWB-I-${stamp}`, pol: 'SIN', pod: 'DXB', packages: 10, gross_weight: 320, chargeable_weight: 320, est_sell_freight: 650, est_buy_freight: 410 }],
+    ['LOGISTICS', 'EXPORT', 'LE', { ...commonJob('EXPORT'), service_type: 'ROAD', vessel_flight: 'TRUCK-1', pickup_place: 'Jebel Ali', delivery_place: 'Dubai', pol: 'Jebel Ali', pod: 'Dubai', packages: 6, gross_weight: 1200, volume_cbm: 12, est_sell_freight: 220, est_buy_freight: 140 }],
+    ['WM', 'IMPORT', 'WI', { ...commonJob('IMPORT'), service_type: 'WAREHOUSE', warehouse: 'JEBEL_ALI_CFS', received_at: '2026-02-09', free_days: 7, packages: 4, volume_cbm: 30, pol: 'Jebel Ali', pod: 'Jebel Ali', est_sell_freight: 180, est_buy_freight: 90 }],
+    ['CUSTOMS', 'EXPORT', 'CE', { ...commonJob('EXPORT'), service_type: 'CUSTOMS', mbl_no: `DEC-${stamp}`, vessel_flight: 'MSC AURORA', eta: '2026-02-20', pol: 'DXB', pod: 'DXB', packages: 10, gross_weight: 800, est_sell_freight: 150, est_buy_freight: 60 }],
   ];
-  for (const [button, mode, direction, serviceType, extra] of bookingCases) {
-    await openForm(button);
-    await fill({
-      customer_id: 1, office_id: 1, service_type: serviceType,
-      shipper: `Shipper ${mode} ${direction}`, consignee: `Consignee ${stamp}`,
-      carrier_id: '', pol: extra.pol, pod: extra.pod, cargo_desc: `Smoke ${mode} ${direction} ${stamp}`,
-      packages: 12, gross_weight: 900, volume_cbm: 18, incoterm: 'FOB',
-      currency: 'USD', fx_rate: 1, est_sell_local: 50, est_buy_local: 20,
-      booking_date: '2026-02-10', override: true, notes: `Smoke ${stamp}`,
-      ...extra,
-    });
-    const text = await submitForm(`${mode} ${direction} booking`);
-    assert.match(text, /"job_no"\s*:\s*"(S|A)[EI]-/, `${mode} ${direction}: no generated job number`);
+  for (const [mode, direction, prefix, payload] of jobCases) {
+    await openForm('opCreateJob');
+    await page.locator('#jobMode').selectOption(mode);
+    await fill(payload);
+    const text = await submitForm(`${mode} ${direction} job`);
+    assert.match(text, new RegExp(`"job_no"\\s*:\\s*"${prefix}-`), `${mode} ${direction}: no generated job number`);
     assert.match(text, /"booking_no"\s*:\s*"BK-/, `${mode} ${direction}: no booking number`);
   }
 
@@ -250,7 +254,7 @@ try {
 
   await page.locator('[data-optab="bookings"]').click();
   await page.locator('#view-operations').screenshot({ path: path.join(ROOT, 'preview/operations.png') });
-  await openForm('opSeaExport');
+  await openForm('opCreateJob');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/operations-form.png') });
   await closeModal();
   await page.locator('[data-optab="logistics"]').click();

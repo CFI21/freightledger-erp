@@ -110,20 +110,30 @@ export async function createBooking(tx, p, user) {
  * Direction and mode-specific reference data live in shipment_booking_details.
  */
 export async function createFreightBooking(tx, p, user) {
-  const mode = String(p.mode || '').toUpperCase();
-  const direction = String(p.direction || '').toUpperCase();
-  if (!['SEA', 'AIR'].includes(mode)) fail(422, 'mode must be SEA or AIR');
+  const MODE_MAP = { SEA: 'SEA', AIR: 'AIR', LOGISTICS: 'LOGISTICS', ROAD: 'LOGISTICS', WM: 'WM', WAREHOUSE: 'WM', CUSTOMS: 'CUSTOMS' };
+  const SERVICE_BY_MODE = { SEA: 'OCEAN_FCL', AIR: 'AIR', LOGISTICS: 'ROAD', WM: 'WAREHOUSE', CUSTOMS: 'CUSTOMS' };
+  const PREFIX_BY_MODE = { SEA: 'S', AIR: 'A', LOGISTICS: 'L', WM: 'W', CUSTOMS: 'C' };
+  const FREIGHT_BY_MODE = {
+    SEA: ['OFR', 'Ocean freight'], AIR: ['AFR', 'Air freight'], LOGISTICS: ['TRK', 'Road logistics'],
+    WM: ['STOR', 'Warehouse handling'], CUSTOMS: ['CLR', 'Customs clearance'],
+  };
+  const rawMode = String(p.mode || '').toUpperCase();
+  const mode = MODE_MAP[rawMode];
+  if (!mode) fail(422, `unsupported job mode ${rawMode || '(empty)'}`);
+  const direction = String(p.direction || 'EXPORT').toUpperCase();
   if (!['IMPORT', 'EXPORT'].includes(direction)) fail(422, 'direction must be IMPORT or EXPORT');
-  const serviceType = p.service_type || (mode === 'SEA' ? 'OCEAN_FCL' : 'AIR');
-  if (mode === 'AIR' && serviceType !== 'AIR') fail(422, 'air bookings require AIR service type');
-  if (mode === 'SEA' && !['OCEAN_FCL', 'OCEAN_LCL'].includes(serviceType)) fail(422, 'sea bookings require OCEAN_FCL or OCEAN_LCL');
+  const serviceType = p.service_type || SERVICE_BY_MODE[mode];
+  const ALLOWED_SERVICES = ['OCEAN_FCL', 'OCEAN_LCL', 'AIR', 'ROAD', 'CUSTOMS', 'WAREHOUSE'];
+  if (!ALLOWED_SERVICES.includes(serviceType)) fail(422, `unsupported service_type ${serviceType}`);
+  if (mode === 'AIR' && serviceType !== 'AIR') fail(422, 'air jobs require AIR service type');
+  if (mode === 'SEA' && !['OCEAN_FCL', 'OCEAN_LCL'].includes(serviceType)) fail(422, 'sea jobs require OCEAN_FCL or OCEAN_LCL');
 
   const customer = await getPartner(tx, p.customer_id);
   const office = await getOffice(tx, p.office_id || customer.office_id || 1);
   const carrierId = p.carrier_id || null;
   const bookingDate = p.booking_date || today();
   const ym = String(bookingDate).replace(/-/g, '').slice(0, 6);
-  const prefix = `${mode === 'SEA' ? 'S' : 'A'}${direction === 'EXPORT' ? 'E' : 'I'}`;
+  const prefix = `${PREFIX_BY_MODE[mode]}${direction === 'EXPORT' ? 'E' : 'I'}`;
   const n = await tx.val(`SELECT COUNT(*)::int FROM shipments WHERE job_no LIKE $1`, [`${prefix}-${ym}-%`]);
   const jobNo = p.job_no || `${prefix}-${ym}-${String(n + 1).padStart(4, '0')}`;
   const ccy = p.currency || 'USD';
@@ -172,9 +182,21 @@ export async function createFreightBooking(tx, p, user) {
      bookingDate, p.etd || null, p.eta || null, p.incoterm || null, p.notes || null, user?.id || null]
   );
 
+  let wmReceiptRow = null;
+  if (mode === 'WM') {
+    wmReceiptRow = await wmsReceipt(tx, {
+      shipment_id: s.id,
+      warehouse: p.warehouse || 'JEBEL_ALI_CFS',
+      goods_desc: p.cargo_desc || null,
+      cbm: p.volume_cbm || 0,
+      pallets: p.packages || 0,
+      free_days: p.free_days ?? 7,
+      received_at: p.received_at || bookingDate,
+    }, user);
+  }
+
   const charges = [];
-  const freightCode = mode === 'SEA' ? 'OFR' : 'AFR';
-  const freightLabel = mode === 'SEA' ? 'Ocean freight' : 'Air freight';
+  const [freightCode, freightLabel] = FREIGHT_BY_MODE[mode];
   const estimateLines = [
     ['SELL', freightCode, p.est_sell_freight, `${freightLabel} sell`],
     ['COST', freightCode, p.est_buy_freight, `${freightLabel} buy`],
@@ -211,6 +233,7 @@ export async function createFreightBooking(tx, p, user) {
     booking: booked.booking,
     details,
     credit: booked.credit,
+    wm_receipt: wmReceiptRow ? { id: wmReceiptRow.id, receipt_no: wmReceiptRow.receipt_no } : null,
     charges: charges.map((c) => ({ id: c.id, charge_code: c.charge_code, layer: c.layer, amount: c.amount, status: c.status })),
   };
 }

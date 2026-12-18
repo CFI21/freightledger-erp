@@ -48,27 +48,36 @@ const closeModal = () => $('#modal').classList.add('hidden');
 function resultModal(title, result) {
   modal(title, `<pre>${esc(JSON.stringify(result, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]);
 }
-/** Generic transactional form: fields -> JSON payload -> API call, with result shown in a modal. */
-function formModal(title, fields, onSubmit, submitLabel = 'Submit') {
-  const html = `<div class="form-row">${fields.map((f) => {
+function formFieldsHtml(fields) {
+  return `<div class="form-row">${fields.map((f) => {
     const id = `f_${f.id}`;
     if (f.type === 'checkbox') return `<label class="checkline"><input id="${id}" type="checkbox" ${f.value ? 'checked' : ''}> ${esc(f.label)}</label>`;
     if (f.type === 'select') return `<label class="field">${esc(f.label)}<select id="${id}">${(f.options || []).map(([v, l]) => `<option value="${esc(v)}" ${String(f.value ?? '') === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
     if (f.type === 'textarea') return `<label class="field" style="flex:1;min-width:260px">${esc(f.label)}<textarea id="${id}" rows="3">${esc(f.value || '')}</textarea></label>`;
     return `<label class="field">${esc(f.label)}<input id="${id}" type="${f.type || 'text'}" step="${f.step || 'any'}" value="${esc(f.value ?? '')}" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}></label>`;
   }).join('')}</div>`;
-  modal(title, html, [
+}
+function collectFormFields(fields) {
+  const body = {};
+  for (const f of fields) {
+    const el = $(`#f_${f.id}`);
+    if (!el) continue;
+    if (f.type === 'checkbox') body[f.id] = el.checked;
+    else if (f.type === 'number') body[f.id] = el.value === '' ? '' : Number(el.value);
+    else if (f.type === 'json') {
+      try { body[f.id] = JSON.parse(el.value || '{}'); }
+      catch { toast(`${f.label} must be valid JSON`, 'error'); return null; }
+    } else body[f.id] = el.value;
+  }
+  return body;
+}
+/** Generic transactional form: fields -> JSON payload -> API call, with result shown in a modal. */
+function formModal(title, fields, onSubmit, submitLabel = 'Submit') {
+  modal(title, formFieldsHtml(fields), [
     { label: 'Cancel', class: 'quiet', run: closeModal },
     { label: submitLabel, run: async () => {
-      const body = {};
-      for (const f of fields) {
-        const el = $(`#f_${f.id}`);
-        if (!el) continue;
-        if (f.type === 'checkbox') body[f.id] = el.checked;
-        else if (f.type === 'number') body[f.id] = el.value === '' ? '' : Number(el.value);
-        else if (f.type === 'json') { try { body[f.id] = JSON.parse(el.value || '{}'); } catch { toast(`${f.label} must be valid JSON`, 'error'); return; } }
-        else body[f.id] = el.value;
-      }
+      const body = collectFormFields(fields);
+      if (!body) return;
       try { const r = await onSubmit(body); closeModal(); resultModal(`${title} — result`, r); await refresh(); }
       catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
@@ -191,7 +200,7 @@ function renderShipments() {
   const selected = state.shipments[state.shipmentIndex];
   $('#view-shipments').innerHTML = `
     <div class="page-head"><div><h1>Operational Shipment Sheet</h1><p>Estimated → Accrued → Actual revenue & cost on one Job ID spine</p></div>
-      <div class="actions"><button class="btn quiet" id="newShipment">+ New shipment</button><button class="btn quiet" id="newBooking">+ SEA/AIR booking</button><button class="btn" id="openShipment">Open ${esc(selected.job_no)} ↵</button></div></div>
+      <div class="actions"><button class="btn quiet" id="newShipment">+ New shipment</button><button class="btn quiet" id="newBooking">+ Create job</button><button class="btn" id="openShipment">Open ${esc(selected.job_no)} ↵</button></div></div>
     <div class="grid split">
       <div class="card ship-list"><h2>Jobs <span class="delta">J/K to move</span></h2><div class="scroll">${list}</div></div>
       <div id="shipment-detail" class="card"><div class="spinner"></div> Loading ${esc(selected.job_no)}…</div>
@@ -529,66 +538,123 @@ const chargeOpts = () => state.meta.charge_codes.map((c) => [c.code, `${c.code} 
 const ccyOpts = () => [['USD', 'USD'], ['AED', 'AED'], ['EUR', 'EUR']];
 const opCard = (id, title, desc, label) => `<div class="card op-card"><h3>${esc(title)}</h3><p>${esc(desc)}</p><button class="btn" id="${id}">${esc(label)}</button></div>`;
 
-/** Shared SEA/AIR × IMPORT/EXPORT booking form — posts one transactional Job ID + booking. */
-function freightBookingForm(mode, direction) {
-  const sea = mode === 'SEA';
-  const title = `${sea ? 'Sea' : 'Air'} ${direction.toLowerCase()} booking`;
+const JOB_MODES = [
+  ['SEA', 'SEA — ocean FCL / LCL'], ['AIR', 'AIR — air freight'], ['LOGISTICS', 'LOGISTICS — road haulage'],
+  ['WM', 'WM — warehouse'], ['CUSTOMS', 'CUSTOMS — clearance'],
+];
+const JOB_FREIGHT_LABEL = { SEA: 'ocean freight', AIR: 'air freight', LOGISTICS: 'road haulage', WM: 'warehouse handling', CUSTOMS: 'clearance' };
+
+/** Fields for one job mode. The mode selector re-renders this set dynamically. */
+function jobModeFields(mode, direction) {
+  const fixed = (code, label) => ({ id: 'service_type', label: 'Service', type: 'select', options: [[code, label]] });
   const fields = [
     { id: 'customer_id', label: 'Customer', type: 'select', options: customerOpts() },
     { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
-    { id: 'service_type', label: 'Service', type: 'select', options: sea ? [['OCEAN_FCL', 'FCL'], ['OCEAN_LCL', 'LCL']] : [['AIR', 'Air freight']] },
+    { id: 'direction', label: 'Flow', type: 'select', options: [['EXPORT', 'Export / outbound'], ['IMPORT', 'Import / inbound']], value: direction },
     { id: 'shipper', label: 'Shipper' },
     { id: 'consignee', label: 'Consignee' },
     { id: 'notify_party', label: 'Notify party' },
-    { id: 'carrier_id', label: sea ? 'Carrier / line' : 'Airline', type: 'select', options: [['', '— none —'], ...vendorOpts()] },
-    { id: 'pol', label: direction === 'EXPORT' ? 'Loading port / airport (POL)' : 'Origin port / airport (POL)' },
-    { id: 'pod', label: direction === 'EXPORT' ? 'Discharge port / airport (POD)' : 'Destination port / airport (POD)' },
-    { id: 'etd', label: sea ? 'ETD' : 'Flight date', type: 'date' },
-    { id: 'eta', label: 'ETA', type: 'date' },
-    { id: 'vessel_flight', label: sea ? 'Vessel' : 'Flight no' },
-    { id: 'voyage', label: sea ? 'Voyage' : 'Routing' },
-    { id: 'mbl_no', label: sea ? 'MBL no' : 'MAWB no' },
-    { id: 'hbl_no', label: sea ? 'HBL no' : 'HAWB no' },
+    { id: 'carrier_id', label: mode === 'AIR' ? 'Airline' : mode === 'CUSTOMS' ? 'Customs broker' : 'Carrier / line', type: 'select', options: [['', '— none —'], ...vendorOpts()] },
   ];
-  if (!sea) fields.push({ id: 'awb_no', label: 'AWB no' });
-  if (sea) fields.push(
+  if (mode === 'SEA') fields.push(
+    { id: 'service_type', label: 'Service', type: 'select', options: [['OCEAN_FCL', 'FCL'], ['OCEAN_LCL', 'LCL']] },
+    { id: 'vessel_flight', label: 'Vessel' }, { id: 'voyage', label: 'Voyage' },
+    { id: 'mbl_no', label: 'MBL no' }, { id: 'hbl_no', label: 'HBL no' },
     { id: 'container_no', label: 'Container no' },
-    { id: 'container_type', label: 'Container type', type: 'select', options: [['', '— none —'], ['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['LCL', 'LCL']] }
-  );
-  fields.push(
+    { id: 'container_type', label: 'Container type', type: 'select', options: [['', '— none —'], ['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['LCL', 'LCL']] },
     { id: 'packages', label: 'Packages', type: 'number', value: 0 },
     { id: 'gross_weight', label: 'Gross weight (kg)', type: 'number', value: 0 },
-    { id: 'chargeable_weight', label: 'Chargeable weight (kg)', type: 'number', value: 0 },
-    { id: 'volume_cbm', label: 'Volume (CBM)', type: 'number', value: 0 },
+    { id: 'volume_cbm', label: 'Volume (CBM)', type: 'number', value: 0 }
+  );
+  if (mode === 'AIR') fields.push(
+    fixed('AIR', 'Air freight'),
+    { id: 'vessel_flight', label: 'Flight no' },
+    { id: 'mbl_no', label: 'MAWB no' }, { id: 'hbl_no', label: 'HAWB no' }, { id: 'awb_no', label: 'AWB no' },
+    { id: 'packages', label: 'Packages', type: 'number', value: 0 },
+    { id: 'gross_weight', label: 'Gross weight (kg)', type: 'number', value: 0 },
+    { id: 'chargeable_weight', label: 'Chargeable weight (kg)', type: 'number', value: 0 }
+  );
+  if (mode === 'LOGISTICS') fields.push(
+    fixed('ROAD', 'Road haulage'),
+    { id: 'vessel_flight', label: 'Vehicle / driver' },
+    { id: 'pickup_place', label: 'Pickup location' }, { id: 'delivery_place', label: 'Delivery location' },
+    { id: 'packages', label: 'Packages', type: 'number', value: 0 },
+    { id: 'gross_weight', label: 'Gross weight (kg)', type: 'number', value: 0 },
+    { id: 'volume_cbm', label: 'Volume (CBM)', type: 'number', value: 0 }
+  );
+  if (mode === 'WM') fields.push(
+    fixed('WAREHOUSE', 'Warehouse'),
+    { id: 'warehouse', label: 'Warehouse', value: 'JEBEL_ALI_CFS' },
+    { id: 'received_at', label: 'Received date', type: 'date', value: TODAY() },
+    { id: 'free_days', label: 'Free days', type: 'number', value: 7 },
+    { id: 'packages', label: 'Pallets', type: 'number', value: 0 },
+    { id: 'volume_cbm', label: 'Volume (CBM)', type: 'number', value: 0 }
+  );
+  if (mode === 'CUSTOMS') fields.push(
+    fixed('CUSTOMS', 'Customs clearance'),
+    { id: 'mbl_no', label: 'Declaration / entry no' },
+    { id: 'vessel_flight', label: 'Vessel / flight' },
+    { id: 'eta', label: 'Clearance date', type: 'date' },
+    { id: 'packages', label: 'Packages', type: 'number', value: 0 },
+    { id: 'gross_weight', label: 'Gross weight (kg)', type: 'number', value: 0 }
+  );
+  const freight = JOB_FREIGHT_LABEL[mode] || 'freight';
+  fields.push(
+    { id: 'pol', label: direction === 'EXPORT' ? 'Loading point / origin (POL)' : 'Foreign origin (POL)' },
+    { id: 'pod', label: direction === 'EXPORT' ? 'Destination (POD)' : 'Local destination (POD)' },
     { id: 'cargo_desc', label: 'Cargo description' },
     { id: 'incoterm', label: 'Incoterm', type: 'select', options: [['', '— none —'], ['EXW', 'EXW'], ['FCA', 'FCA'], ['FOB', 'FOB'], ['CIF', 'CIF'], ['DAP', 'DAP'], ['DDP', 'DDP']] },
     { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
     { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
-    { id: 'est_sell_freight', label: sea ? 'Est. sell ocean freight' : 'Est. sell air freight', type: 'number', value: 0 },
-    { id: 'est_buy_freight', label: sea ? 'Est. buy ocean freight' : 'Est. buy air freight', type: 'number', value: 0 },
+    { id: 'est_sell_freight', label: `Est. sell ${freight}`, type: 'number', value: 0 },
+    { id: 'est_buy_freight', label: `Est. buy ${freight}`, type: 'number', value: 0 },
     { id: 'est_sell_local', label: 'Est. sell local charges', type: 'number', value: 0 },
     { id: 'est_buy_local', label: 'Est. buy local charges', type: 'number', value: 0 },
-    { id: 'booking_date', label: 'Booking date', type: 'date', value: TODAY() },
+    { id: 'booking_date', label: 'Job date', type: 'date', value: TODAY() },
     { id: 'override', label: 'Manager credit override', type: 'checkbox' },
     { id: 'notes', label: 'Notes', type: 'textarea' }
   );
-  formModal(title, fields, (b) => post('/api/bookings/freight', { ...b, mode, direction }), 'Create booking');
+  return fields;
+}
+
+/** One job-creation form: job mode drives the fields and the job prefix. */
+function jobModeForm() {
+  const renderFields = (mode) => {
+    const direction = $('#f_direction')?.value || 'EXPORT';
+    $('#jobModeFields').innerHTML = formFieldsHtml(jobModeFields(mode, direction));
+  };
+  modal('Create job — choose job mode',
+    `<div class="form-row"><label class="field">Job mode<select id="jobMode">${JOB_MODES.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select></label></div>
+     <div id="jobModeFields" style="margin-top:12px"></div>`, [
+    { label: 'Cancel', class: 'quiet', run: closeModal },
+    { label: 'Create job', run: async () => {
+      const mode = $('#jobMode').value;
+      const body = collectFormFields(jobModeFields(mode, $('#f_direction')?.value || 'EXPORT'));
+      if (!body) return;
+      const direction = body.direction || 'EXPORT';
+      delete body.direction;
+      try {
+        const r = await post('/api/bookings/freight', { ...body, mode, direction });
+        closeModal(); resultModal(`Create ${mode} job — result`, r); await refresh();
+      } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+    } },
+  ]);
+  $('#jobMode').onchange = (e) => renderFields(e.target.value);
+  renderFields('SEA');
 }
 
 function renderOperations() {
   const tabs = [
-    ['bookings', 'SEA / AIR Bookings'], ['logistics', 'Logistics'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
+    ['bookings', 'Create Job · Modes'], ['logistics', 'Logistics'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
     ['adjustments', 'Vouchers & FX'], ['interoffice', 'Inter-Office'], ['agents', 'Sub-Agents'],
   ];
   const t = state.operationsTab;
   let body = '';
   if (t === 'bookings') {
     body = `<div class="grid ops">
-      ${opCard('opSeaExport', 'Sea export booking', 'FCL/LCL export job: shipper, carrier, POL/POD, vessel, MBL/HBL and estimates.', 'New sea export')}
-      ${opCard('opSeaImport', 'Sea import booking', 'FCL/LCL import job: overseas origin, consignee, vessel and landed-cost estimates.', 'New sea import')}
-      ${opCard('opAirExport', 'Air export booking', 'Export air waybill: flight, MAWB/HAWB, airports, chargeable weight and estimates.', 'New air export')}
-      ${opCard('opAirImport', 'Air import booking', 'Import air waybill: origin airport, consignee, flight, AWB and estimates.', 'New air import')}
-    </div><div class="card" style="margin-top:14px"><h3>Booking register</h3><div class="scroll"><table><thead><tr><th>Booking</th><th>Job</th><th>Mode</th><th>Direction</th><th>Route</th><th class="num">Est. sell</th><th>Status</th><th></th></tr></thead><tbody>
+      ${opCard('opCreateJob', 'Create job', 'One form for AIR, SEA, LOGISTICS, WM and CUSTOMS. Mode switches the fields, service and job prefix.', 'New job')}
+      <div class="card op-card"><h3>Job modes</h3><p><b>SEA</b> SE- / SI- · <b>AIR</b> AE- / AI- · <b>LOGISTICS</b> LE- / LI- · <b>WM</b> WE- / WI- · <b>CUSTOMS</b> CE- / CI-. Each job carries estimated sell/buy, credit gate and a confirmed booking on the same Job ID spine.</p></div>
+    </div><div class="card" style="margin-top:14px"><h3>Job register</h3><div class="scroll"><table><thead><tr><th>Booking</th><th>Job</th><th>Mode</th><th>Direction</th><th>Route</th><th class="num">Est. sell</th><th>Status</th><th></th></tr></thead><tbody>
       ${state.bookings.map((b) => `<tr><td>${esc(b.booking_no)}</td><td><b>${esc(b.job_no)}</b></td><td>${esc(b.mode || (String(b.service_type).startsWith('OCEAN') ? 'SEA' : b.service_type === 'AIR' ? 'AIR' : '—'))}</td><td>${esc(b.direction || '—')}</td><td>${esc(b.origin || '—')} → ${esc(b.destination || '—')}</td><td class="num">${esc(money(b.est_sell))}</td><td><span class="pill ${esc(b.status)}">${esc(b.status)}</span></td><td class="actions"><button class="btn quiet openBooking" data-job="${esc(b.job_no)}">Open job</button></td></tr>`).join('') || '<tr><td colspan="8">No bookings yet — create one above</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'logistics') {
     body = `<div class="grid ops">
@@ -643,10 +709,7 @@ function renderOperations() {
   const bind = (id, fn) => { const el = $(`#${id}`); if (el) el.onclick = fn; };
 
   if (t === 'bookings') {
-    bind('opSeaExport', () => freightBookingForm('SEA', 'EXPORT'));
-    bind('opSeaImport', () => freightBookingForm('SEA', 'IMPORT'));
-    bind('opAirExport', () => freightBookingForm('AIR', 'EXPORT'));
-    bind('opAirImport', () => freightBookingForm('AIR', 'IMPORT'));
+    bind('opCreateJob', jobModeForm);
     $$('.openBooking').forEach((b) => b.onclick = () => { state.selectedShipment = b.dataset.job; setView('shipments'); });
   }
   if (t === 'logistics') {

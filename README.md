@@ -23,7 +23,7 @@ Useful environment variables:
 
 ### Step 1 — Unified schema + Logistics CoA
 - `src/db/schema.sql` — organisations, partners, shipments/charges, WMS, fleet/HR, GL, settlements, event outbox, AI documents, bank reconciliation, audit/governance.
-- `src/db/booking_ext.sql` — additive migration for SEA/AIR × IMPORT/EXPORT booking metadata (applied with `IF NOT EXISTS`; existing databases are never rebuilt).
+- `src/db/booking_ext.sql`, `src/db/booking_modes.sql` — additive migrations for job-mode metadata (SEA/AIR/LOGISTICS/WM/CUSTOMS) and import/export flow. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
 - `NUMERIC(18,4)` money and `NUMERIC(18,8)` FX; deferred DB constraint triggers enforce balanced vouchers in voucher, transaction and base currency.
 - `src/db/coa_seed.sql` — 54 accounts across Assets / Liabilities / Revenue / COGS / expenses, charge-code → revenue/cost account mapping, free-time slabs.
 
@@ -43,7 +43,7 @@ Useful environment variables:
 ### Step 4 — Application
 - `src/server.mjs` — Fastify routes covering masters, freight bookings, quotes, shipments, events, GL, settlements, inter-office, WMS, fleet, payroll, reports, AI, bank import and dashboard.
 - `web/` — keyboard-first split-screen console:
-  - **Operations Forms** — SEA/AIR import & export bookings, Logistics (milestones, container stuffing/destuffing, BL/AWB references), quotes, WMS, fleet/HR, JV/FX/period control, inter-office and sub-agent forms. Every button calls the same transactional API as the rest of the ERP.
+  - **Operations Forms** — one unified **Create Job** form with a job-mode selector (SEA, AIR, LOGISTICS, WM, CUSTOMS) and import/export flow, plus Logistics (milestones, container stuffing/destuffing, BL/AWB references), quotes, WMS, fleet/HR, JV/FX/period control, inter-office and sub-agent forms. Every button calls the same transactional API as the rest of the ERP.
   - **Dashboard** — TB/BS/P&L invariants, AR aging, anomalies, shipment margins.
   - **Shipment sheet** — Estimated / Accrued / Actual / live margin, charge grid, timeline, invoice & milestone actions.
   - **AI voucher entry** — document viewer beside the confidence-scored extraction grid.
@@ -53,7 +53,7 @@ Useful environment variables:
 
 ### Freight booking creation
 
-`POST /api/bookings/freight` creates, in one transaction, a Job ID (`SE-`/`SI-`/`AE-`/`AI-` prefix), SEA or AIR reference data (vessel/flight, MBL/MAWB, HBL/HAWB, container or AWB), estimated sell/buy freight and local charges, a credit-gated confirmed booking and the `BOOKING` milestone. `GET /api/bookings` returns the booking register. The four forms live under **Operations Forms → SEA / AIR Bookings** and are also reachable from **Shipments → + SEA/AIR booking**.
+`POST /api/bookings/freight` creates, in one transaction, a Job ID (`SE-`/`SI-`, `AE-`/`AI-`, `LE-`/`LI-`, `WE-`/`WI-`, `CE-`/`CI-`), mode-specific reference data (sea vessel/MBL/HBL/container, air flight/MAWB/HAWB/AWB, road vehicle/pickup-delivery, warehouse receipt, customs declaration), estimated sell/buy charges, a credit-gated confirmed booking and the `BOOKING` milestone. `GET /api/bookings` returns the job register. One dynamic form lives under **Operations Forms → Create Job · Modes** and is also reachable from **Shipments → + Create job**.
 
 **Operations Forms → Logistics** adds three more forms:
 
