@@ -1,0 +1,21 @@
+{
+  "name": "freightledger-erp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "seed": "node src/seed.mjs",
+    "test": "node test/run-tests.mjs"
+  },
+  "dependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@fastify/cors": "^11.4.3",
+    "@fastify/static": "^11.0.0",
+    "fastify": "^5.12.10",
+    "multer": "^2.5.0",
+    "pdf-parse": "^2.4.5",
+    "playwright": "^1.66.0",
+    "xlsx": "^0.18.5"
+  }
+}

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FreightLedger ERP</title>
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">FL</span><div><strong>FreightLedger</strong><small>AI-Native Logistics ERP</small></div></div>
+    <div class="command-wrap">
+      <span class="kbd">⌘K</span>
+      <input id="cmd" type="text" autocomplete="off" placeholder='Try: "Post $1,850 ocean freight bill from MSC for Job #SHP-3012 under Rotterdam branch and reverse accrual"' />
+      <span id="cmd-status" class="cmd-status">AI command bar</span>
+    </div>
+    <div class="top-actions">
+      <label class="filter">Office <select id="officeFilter"><option value="">All offices</option></select></label>
+      <label class="filter">Currency <select id="currencyFilter"><option value="">All currencies</option><option>USD</option><option>AED</option><option>EUR</option></select></label>
+      <label class="filter">User <select id="userFilter"></select></label>
+      <button id="refreshBtn" class="btn quiet" title="Refresh (R)">↻</button>
+    </div>
+  </header>
+
+  <div class="shell">
+    <nav class="sidebar" id="nav">
+      <div class="nav-group">
+        <button data-view="dashboard" class="nav-item active"><span>▦</span><b>Dashboard</b><kbd>1</kbd></button>
+        <button data-view="shipments" class="nav-item"><span>▣</span><b>Shipments</b><kbd>2</kbd></button>
+        <button data-view="voucher" class="nav-item"><span>◫</span><b>AI Voucher Entry</b><kbd>3</kbd></button>
+        <button data-view="settlement" class="nav-item"><span>⇄</span><b>Settlement Matrix</b><kbd>4</kbd></button>
+        <button data-view="bank" class="nav-item"><span>▤</span><b>Bank Reconciliation</b><kbd>5</kbd></button>
+        <button data-view="reports" class="nav-item"><span>◧</span><b>Financial Reports</b><kbd>6</kbd></button>
+        <button data-view="governance" class="nav-item"><span>◉</span><b>Governance</b><kbd>7</kbd></button>
+      </div>
+      <div class="nav-foot">
+        <div class="health" id="health"><span class="dot"></span> Connecting…</div>
+        <div class="shortcuts"><kbd>/</kbd> command · <kbd>J/K</kbd> move · <kbd>Enter</kbd> open · <kbd>R</kbd> refresh</div>
+      </div>
+    </nav>
+
+    <main id="main">
+      <section class="view" id="view-dashboard"></section>
+      <section class="view hidden" id="view-shipments"></section>
+      <section class="view hidden" id="view-voucher"></section>
+      <section class="view hidden" id="view-settlement"></section>
+      <section class="view hidden" id="view-bank"></section>
+      <section class="view hidden" id="view-reports"></section>
+      <section class="view hidden" id="view-governance"></section>
+    </main>
+  </div>
+
+  <div id="modal" class="modal hidden"><div class="modal-card" id="modal-card"></div></div>
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
