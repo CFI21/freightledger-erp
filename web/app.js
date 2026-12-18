@@ -13,7 +13,7 @@ const state = {
   view: 'dashboard', user: 'admin', office: '', currency: '', from: '', to: '',
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
-  vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], operationsTab: 'bookings',
+  vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
 };
 
 async function request(url, opts = {}) {
@@ -120,6 +120,7 @@ async function refresh() {
     get('/api/wms/receipts?limit=50').then((d) => state.receipts = d.receipts),
     get('/api/bookings?limit=50').then((d) => state.bookings = d.bookings).catch(() => { state.bookings = []; }),
     get('/api/logistics/container-operations?limit=50').then((d) => state.containerOps = d.operations).catch(() => { state.containerOps = []; }),
+    get('/api/logistics/trade-documents?limit=50').then((d) => state.tradeDocs = d.documents).catch(() => { state.tradeDocs = []; }),
   ];
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
@@ -643,6 +644,87 @@ function jobModeForm() {
   renderFields('SEA');
 }
 
+// ---------------------------------------------------------------- TRADE DOCUMENTS
+const TRADE_DOCS = [
+  ['CUSTOMS_DECLARATION', 'Customs declaration'], ['PACKING_LIST', 'Packing list'],
+  ['MANIFEST', 'Manifest'], ['DELIVERY_ORDER', 'Delivery order'],
+];
+function tradeDocFields(type, values = {}) {
+  const v = (id, fallback = '') => values[id] !== undefined && values[id] !== null ? values[id] : fallback;
+  const fields = [
+    { id: 'shipment_id', label: 'Shipment / Job', type: 'select', options: shipmentOpts(), value: v('shipment_id') },
+    { id: 'doc_no', label: 'Document no (blank = auto)', value: v('doc_no') },
+    { id: 'issue_date', label: 'Issue date', type: 'date', value: v('issue_date', TODAY()) },
+    { id: 'status', label: 'Status', type: 'select', options: [['ISSUED', 'Issued'], ['DRAFT', 'Draft'], ['SURRENDERED', 'Surrendered'], ['CLEARED', 'Cleared'], ['CANCELLED', 'Cancelled']], value: v('status', 'ISSUED') },
+    { id: 'port', label: 'Port / location', value: v('port') },
+    { id: 'reference_no', label: 'BL / AWB reference', value: v('reference_no') },
+  ];
+  if (type === 'CUSTOMS_DECLARATION') fields.push(
+    { id: 'entry_type', label: 'Entry type', type: 'select', options: [['EXPORT', 'Export'], ['IMPORT', 'Import'], ['TRANSIT', 'Transit']], value: v('entry_type', 'EXPORT') },
+    { id: 'customs_code', label: 'HS / customs code', value: v('customs_code') },
+    { id: 'packages', label: 'Packages', type: 'number', value: v('packages', 0) },
+    { id: 'gross_weight', label: 'Gross weight (kg)', type: 'number', value: v('gross_weight', 0) },
+    { id: 'release_date', label: 'Clearance date', type: 'date', value: v('release_date') }
+  );
+  if (type === 'PACKING_LIST') fields.push(
+    { id: 'packing_marks', label: 'Packing marks', value: v('packing_marks') },
+    { id: 'packages', label: 'Packages', type: 'number', value: v('packages', 0) },
+    { id: 'gross_weight', label: 'Gross weight (kg)', type: 'number', value: v('gross_weight', 0) },
+    { id: 'volume_cbm', label: 'Volume (CBM)', type: 'number', value: v('volume_cbm', 0) },
+    { id: 'container_no', label: 'Container no', value: v('container_no') }
+  );
+  if (type === 'MANIFEST') fields.push(
+    { id: 'vessel_flight', label: 'Vessel / flight', value: v('vessel_flight') },
+    { id: 'voyage', label: 'Voyage', value: v('voyage') },
+    { id: 'bl_count', label: 'BL / AWB count', type: 'number', value: v('bl_count', 0) },
+    { id: 'container_no', label: 'Container no', value: v('container_no') }
+  );
+  if (type === 'DELIVERY_ORDER') fields.push(
+    { id: 'container_no', label: 'Container no', value: v('container_no') },
+    { id: 'consignee', label: 'Release to', value: v('consignee') },
+    { id: 'packages', label: 'Packages', type: 'number', value: v('packages', 0) },
+    { id: 'release_date', label: 'Release date', type: 'date', value: v('release_date') }
+  );
+  fields.push(
+    { id: 'cargo_desc', label: 'Cargo description', value: v('cargo_desc') },
+    { id: 'fee_amount', label: 'Fee (job currency)', type: 'number', value: v('fee_amount', 0) },
+    { id: 'notes', label: 'Notes', type: 'textarea', value: v('notes') }
+  );
+  return fields;
+}
+
+/** One dynamic trade-document form: the document type switches the field set. */
+function tradeDocForm() {
+  const readValues = () => {
+    const out = {};
+    for (const f of tradeDocFields($('#tradeDocType')?.value || 'CUSTOMS_DECLARATION')) {
+      const el = $(`#f_${f.id}`);
+      if (el) out[f.id] = el.value;
+    }
+    return out;
+  };
+  const renderFields = (type) => {
+    const values = $('#f_shipment_id') ? readValues() : {};
+    $('#tradeDocFields').innerHTML = formFieldsHtml(tradeDocFields(type, values));
+  };
+  modal('Trade documents — issue against Job ID',
+    `<div class="form-row"><label class="field">Document type<select id="tradeDocType">${TRADE_DOCS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select></label></div>
+     <div id="tradeDocFields" style="margin-top:12px"></div>`, [
+    { label: 'Cancel', class: 'quiet', run: closeModal },
+    { label: 'Issue document', run: async () => {
+      const type = $('#tradeDocType').value;
+      const body = collectFormFields(tradeDocFields(type));
+      if (!body) return;
+      try {
+        const r = await post('/api/logistics/trade-documents', { ...body, doc_type: type });
+        closeModal(); resultModal(`Issue ${TRADE_DOCS.find(([v]) => v === type)?.[1] || type} — result`, r); await refresh();
+      } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+    } },
+  ]);
+  $('#tradeDocType').onchange = (e) => renderFields(e.target.value);
+  renderFields('CUSTOMS_DECLARATION');
+}
+
 function renderOperations() {
   const tabs = [
     ['bookings', 'Create Job · Modes'], ['logistics', 'Logistics'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
@@ -660,8 +742,12 @@ function renderOperations() {
     body = `<div class="grid ops">
       ${opCard('opMilestone', 'Logistics milestone', 'Departure, arrival, customs cleared, DO release, POD or job close.', 'Post milestone')}
       ${opCard('opContainerOp', 'Container stuffing', 'Stuffing / destuffing with billable handling charge on the Job ID.', 'Post operation')}
-      ${opCard('opDocs', 'BL / AWB documents', 'Update master and house BL/AWB, vessel/flight, container and routing.', 'Save references')}
-    </div><div class="card" style="margin-top:14px"><h3>Container operations</h3><div class="scroll"><table><thead><tr><th>Job</th><th>Type</th><th class="num">Containers</th><th class="num">Rate</th><th class="num">Amount</th><th>Executed</th><th>Billed</th></tr></thead><tbody>
+      ${opCard('opDocs', 'BL / AWB references', 'Update master and house BL/AWB, vessel/flight, container and routing.', 'Save references')}
+      ${opCard('opTradeDoc', 'Trade documents', 'One form for customs declaration, packing list, manifest and delivery order — fee posts to the Job ID.', 'Issue document')}
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Trade documents</h3><div class="scroll"><table><thead><tr><th>Job</th><th>Type</th><th>Document no</th><th>Issued</th><th>Status</th><th class="num">Fee</th><th>Port</th></tr></thead><tbody>
+      ${state.tradeDocs.map((d) => `<tr><td><b>${esc(d.job_no)}</b></td><td>${esc(d.doc_type.replace(/_/g, ' '))}</td><td>${esc(d.doc_no)}</td><td>${esc(String(d.issue_date).slice(0, 10))}</td><td><span class="pill ${esc(d.status.toLowerCase())}">${esc(d.status)}</span></td><td class="num">${esc(money(d.fee_amount))}</td><td>${esc(d.port || '—')}</td></tr>`).join('') || '<tr><td colspan="7">No trade documents yet</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Container operations</h3><div class="scroll"><table><thead><tr><th>Job</th><th>Type</th><th class="num">Containers</th><th class="num">Rate</th><th class="num">Amount</th><th>Executed</th><th>Billed</th></tr></thead><tbody>
       ${state.containerOps.map((o) => `<tr><td><b>${esc(o.job_no)}</b></td><td>${esc(o.op_type)}</td><td class="num">${esc(o.containers)}</td><td class="num">${esc(money(o.rate_per_container))}</td><td class="num">${esc(money(o.amount))}</td><td>${esc(String(o.executed_at).slice(0, 10))}</td><td>${o.billed ? '✓' : '—'}</td></tr>`).join('') || '<tr><td colspan="7">No container operations yet</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'quotes') {
     body = `<div class="grid ops">
@@ -746,6 +832,7 @@ function renderOperations() {
       { id: 'eta', label: 'ETA', type: 'date' },
       { id: 'incoterm', label: 'Incoterm', type: 'select', options: [['', '— none —'], ['EXW', 'EXW'], ['FCA', 'FCA'], ['FOB', 'FOB'], ['CIF', 'CIF'], ['DAP', 'DAP'], ['DDP', 'DDP']] },
     ], (b) => post('/api/logistics/documents', b), 'Save references'));
+    bind('opTradeDoc', tradeDocForm);
   }
   if (t === 'quotes') {
     bind('opCreateQuote', () => formModal('Create quote', [

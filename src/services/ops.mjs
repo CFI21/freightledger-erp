@@ -680,3 +680,91 @@ export async function updateShippingDocuments(tx, p, user) {
     documents: Object.fromEntries(fields.map((f) => [f, updated[f] ?? null])),
   };
 }
+
+// ---------------------------------------------------------------- TRADE DOCUMENTS
+const TRADE_DOC_TYPES = {
+  CUSTOMS_DECLARATION: { prefix: 'CD', label: 'Customs declaration', charge: 'CLR' },
+  PACKING_LIST: { prefix: 'PL', label: 'Packing list', charge: 'DOC' },
+  MANIFEST: { prefix: 'MF', label: 'Manifest', charge: 'DOC' },
+  DELIVERY_ORDER: { prefix: 'DO', label: 'Delivery order', charge: 'DOC' },
+};
+const docNumber = (v) => (v === '' || v === undefined || v === null ? null : Number(v));
+
+/** Issue a customs declaration / packing list / manifest / delivery order against one Job ID. */
+export async function createTradeDocument(tx, p, user) {
+  const s = await getShipment(tx, p.shipment_id);
+  const type = String(p.doc_type || '').toUpperCase();
+  const meta = TRADE_DOC_TYPES[type];
+  if (!meta) fail(422, `doc_type must be one of ${Object.keys(TRADE_DOC_TYPES).join(', ')}`);
+  const status = String(p.status || 'ISSUED').toUpperCase();
+  if (!['DRAFT', 'ISSUED', 'SURRENDERED', 'CLEARED', 'CANCELLED'].includes(status)) fail(422, 'invalid document status');
+
+  const n = await tx.val(`SELECT COUNT(*)::int FROM logistics_trade_documents WHERE shipment_id=$1 AND doc_type=$2`, [s.id, type]);
+  const docNo = String(p.doc_no || '').trim() || `${meta.prefix}-${s.job_no}-${String(Number(n) + 1).padStart(3, '0')}`;
+  const duplicate = await tx.one(
+    `SELECT id FROM logistics_trade_documents WHERE shipment_id=$1 AND doc_type=$2 AND doc_no=$3`,
+    [s.id, type, docNo]
+  );
+  if (duplicate) fail(409, `${meta.label} ${docNo} already exists on ${s.job_no}`);
+
+  const fee = dec(p.fee_amount || 0);
+  if (fee < 0n) fail(422, 'fee_amount cannot be negative');
+  let charge = null;
+  if (fee > 0n) {
+    charge = await addShipmentCharge(tx, s.id, {
+      charge_code: meta.charge,
+      layer: 'SELL',
+      qty: 1,
+      unit_rate: fee,
+      description: `${meta.label} ${docNo} · ${s.job_no}`,
+      source_type: 'MANUAL',
+      ...(p.fx_rate ? { base_fx_rate: p.fx_rate } : {}),
+    }, user);
+  }
+
+  const document = await tx.one(
+    `INSERT INTO logistics_trade_documents(
+       shipment_id, doc_type, doc_no, issue_date, status, port, reference_no, vessel_flight,
+       voyage, container_no, consignee, packages, gross_weight, volume_cbm, entry_type,
+       customs_code, packing_marks, bl_count, release_date, cargo_desc, fee_amount, charge_id, notes, created_by
+     ) VALUES (
+       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24
+     ) RETURNING *`,
+    [
+      s.id, type, docNo, p.issue_date || today(), status, p.port || null, p.reference_no || null,
+      p.vessel_flight || null, p.voyage || null, p.container_no || null, p.consignee || null,
+      docNumber(p.packages), p.gross_weight ? fmt(dec(p.gross_weight)) : null,
+      p.volume_cbm ? fmt(dec(p.volume_cbm)) : null, p.entry_type || null, p.customs_code || null,
+      p.packing_marks || null, docNumber(p.bl_count), p.release_date || null, p.cargo_desc || null,
+      fmt(fee), charge?.id || null, p.notes || null, user?.id || null,
+    ]
+  );
+
+  // A cleared customs declaration also moves the job to CUSTOMS_CLEARED and records the milestone.
+  if (type === 'CUSTOMS_DECLARATION' && status === 'CLEARED') {
+    await tx.run(`UPDATE shipments SET status='CUSTOMS_CLEARED', updated_at=now() WHERE id=$1`, [s.id]);
+    await tx.run(
+      `INSERT INTO shipment_milestones(shipment_id, code, occurred_at, notes, created_by) VALUES ($1,'CUSTOMS_CLEARED',$2,$3,$4)`,
+      [s.id, p.release_date || p.issue_date || today(), `Cleared by ${docNo}`, user?.id || null]
+    );
+    await tx.run(
+      `INSERT INTO shipment_events(shipment_id, event_type, payload, created_by) VALUES ($1,'CUSTOMS_CLEARED',$2,$3)`,
+      [s.id, json({ doc_no: docNo, declaration_type: p.entry_type || null }), user?.id || null]
+    );
+  }
+
+  return {
+    document,
+    job_no: s.job_no,
+    charge: charge ? { id: charge.id, charge_code: charge.charge_code, amount: charge.amount } : null,
+  };
+}
+
+export async function listTradeDocuments(tx, limit = 100) {
+  return tx.q(
+    `SELECT d.*, s.job_no FROM logistics_trade_documents d
+       JOIN shipments s ON s.id=d.shipment_id
+      ORDER BY d.id DESC LIMIT $1`,
+    [limit]
+  );
+}

@@ -21,6 +21,7 @@ import {
   wmsReceipt, wmsStorageQuote, wmsPostStorage, demurrageQuote, postFleetTrip, postPayroll,
   postCreditNote, fxRevaluation, anomalies, autoReconcile, parseBankStatement, createFreightBooking,
   postLogisticsMilestone, postContainerOperation, updateShippingDocuments,
+  createTradeDocument, listTradeDocuments,
 } from './services/ops.mjs';
 import { emitEvent, invoiceShipment, getJobCosting } from './services/events.mjs';
 import { previewSettlement, postSettlement, applyAdvance } from './services/settlement.mjs';
@@ -283,6 +284,10 @@ GET('/api/logistics/container-operations', async (tx, b, q) => ({
   ),
 }));
 POST('/api/logistics/documents', async (tx, b, q, user) => updateShippingDocuments(tx, b, user));
+POST('/api/logistics/trade-documents', async (tx, b, q, user) => createTradeDocument(tx, b, user));
+GET('/api/logistics/trade-documents', async (tx, b, q) => ({
+  documents: await listTradeDocuments(tx, num(q.limit, 100)),
+}));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS
 POST('/api/wms/receipts', async (tx, b, q, user) => wmsReceipt(tx, b, user));

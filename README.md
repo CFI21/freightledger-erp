@@ -23,7 +23,7 @@ Useful environment variables:
 
 ### Step 1 — Unified schema + Logistics CoA
 - `src/db/schema.sql` — organisations, partners, shipments/charges, WMS, fleet/HR, GL, settlements, event outbox, AI documents, bank reconciliation, audit/governance.
-- `src/db/booking_ext.sql`, `src/db/booking_modes.sql` — additive migrations for job-mode metadata (SEA/AIR/LOGISTICS/WM/CUSTOMS) and import/export flow. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
+- `src/db/booking_ext.sql`, `src/db/booking_modes.sql`, `src/db/trade_documents.sql` — additive migrations for job-mode metadata (SEA/AIR/LOGISTICS/WM/CUSTOMS), import/export flow and trade documents. Applied with `IF NOT EXISTS`; existing databases are never rebuilt.
 - `NUMERIC(18,4)` money and `NUMERIC(18,8)` FX; deferred DB constraint triggers enforce balanced vouchers in voucher, transaction and base currency.
 - `src/db/coa_seed.sql` — 54 accounts across Assets / Liabilities / Revenue / COGS / expenses, charge-code → revenue/cost account mapping, free-time slabs.
 
@@ -43,7 +43,7 @@ Useful environment variables:
 ### Step 4 — Application
 - `src/server.mjs` — Fastify routes covering masters, freight bookings, quotes, shipments, events, GL, settlements, inter-office, WMS, fleet, payroll, reports, AI, bank import and dashboard.
 - `web/` — keyboard-first split-screen console:
-  - **Operations Forms** — one unified **Create Job** form with a job-mode selector (SEA, AIR, LOGISTICS, WM, CUSTOMS) and import/export flow, plus Logistics (milestones, container stuffing/destuffing, BL/AWB references), quotes, WMS, fleet/HR, JV/FX/period control, inter-office and sub-agent forms. Every button calls the same transactional API as the rest of the ERP.
+  - **Operations Forms** — one unified **Create Job** form with a job-mode selector (SEA, AIR, LOGISTICS, WM, CUSTOMS) and import/export flow, plus Logistics (milestones, container stuffing/destuffing, BL/AWB references, trade documents), quotes, WMS, fleet/HR, JV/FX/period control, inter-office and sub-agent forms. Every button calls the same transactional API as the rest of the ERP.
   - **Dashboard** — TB/BS/P&L invariants, AR aging, anomalies, shipment margins.
   - **Shipment sheet** — Estimated / Accrued / Actual / live margin, charge grid, timeline, invoice & milestone actions.
   - **AI voucher entry** — document viewer beside the confidence-scored extraction grid.
@@ -60,6 +60,11 @@ Useful environment variables:
 - `POST /api/logistics/milestones` — departure/uplift (reuses the GL event engine), arrival, customs cleared, DO release (credit-gated), POD and job close.
 - `POST /api/logistics/container-operations` — stuffing/destuffing, with the handling charge pushed to the Job ID; `GET /api/logistics/container-operations` lists operations.
 - `POST /api/logistics/documents` — update master/house BL, AWB, vessel/flight, container and POL/POD/ETD/ETA references across the shipment, booking and booking details.
+
+**Trade documents** use one dynamic form (document type switches the fields) and are stored against the Job ID:
+
+- `POST /api/logistics/trade-documents` — issue a customs declaration, packing list, manifest or delivery order. Document numbers auto-generate if left blank. An optional fee posts a billable SELL charge (`CLR` for declarations, `DOC` for the others) to the same Job ID; a `CLEARED` declaration also records the customs-cleared milestone.
+- `GET /api/logistics/trade-documents` — the document register.
 
 ## Reports
 

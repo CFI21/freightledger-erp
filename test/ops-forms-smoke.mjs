@@ -96,7 +96,7 @@ try {
 
   const tabs = [
     ['bookings', ['opCreateJob']],
-    ['logistics', ['opMilestone', 'opContainerOp', 'opDocs']],
+    ['logistics', ['opMilestone', 'opContainerOp', 'opDocs', 'opTradeDoc']],
     ['quotes', ['opCreateQuote']],
     ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
     ['fleet', ['opFleet', 'opPayroll', 'opCreditNote']],
@@ -162,6 +162,23 @@ try {
   await fill({ shipment_id: sid, mbl_no: `MBL-DOC-${stamp}`, hbl_no: `HBL-DOC-${stamp}`, awb_no: '', vessel: 'SMOKE VOYAGER', container_no: 'MSCU7654321', container_type: '40GP', pol: 'Jebel Ali', pod: 'Rotterdam', etd: '2026-02-14', eta: '2026-02-25', incoterm: 'CIF' });
   const docsResult = await submitForm('BL/AWB documents');
   assert.match(docsResult, /"job_no"\s*:\s*"/);
+
+  const tradeCases = [
+    ['CUSTOMS_DECLARATION', { entry_type: 'EXPORT', customs_code: '854231', packages: 10, gross_weight: 800, release_date: '2026-02-18', status: 'CLEARED', fee_amount: 120, reference_no: `MBL-DOC-${stamp}`, port: 'Jebel Ali' }],
+    ['PACKING_LIST', { packing_marks: `SMOKE-${stamp}`, packages: 10, gross_weight: 800, volume_cbm: 12, container_no: 'MSCU7654321', fee_amount: 25 }],
+    ['MANIFEST', { vessel_flight: 'SMOKE VOYAGER', voyage: 'V-118', bl_count: 2, container_no: 'MSCU7654321', fee_amount: 35 }],
+    ['DELIVERY_ORDER', { container_no: 'MSCU7654321', consignee: `Consignee ${stamp}`, packages: 10, release_date: '2026-02-20', fee_amount: 40 }],
+  ];
+  for (const [type, extra] of tradeCases) {
+    await openForm('opTradeDoc');
+    await page.locator('#tradeDocType').selectOption(type);
+    await fill({ shipment_id: sid, doc_no: '', issue_date: '2026-02-16', ...extra });
+    const text = await submitForm(`${type} document`);
+    assert.match(text, new RegExp(`"doc_type"\\s*:\\s*"${type}"`), `${type}: missing doc_type`);
+    assert.match(text, /"doc_no"\s*:\s*"/, `${type}: no generated document number`);
+    if (type === 'CUSTOMS_DECLARATION') assert.match(text, /"charge_code"\s*:\s*"CLR"/, 'customs fee did not post CLR charge');
+  }
+  log('trade documents: all 4 types issued against one Job ID');
 
   // ---------------------------------------------------------------- quote lifecycle
   await page.locator('[data-optab="quotes"]').click();
@@ -259,7 +276,10 @@ try {
   await closeModal();
   await page.locator('[data-optab="logistics"]').click();
   await page.locator('#view-operations').screenshot({ path: path.join(ROOT, 'preview/logistics.png') });
-  log('saved preview/operations.png, operations-form.png and logistics.png');
+  await openForm('opTradeDoc');
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/trade-document-form.png') });
+  await closeModal();
+  log('saved preview/operations.png, operations-form.png, logistics.png and trade-document-form.png');
 
   const health = await (await fetch(`${base}/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);
