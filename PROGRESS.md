@@ -1,6 +1,6 @@
 # PROGRESS.md — FreightLedger ERP
 
-> Status snapshot: **2026-12-18** · branch `main` · latest commit `14bf61d` (pushed to `CFI21/freightledger-erp`)
+> Status snapshot: **2026-12-18** · branch `main` · latest commit `77e4ea3` (pushed to `CFI21/freightledger-erp`)
 > Verification: `npm test` **16/16 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
@@ -21,6 +21,7 @@
 | 11 | Project docs: `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md` | `1ea4fb2` | Working guide, status board, roadmap |
 | 12 | Global container stock & availability by branch, country, region and continent | `14bf61d` | `geo_country_map` reference, `GET /api/containers/global-stock`, Reports tab roll-ups, copilot `nvocc_global_stock` |
 | 13 | Container journey starting from acquisition: purchase, exchange, lease or one-way lease | `14bf61d` | `container_journey.sql`, `POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal, copilot `nvocc_container_journey` |
+| 14 | Booking projection & sourcing decision engine (demand vs available stock, surplus/shortfall, purchase/lease/rent/one-way recommendations) | `77e4ea3` | `src/services/container_projection.mjs`, `GET /api/containers/booking-projection`, Reports tab `#bookingProjectionCard`, copilot `nvocc_booking_projection` |
 
 ## 2. Feature status (latest round — commit `6a43301`)
 
@@ -65,6 +66,12 @@
 - Copilot: `nvocc_container_journey` — "journey of MSCU1234567" returns the timeline; "start container journey for MSCU1234567 by lease from VEN-MSC at JEA" (purchase / exchange / one-way also understood) starts the journey.
 - Verified: smoke starts a one-way lease journey (`JRNU…`, lessor `VEN-ROTTERDAM` -> `OWN-VEN-ROTTERDAM`, drop-off `ROT`, cost 450 USD) and a purchase journey (`PURU…`, owned, no owner partner, seller `VEN-MAERSK`), checks the journey of a moved container contains the `GATE_OUT` movement and `AGENT` partner change, opens the journey modal, and runs both copilot commands.
 
+### 2.11 Booking projection & sourcing decision engine — DONE (`77e4ea3`)
+- `src/services/container_projection.mjs` -> `bookingProjection(tx, params)`: projects open container demand for a date window (`from_date`, `to_date`, `holding_days`) against available stock by branch / country / continent, computes **surplus** and **shortfall** and, per branch × container type, recommends **LEASE | RENT | ONE_WAY | PURCHASE** (or `USE_STOCK` when surplus covers demand). Assumptions default from history (`cntr_containers` acquisition/one-way data) or built-in defaults: lease 25/day, rent +25% premium, one-way 14 days, purchase cost per type; overridable via query params (`purchase_cost`, `lease_daily_rate`, `rent_daily_rate`, `one_way_cost`).
+- API: `GET /api/containers/booking-projection` (`from_date`, `to_date`, `holding_days`, optional assumptions).
+- UI: Reports tab card `#bookingProjectionCard` (KPI cards: jobs in window, containers to source, available stock, expected releases, surplus, shortfall; sourcing mix pills; monthly projection table; recommendations table) + "Projection settings" form modal.
+- Copilot: `nvocc_booking_projection` ("booking projection", "surplus stock", "purchase or lease", ...).
+
 ### 2.3 Damage & repair with payer / collector roles — DONE
 - Migration `src/db/container_damage_repair.sql`: `cntr_damage_repairs` (`DR-YYYY-00001`, damage type, severity, vendor, cost/revenue, payer_role, collector_role, linked charge ids, status) + charge code `REP` (revenue 4140 / cost 5160).
 - Service `src/services/container_damage.mjs`: record, post (COMPANY -> `REP` COST/SELL job charges; OWNER -> owner charge `REPAIR` FROM_OWNER for cost / `DAMAGE` TO_OWNER for revenue; AGENT -> agent receivable/payable), summary by owner and by agent.
@@ -76,7 +83,7 @@
 - E2E covers it (`#chQty` 2 × `#chRate` 35 -> `#chAmount` 70.00 -> posted charge visible).
 
 ### 2.5 AI copilot — NVOCC skills — DONE
-- `src/services/copilot.mjs` returns `{ skill, title, message, ... }`: `nvocc_container_tariff` (preview or apply), `nvocc_container_journey`, `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_global_stock`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`, plus existing SOA and draft vendor bill flows.
+- `src/services/copilot.mjs` returns `{ skill, title, message, ... }`: `nvocc_container_tariff` (preview or apply), `nvocc_booking_projection`, `nvocc_container_journey`, `nvocc_damage_repair`, `nvocc_container_status`, `nvocc_global_stock`, `nvocc_agent_stock`, `nvocc_owner_containers`, `nvocc_owner_statement`, `nvocc_job_house_bill`, plus existing SOA and draft vendor bill flows.
 - UI command bar displays the skill message and result.
 
 ### 2.6 "ALL REGISTER" — automatic registration across all container registers — DONE
@@ -99,7 +106,7 @@
 - Reports: TB, P&L, BS, cash flow, shipment profitability, AR/AP aging, tax/VAT, HQ consolidation.
 - Bank statement import (CSV/MT940) + fuzzy auto-reconciliation; anomalies/guardrails.
 - AI document extraction (PDF/XLSX/TXT) with confidence scores and NL command parsing.
-- Container management: depots, master, movements, agent tasks, branch summary, reports (global stock by branch/country/region/continent, agent stock, owners report, movement status, owner containers, container journey timeline).
+- Container management: depots, master, movements, agent tasks, branch summary, reports (global stock by branch/country/region/continent, booking projection & sourcing decision, agent stock, owners report, movement status, owner containers, container journey timeline).
 - Container owners: owner register, charges/refunds, settlements, stock return, statement.
 - 9 container tabs: Containers, Movements, Depots, Agent tasks, Owners & refunds, DEM/DET slabs, Damage & repair, Branch summary, Reports.
 
@@ -108,8 +115,8 @@
 | Check | Command | Result |
 |---|---|---|
 | Acceptance suite (15 DB/API + Playwright E2E) | `npm test` | **16/16 passed** |
-| Browser smoke of all Operations + Container Management forms | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`) |
-| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; `/api/containers/global-stock` returns totals + continent/region/country/branch roll-ups |
+| Browser smoke of all Operations + Container Management forms | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`) |
+| Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; `/api/containers/global-stock`, `/api/containers/booking-projection` and copilot `nvocc_booking_projection` respond |
 
 Notes from the last round of fixes:
 - `dateOnly()` handles PGlite `DATE` values returned as JS `Date` (free-time resolution in tariff preview/apply).
@@ -135,6 +142,7 @@ Notes from the last round of fixes:
 - Tariff slabs are seeded for 4 ports (AE/JEA, NL/ROT, SG/SIN, US/LAX); more ports/countries are added through the form or SQL.
 - No lease accrual automation (daily lease rate is stored on the owner, not accrued daily).
 - Global stock geography is derived from the container's current branch (office) country, falling back to its depot's branch; there is no per-container location-country override or container-level lat/long.
+- Booking projection assumptions are USD per-day/per-unit defaults or historical-derived; the projection is a planning view only (it does not create containers, charges or POs).
 - Container acquisition cost is metadata only (no asset capitalisation or owner charge); a container created by booking auto-registration has no acquisition origin until "Start container journey" adopts it (journey then shows a "registered, origin not recorded" event).
 - No auth/RBAC beyond the `X-User` header demo switch; single-process PGlite (no server PostgreSQL deployment guide yet).
 - `src/routes/` and `src/seed/` are empty placeholder directories (all routes live in `src/server.mjs`, seed in `src/seed.mjs`).

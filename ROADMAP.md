@@ -1,6 +1,6 @@
 # ROADMAP.md — FreightLedger ERP
 
-> Last updated: **2026-12-18** (commit `14bf61d`). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
+> Last updated: **2026-12-18** (commit `77e4ea3`). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
 > Working rules and conventions: `AGENTS.md`. Status snapshot: `PROGRESS.md`.
 
 ## Phase 0 — Foundation & accounting core — SHIPPED
@@ -35,7 +35,8 @@
 - [x] Detention & demurrage slab tariffs (country, port + UN/LOCODE, DEMURRAGE/DETENTION, container type, day ranges, daily rate) and **apply tariff** engine (`DTA-` applications, auto location/date resolution, owner charge posting)
 - [x] Damage & repair records with payer / collector roles (`OWNER`, `AGENT`, `COMPANY`), cost/revenue posting to owner, agent or Job ID, summary by owner/agent
 - [x] Auto-registration ("all register"): containers, lessor owners, partner history and gate-out/loading/discharge movements created from bookings, BL updates, container operations, seed and startup backfill
-- [x] Copilot NVOCC skills: container status, container journey, tariff preview/apply, agent stock, global stock, owner containers, owner statement, job HBL, damage register
+- [x] Copilot NVOCC skills: container status, container journey, tariff preview/apply, agent stock, global stock, booking projection & sourcing decision, owner containers, owner statement, job HBL, damage register
+- [x] **Booking projection & sourcing decision** — upcoming demand vs available stock, surplus/shortfall, purchase / lease / rent / one-way recommendation per branch × container type (`GET /api/containers/booking-projection`, Reports tab `#bookingProjectionCard`, copilot `nvocc_booking_projection`) — shipped in `77e4ea3`
 - [x] Global container stock & availability by branch, country, region and continent (`geo_country_map`, `GET /api/containers/global-stock`, Reports tab roll-ups) — shipped in `14bf61d`
 - [x] Container journey starting from acquisition: purchase, exchange, lease or one-way lease (`POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal) — shipped in `14bf61d`
 - [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
