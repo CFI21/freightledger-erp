@@ -478,6 +478,35 @@ await check('Zero-cost edition: no default passwords, random admin bootstrap, of
   await fc.close();
 });
 
+await check('Lease accrual automation: period job posts idempotent LEASE_RENT charges with job COST line and accrued-vs-charged', async () => {
+  const { previewLeaseAccrual, postLeaseAccrual, leaseAccrualReport, leaseSummaryForOwner, periodBounds, normalisePeriod } = await import('../src/services/lease_accrual.mjs');
+  const { registerOwner, ownerStatement } = await import('../src/services/container_owners.mjs');
+  const { registerContainer } = await import('../src/services/containers.mjs');
+  assert.equal(normalisePeriod('2026-02-15'), '2026-02');
+  assert.equal(periodBounds('2026-02').from, '2026-02-01');
+  assert.equal(periodBounds('2026-02').last_day, '2026-02-28');
+  assert.equal(periodBounds('2999-01').future_month, true);
+  const ownerRow = await db.tx((tx) => registerOwner(tx, { partner_id: 8, owner_code: 'OWN-VEN-EMIR', currency: 'USD', daily_lease_rate: 25, payment_terms: 30, lease_start_date: '2026-02-01' }, admin));
+  const jobId = await db.tx((tx) => tx.val('SELECT id FROM shipments ORDER BY id LIMIT 1'));
+  const container = await db.tx((tx) => registerContainer(tx, { container_no: 'LSTU7000221', container_type: '40HC', owner_type: 'LEASED', owner_partner_id: 8, status: 'AVAILABLE', shipment_id: jobId, current_agent_id: 11 }, admin));
+  const pv = await db.tx((tx) => previewLeaseAccrual(tx, { period: '2026-02' }));
+  assert.equal(pv.summary.candidates, 1); assert.equal(pv.summary.chargeable, 1);
+  assert.equal(pv.lines[0].days, 28); assert.equal(pv.lines[0].amount, '700.0000'); assert.equal(pv.lines[0].status, 'CHARGEABLE');
+  const posted = await db.tx((tx) => postLeaseAccrual(tx, { period: '2026-02' }, admin));
+  assert.equal(posted.posted, 1); assert.equal(posted.total_amount, '700.0000');
+  assert.equal(posted.charges[0].reference_no, 'LEASE-2026-02-' + container.container_no);
+  assert.equal(posted.charges[0].job_charge.charge_code, 'STOR'); assert.equal(posted.charges[0].job_charge.amount, '700.0000');
+  const again = await db.tx((tx) => postLeaseAccrual(tx, { period: '2026-02' }, admin));
+  assert.equal(again.posted, 0); assert.equal(again.already_accrued, 1);
+  await assert.rejects(() => db.tx((tx) => postLeaseAccrual(tx, { period: '2999-01' }, admin)), /future/i);
+  const rep = await db.tx((tx) => leaseAccrualReport(tx, { period: '2026-02' }));
+  assert.equal(rep.summary.total_accrued, '700.0000'); assert.equal(rep.summary.total_charged_lease, '700.0000'); assert.equal(rep.summary.accrued_open, '700.0000');
+  const st = await db.tx((tx) => ownerStatement(tx, { owner_id: ownerRow.id }));
+  assert.equal(st.lease_accrued_vs_charged.accrued, '700.0000'); assert.equal(st.lease_accrued_vs_charged.outstanding, '700.0000');
+  const sum = await db.tx((tx) => leaseSummaryForOwner(tx, ownerRow.id));
+  assert.equal(sum.by_period[0].period, '2026-02');
+});
+
 await client.close();
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n${results.length - failed.length}/${results.length} checks passed.`);

@@ -39,6 +39,7 @@ import {
   listOwners, registerOwner, listOwnerCharges, createOwnerCharge,
   settleOwnerCharges, returnToOwnerStock, ownerStatement,
 } from './services/container_owners.mjs';
+import { previewLeaseAccrual, postLeaseAccrual, leaseAccrualReport } from './services/lease_accrual.mjs';
 import {
   listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
   previewContainerTariff, applyDetentionDemurrageTariff, listApplications, invoiceDetentionApplication,
@@ -514,6 +515,9 @@ GET('/api/containers/owner-charges', async (tx, b, q) => ({ charges: await listO
 POST('/api/containers/owner-settlements', async (tx, b, q, user) => settleOwnerCharges(tx, b, user));
 POST('/api/containers/owner-stock-return', async (tx, b, q, user) => returnToOwnerStock(tx, b, user));
 GET('/api/containers/owner-statement', async (tx, b, q) => ownerStatement(tx, q));
+POST('/api/containers/lease-accrual', async (tx, b, q, user) => postLeaseAccrual(tx, b, user));
+GET('/api/containers/lease-accrual', async (tx, b, q) => previewLeaseAccrual(tx, q));
+GET('/api/containers/lease-accrual/report', async (tx, b, q) => leaseAccrualReport(tx, q));
 GET('/api/containers/agent-stock', async (tx) => ({ agents: await agentStockReport(tx) }));
 GET('/api/containers/global-stock', async (tx, b, q) => globalStockReport(tx, q));
 GET('/api/containers/booking-projection', async (tx, b, q) => bookingProjection(tx, q));

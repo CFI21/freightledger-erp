@@ -14,7 +14,7 @@ const state = {
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
-  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrPartnerHistory: [], cntrOwnerContainers: [], cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
+  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
@@ -235,6 +235,7 @@ async function refresh() {
     get('/api/containers/branch-summary').then((d) => state.cntrBranches = d.branches).catch(() => { state.cntrBranches = []; }),
     get('/api/containers/owners?limit=100').then((d) => state.cntrOwners = d.owners).catch(() => { state.cntrOwners = []; }),
     get('/api/containers/owner-charges?limit=100').then((d) => state.cntrOwnerCharges = d.charges).catch(() => { state.cntrOwnerCharges = []; }),
+    get('/api/containers/lease-accrual/report?limit=50').then((d) => state.cntrLeaseAccrual = d).catch(() => { state.cntrLeaseAccrual = null; }),
     get('/api/containers/agent-stock').then((d) => state.cntrAgentStock = d.agents).catch(() => { state.cntrAgentStock = []; }),
     get('/api/containers/global-stock').then((d) => state.cntrGlobalStock = d).catch(() => { state.cntrGlobalStock = { totals: {}, by_continent: [], by_region: [], by_country: [], by_branch: [], by_status: [] }; }),
     get('/api/containers/booking-projection' + projQuery()).then((d) => state.cntrProjection = d).catch(() => { state.cntrProjection = null; }),
@@ -1242,9 +1243,24 @@ function renderContainers() {
       ${opCard('cntrOwnerSettle', 'Settle / refund', 'Allocate a payment to an owner or receive a refund from an owner.', 'Post settlement')}
       ${opCard('cntrOwnerReturn', 'Return to owner stock', 'Close the job link, move the container into owner stock and post the refund or damage charge.', 'Return to stock')}
       ${opCard('cntrOwnerStatement', 'Owner statement', 'Stock, open balances, charges and settlements for one owner.', 'View statement')}
+      ${opCard('cntrLeaseAccrue', 'Accrue lease rent', 'Monthly lease rent per container from the owner daily rate and the days held in the period. Idempotent per container and period.', 'Preview / post accrual')}
     </div>
     <div class="card" style="margin-top:14px"><h3>Container owners</h3><div class="scroll"><table><thead><tr><th>Code</th><th>Partner</th><th>Currency</th><th class="num">Lease/day</th><th class="num">Deposit</th><th class="num">Containers</th><th class="num">In stock</th><th class="num">Payable open</th><th class="num">Refundable open</th></tr></thead><tbody>
       ${state.cntrOwners.map((o) => `<tr><td><b>${esc(o.owner_code)}</b></td><td>${esc(o.partner_code)} — ${esc(o.partner_name)}</td><td>${esc(o.currency)}</td><td class="num">${esc(money(o.daily_lease_rate))}</td><td class="num">${esc(money(o.deposit_required))}</td><td class="num">${o.containers}</td><td class="num">${o.in_stock}</td><td class="num">${esc(money(o.payable_open))}</td><td class="num">${esc(money(o.refundable_open))}</td></tr>`).join('') || '<tr><td colspan="9">No owners registered yet</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px" id="leaseAccrualCard"><h3>Lease accrual — accrued vs charged</h3>
+      ${(() => {
+        const la = state.cntrLeaseAccrual;
+        if (!la) return '<p class="delta">No lease accrual data yet.</p>';
+        const sUm = la.summary || {};
+        return `<p class="delta">Accrued <b>${esc(money(sUm.total_accrued))}</b> over ${sUm.accruals || 0} accrual(s) / ${sUm.containers || 0} container(s) / ${sUm.days || 0} day(s) · lease charges total <b>${esc(money(sUm.total_charged_lease))}</b> · open accrued <b>${esc(money(sUm.accrued_open))}</b> · manual lease charges <b>${esc(money(sUm.charged_manually))}</b></p>
+        <div class="scroll"><table><thead><tr><th>Period</th><th class="num">Containers</th><th class="num">Days</th><th class="num">Accrued</th></tr></thead><tbody>
+          ${(la.by_period || []).map((b) => `<tr><td><b>${esc(b.period)}</b></td><td class="num">${b.containers}</td><td class="num">${b.days}</td><td class="num">${esc(money(b.amount))}</td></tr>`).join('') || '<tr><td colspan="4">No lease accrued yet — run Accrue lease rent.</td></tr>'}
+        </tbody></table></div>
+        <div class="scroll" style="margin-top:10px"><table><thead><tr><th>Period</th><th>Container</th><th>Owner</th><th>Job</th><th>Agent</th><th>From</th><th>To</th><th class="num">Days</th><th class="num">Rate</th><th class="num">Amount</th><th>Charge</th></tr></thead><tbody>
+          ${(la.accruals || []).slice(0, 30).map((a) => `<tr><td>${esc(a.period)}</td><td><b>${esc(a.container_no)}</b></td><td>${esc(a.owner_code)}</td><td>${esc(a.job_no || '—')}</td><td>${esc(a.agent_code || '—')}</td><td>${esc(String(a.holding_start).slice(0, 10))}</td><td>${esc(String(a.holding_end).slice(0, 10))}</td><td class="num">${a.days}</td><td class="num">${esc(money(a.daily_rate))}</td><td class="num">${esc(money(a.amount, a.currency))}</td><td><span class="pill ${esc(String(a.charge_status || '').toLowerCase())}">${esc(a.charge_status || '—')}</span></td></tr>`).join('') || '<tr><td colspan="11">No lease accrual rows yet</td></tr>'}
+        </tbody></table></div>`;
+      })()}
+    </div>
     <div class="card" style="margin-top:14px"><h3>Owner charges & refunds</h3><div class="scroll"><table><thead><tr><th>Date</th><th>Owner</th><th>Container</th><th>Job</th><th>Type</th><th>Direction</th><th class="num">Amount</th><th>Status</th><th class="num">Settled</th><th>Reference</th></tr></thead><tbody>
       ${state.cntrOwnerCharges.map((c) => `<tr><td>${esc(String(c.charge_date).slice(0, 10))}</td><td>${esc(c.owner_code)}</td><td>${esc(c.container_no || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.charge_type.replace(/_/g, ' '))}</td><td><span class="pill ${esc(c.direction.toLowerCase())}">${esc(c.direction.replace(/_/g, ' '))}</span></td><td class="num">${esc(money(c.amount, c.currency))}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status)}</span></td><td class="num">${esc(money(c.settled_amount))}</td><td>${esc(c.reference_no || '—')}</td></tr>`).join('') || '<tr><td colspan="10">No owner charges yet</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'det') {
@@ -1452,6 +1468,7 @@ function renderContainers() {
       { id: 'currency', label: 'Settlement currency', type: 'select', options: ccyOpts() },
       { id: 'payment_terms', label: 'Payment terms (days)', type: 'number', value: 30 },
       { id: 'daily_lease_rate', label: 'Daily lease rate', type: 'number', value: 0 },
+      { id: 'lease_start_date', label: 'Lease start date (blank = from container journey/stock)', type: 'date' },
       { id: 'deposit_required', label: 'Deposit required', type: 'number', value: 0 },
       { id: 'active', label: 'Active', type: 'checkbox', value: true },
       { id: 'notes', label: 'Notes', type: 'textarea' },
@@ -1502,6 +1519,21 @@ function renderContainers() {
     bind('cntrOwnerStatement', () => formModal('Owner statement', [
       { id: 'owner_id', label: 'Owner', type: 'select', options: ownerOpts() },
     ], (b) => get(`/api/containers/owner-statement?owner_id=${encodeURIComponent(b.owner_id)}`), 'View statement'));
+
+    bind('cntrLeaseAccrue', () => formModal('Accrue lease rent for a period', [
+      { id: 'period', label: 'Period (YYYY-MM, blank = this month)', placeholder: '2026-02' },
+      { id: 'owner_id', label: 'Owner (blank = all owners)', type: 'select', options: [['', '— all owners —'], ...ownerOpts()] },
+      { id: 'container_id', label: 'Container (blank = all containers)', type: 'select', options: [['', '— all containers —'], ...cntrOpts()] },
+      { id: 'charge_start', label: 'Charge from (optional, overrides start)', type: 'date' },
+      { id: 'charge_end', label: 'Charge to (optional, overrides end)', type: 'date' },
+      { id: 'office_id', label: 'Branch for the charge (blank = container branch)', type: 'select', options: [['', '— container branch —'], ...officeOpts()] },
+      { id: 'push_to_job', label: 'Push to Job ID as COST when the container is on a job', type: 'checkbox', value: true },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+    ], async (b) => {
+      const out = await post('/api/containers/lease-accrual', b);
+      state.cntrLeaseResult = out;
+      return out;
+    }, 'Post accrual'));
   }
 
   if (t === 'det') {

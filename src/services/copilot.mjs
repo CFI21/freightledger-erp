@@ -212,6 +212,21 @@ export async function copilot(tx, text, user) {
     };
   }
 
+  // ---- NVOCC skill: lease accrual — monthly lease rent per container from owner daily rate and holding days
+  if ((/\b(?:accrue|accrual|post)\b[^.]{0,24}\blease\b|\blease\s+(?:rent\s+)?accrual\b|\blease\s+rent\b/i.test(lower)) && !/\bjourney\b/i.test(lower)) {
+    const mod = await import('./lease_accrual.mjs');
+    const ym = text.match(/\b(20\d{2})-(0[1-9]|1[0-2])(?:-\d{2})?\b/);
+    const mdY = text.match(/\b(0?[1-9]|1[0-2])\/(20\d{2})\b/);
+    const period = ym ? `${ym[1]}-${ym[2]}` : mdY ? `${mdY[2]}-${String(mdY[1]).padStart(2, '0')}` : undefined;
+    const doPost = /\b(?:accrue|accrual|post)\b/i.test(lower) && !/\b(?:preview|show|report|accrued)\b/i.test(lower);
+    if (doPost) {
+      const out = await mod.postLeaseAccrual(tx, { period }, user);
+      return { intent: 'LEASE_ACCRUAL_POST', skill: 'nvocc_lease_accrual', title: 'Lease accrual posted', message: `Lease accrual ${out.period}: ${out.posted} charge(s) posted, total ${out.total_amount} ${out.charges[0]?.currency || ''}; ${out.already_accrued} already accrued, ${out.skipped} skipped.`, result: out };
+    }
+    const pv = await mod.previewLeaseAccrual(tx, { period });
+    return { intent: 'LEASE_ACCRUAL_PREVIEW', skill: 'nvocc_lease_accrual', title: 'Lease accrual preview', message: `Lease accrual ${pv.period} (${pv.from_date}..${pv.to_date}): ${pv.summary.chargeable} container(s), ${pv.summary.days} day(s), ${pv.summary.total_amount} to accrue; ${pv.summary.already_accrued} already accrued, ${pv.summary.skipped} skipped.`, preview: pv };
+  }
+
   // ---- NVOCC skill: house bill / master bill / co-load view for a Job ID
   if (nl.job_no && /(hbl|house\s*b\/?l|house\s*bill|nvocc|mbl|master\s*bill|consol|co-?load)/i.test(lower)) {
     const s = await tx.one(

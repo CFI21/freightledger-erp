@@ -1,7 +1,7 @@
 # PROGRESS.md — FreightLedger ERP
 
 > Status snapshot: **2026-12-18** · branch `main` · latest commit *(this commit)* (pushed to `CFI21/freightledger-erp`)
-> Verification: `npm test` **19/19 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_working`)
+> Verification: `npm test` **20/20 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_live`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
 ## 1. Milestones shipped
@@ -25,9 +25,11 @@
 | 15 | **Production authentication, RBAC, user management & security hardening** | `4596a10` | `src/core/security.mjs`, `src/db/auth_sessions.sql`, login form, user management on Governance view, security headers, lockout, session revocation, audit log |
 | 16 | Customer DEM/DET FX conversion (Phase 3, item 2) | `d9da78c` | `src/db/det_customer_fx.sql`; shelf-currency tariff converted to Job currency at the `fx_rates` rate (or exact 8dp reciprocal); both amounts shown on the application; `fxRate` reciprocal bug fixed (`invRate`) |
 | 17 | Deployment files: Dockerfile, docker-compose (app + Caddy HTTPS + volume), Caddyfile, .env.example, README Deployment guide | `4fe4a92` | Cold start verified on a temp DB; persistent `freighter_data` volume |
-| 18 | **Zero-cost / free edition**: no hard-coded passwords (random one-time bootstrap), free AI layer (offline rules + optional free Gemini Flash), Render free-tier Blueprint | *(this commit)* | `src/services/ai_free.mjs`, `render.yaml`, `ensureSeedCredentials`, `isFirstRun`, public `GET /api/auth/bootstrap-status`, `GET /api/ai/status` |
+| 18 | **Zero-cost / free edition**: no hard-coded passwords (random one-time bootstrap), free AI layer (offline rules + optional free Gemini Flash), Render Blueprint | `80025ef` | `src/services/ai_free.mjs`, `render.yaml`, `ensureSeedCredentials`, `isFirstRun`, public `GET /api/auth/bootstrap-status`, `GET /api/ai/status` |
+| 19 | Render deploy: 1 GB persistent disk enabled (`plan: starter`, `freighter-data` mounted at `/opt/render/project/src/data`) | `44aad26` | `render.yaml`; README Deployment guide updated |
+| 20 | **Lease accrual automation** (Phase 3, item 3): monthly lease-rent accrual per owner from `daily_lease_rate` × days held, idempotent per container/period, push to Job COST, "accrued vs charged" on owner statement | *(this commit)* | `src/db/lease_accrual.sql`, `src/services/lease_accrual.mjs`, `POST/GET /api/containers/lease-accrual`, `GET /api/containers/lease-accrual/report`, UI `#leaseAccrualCard` + `cntrLeaseAccrue` form, copilot `nvocc_lease_accrual` |
 
-## 2. Feature status (latest round — zero-cost / free edition)
+## 2. Feature status (latest round — lease accrual automation)
 
 ### 2.12 Production authentication, RBAC, user management & security hardening — DONE
 
@@ -73,6 +75,22 @@
 - **Register / UI** — applied tariff register adds a **Tariff / FX** column (`USD 180.0000 × 0.92592593`) next to **Customer charge (Job ccy)**.
 - **Copilot** (`nvocc_container_tariff`) — customer leg message shows the Job-currency amount and `(converted from USD … × fx)`; response includes `customer_fx`.
 - **Verified** (`test/ops-forms-smoke.mjs`): `BOTH` apply on the seeded EUR job `SHP-3007` converts USD 180 → EUR 166.6666 (fx `0.92592593`), invoice subtotal `166.6666`; an EUR booking + `det-apply` `CUSTOMER` checks `customer_fx`, the register row and the invoice; copilot "apply detention tariff … for SHP-3007 and bill customer" produces SELL DET `111.1111 EUR` from USD 120. `npm test` **18/18**, `npm run smoke:ops` **PASS**.
+
+### 2.15 Lease accrual automation (Phase 3, item 3) — DONE
+
+- **Goal (ROADMAP Phase 3):** accrue daily lease rent per owner from `cntr_owners.daily_lease_rate` and the container holding period; expose **lease accrued vs charged** in the owner statement. Acceptance: a period job generates lease charges for containers held by an agent; idempotent per container/period.
+- **Migration** `src/db/lease_accrual.sql`: `cntr_owners.lease_start_date` (contract start, optional — falls back to `acquisition_date` → `owner_stock_since` → first movement date); table `cntr_lease_accruals` (period, owner, container, shipment, agent, office, holding_start/end, days, daily_rate, amount, currency, charge_id → `cntr_owner_charges`, created_by/at) with `UNIQUE (period, container_id)` and indexes on owner + charge. No DML on existing rows.
+- **Service** `src/services/lease_accrual.mjs`:
+  - `normalisePeriod()` — `YYYY-MM` (also `YYYY-MM-DD` / Date; blank = current month); anything else → 422.
+  - `periodBounds(period)` — first/last day of month; the current month is accrued only up to today; future months are flagged `future_month` and rejected by the post (422).
+  - `previewLeaseAccrual(tx, { period, owner_id?, container_id?, charge_start?, charge_end? })` — read-only: lists leased candidates (owner `daily_lease_rate > 0`, not `OWNED`, not `PURCHASE`/`EXCHANGE`, not `RETIRED`), each line computed as `days = holding_end − max(holding_start, period start) + 1` and `amount = daily_lease_rate × days`, with status `CHARGEABLE` / `ALREADY_ACCRUED` / `SKIPPED` + reason; `summary` (`candidates, chargeable, already_accrued, skipped, days, total_amount`) and `by_owner`.
+  - `postLeaseAccrual(tx, p, user)` — the **period job**: for every chargeable container calls `createOwnerCharge` with `charge_type: 'LEASE_RENT'`, `direction: 'TO_OWNER'`, `amount: fmt(days × rate)` in the owner currency, `charge_date: period end`, `due_date: period end + payment_terms`, `reference_no: 'LEASE-<period>-<container_no>'`, `charge_code` default `STOR`; pushes the amount to the Job as a COST line when the container is on a job (`push_to_job !== false`, container must have a `shipment_id` — containers sitting in owner stock have none, so they post to the owner ledger only). Writes `cntr_lease_accruals` linked to the charge; a second run for the same period skips those containers as `ALREADY_ACCRUED` (idempotent per container/period; backed by the UNIQUE constraint).
+  - `leaseAccrualReport(tx, { period?, owner_id?, limit? })` — `summary: { accruals, containers, days, total_accrued, total_charged_lease, charged_manually, accrued_open }`, `by_period`, `accruals` (joined with owner / container / job / agent / charge status + settled amount) and `lease_charges`.
+  - `leaseSummaryForOwner(tx, ownerId)` — `{ accrued, outstanding, paid, charged_manually, manual_outstanding, manual_charges, by_period[] }` returned by `ownerStatement` as **`lease_accrued_vs_charged`**.
+- **API:** `POST /api/containers/lease-accrual` (post; permission `approve` — ADMIN/MANAGER, same gate as owner settlements), `GET /api/containers/lease-accrual` (preview, any signed-in user), `GET /api/containers/lease-accrual/report` (report). `registerOwner` accepts `lease_start_date`.
+- **UI (Container Management → Owners):** new **Accrue lease rent** action (`#cntrLeaseAccrue`) with period, owner, container, optional charge from/to, branch, "push to Job" and notes, showing the posted charges (incl. the job COST line) in the result modal; new **Lease accrual — accrued vs charged** card (`#leaseAccrualCard`) with summary line, by-period table and accrual register; the owner form gained **Lease start date**; the owner statement result now carries `lease_accrued_vs_charged`.
+- **Copilot:** `nvocc_lease_accrual` skill — "accrue / post lease rent for 2026-02" posts the period and summarizes the charges; "preview / show lease accrual 2026-02" returns the preview lines; "lease accrued vs charged" routes to the owner statement.
+- **Verified:** new 20th check in `test/run-tests.mjs` (**Lease accrual automation**): 28 days × 25 = 700.0000 `CHARGEABLE`, post → 1 charge `LEASE-2026-02-<container>`, job COST `STOR` 700.0000, re-post → `posted: 0, already_accrued: 1`, future month 422, report `total_accrued = total_charged_lease = accrued_open = 700.0000`, owner statement `lease_accrued_vs_charged.accrued = 700.0000`. Smoke test (Playwright): registers the owner with `lease_start_date 2026-02-01`, posts the 2026-02 accrual from the UI, re-posts idempotently, reads the report. `npm test` **20/20**, `npm run smoke:ops` **PASS**.
 
 ### 2.14 Zero-cost / free edition (security hardening + free AI + free hosting) — DONE
 
@@ -174,7 +192,7 @@
 
 | Check | Command | Result |
 |---|---|---|
-| Acceptance suite (15 DB/API + FX reciprocal + Security + Zero-cost edition + Playwright E2E) | `npm test` | **19/19 passed** |
+| Acceptance suite (15 DB/API + FX reciprocal + Security + Zero-cost edition + Lease accrual + Playwright E2E) | `npm test` | **20/20 passed** |
 | Browser smoke of all Operations + Container Management forms incl. real login | `npm run smoke:ops` | **PASS** (screenshots refreshed in `preview/`, incl. `container-global-stock.png`, `container-journey.png`, `container-projection.png`; DEM/DET FX conversion block: USD slab → EUR job at reciprocal fx `0.92592593`) |
 | Live server | `http://127.0.0.1:3000/api/health` | 200 OK, DB `erp/data/pgdb_working`; protected routes require Bearer/cookie; `/api/auth/login`, `/api/auth/logout`, `/api/auth/users` verified |
 
@@ -204,7 +222,7 @@ Notes from the last round of fixes:
 - No explicit `NVOCC_FCL` / `NVOCC_LCL` service types (deliberately deferred; see `ROADMAP.md`).
 - DEM/DET customer billing converts the slab-currency tariff into the Job currency with the `fx_rates` rate on/before the tariff end date (direct pair or exact 8dp reciprocal via `invRate()`); the converted amount is what is posted and invoiced, both amounts are stored on the application; no customer-side payment tracking beyond the standard AR open item. The owner leg stays in the slab currency (`cntr_owner_charges.currency`).
 - Tariff slabs are seeded for 4 ports (AE/JEA, NL/ROT, SG/SIN, US/LAX); more ports/countries are added through the form or SQL.
-- No lease accrual automation (daily lease rate is stored on the owner, not accrued daily).
+- ~~No lease accrual automation~~ — **done** (§2.15): monthly period job accrues `daily_lease_rate × days`, idempotent per container/period.
 - Global stock geography is derived from the container's current branch (office) country, falling back to its depot's branch; there is no per-container location-country override or container-level lat/long.
 - Booking projection assumptions are USD per-day/per-unit defaults or historical-derived; the projection is a planning view only (it does not create containers, charges or POs).
 - Container acquisition cost is metadata only (no asset capitalisation or owner charge); a container created by booking auto-registration has no acquisition origin until "Start container journey" adopts it (journey then shows a "registered, origin not recorded" event).

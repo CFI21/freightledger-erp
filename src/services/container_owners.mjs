@@ -60,12 +60,12 @@ export async function registerOwner(tx, p, user) {
   const dup = await tx.one(`SELECT id FROM cntr_owners WHERE partner_id=$1 OR owner_code=$2`, [partner.id, code]);
   if (dup) fail(409, `owner ${code} or partner ${partner.code} is already registered`);
   return tx.one(
-    `INSERT INTO cntr_owners(partner_id, owner_code, payment_terms, currency, daily_lease_rate, deposit_required, active, notes, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+    `INSERT INTO cntr_owners(partner_id, owner_code, payment_terms, currency, daily_lease_rate, deposit_required, active, notes, created_by, lease_start_date)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
     [
       partner.id, code, Number(p.payment_terms || 30), upperOr(p.currency, partner.currency || 'USD'),
       fmt(dec(p.daily_lease_rate || 0)), fmt(dec(p.deposit_required || 0)), p.active !== false,
-      nullIf(p.notes), user?.id || null,
+      nullIf(p.notes), user?.id || null, nullIf(p.lease_start_date),
     ]
   );
 }
@@ -274,8 +274,14 @@ export async function ownerStatement(tx, p) {
   const settlements = await tx.q(
     `SELECT * FROM cntr_owner_settlements WHERE owner_id=$1 ORDER BY id DESC LIMIT 50`, [owner.id]
   );
+  let lease = null;
+  try {
+    const { leaseSummaryForOwner } = await import('./lease_accrual.mjs');
+    lease = await leaseSummaryForOwner(tx, owner.id);
+  } catch { lease = null; } // pre-migration database: lease accrual table may not exist until next boot
   return {
     owner,
+    lease_accrued_vs_charged: lease,
     stock: {
       total: stock.reduce((a, r) => a + Number(r.n), 0),
       by_status: Object.fromEntries(stock.map((r) => [r.status, Number(r.n)])),

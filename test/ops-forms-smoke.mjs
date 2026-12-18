@@ -316,7 +316,7 @@ try {
   // ---------------------------------------------------------------- container owners / refunds
   await page.locator('[data-cntrtab="owners"]').click();
   await openForm('cntrOwnerNew');
-  await fill({ partner_id: 8, owner_code: '', currency: 'USD', payment_terms: 30, daily_lease_rate: 25, deposit_required: 500, active: true, notes: `Smoke owner ${stamp}` });
+  await fill({ partner_id: 8, owner_code: '', currency: 'USD', payment_terms: 30, daily_lease_rate: 25, deposit_required: 500, active: true, lease_start_date: '2026-02-01', notes: `Smoke owner ${stamp}` });
   const ownerRegisterResult = await submitForm('register container owner');
   assert.match(ownerRegisterResult, /"owner_code"\s*:\s*"OWN-VEN-EMIR"/);
   const ownerId = (await (await apiFetch(`/api/containers/owners`)).json()).owners.find((o) => o.owner_code === 'OWN-VEN-EMIR').id;
@@ -354,6 +354,22 @@ try {
   const statementResult = await submitForm('owner statement');
   assert.match(statementResult, /"open_balances"/);
   assert.match(statementResult, /"stock"/);
+  assert.match(statementResult, /"lease_accrued_vs_charged"/);
+
+  // Lease accrual automation: period job for 2026-02 posts idempotent LEASE_RENT charges and shows up in the report card
+  await page.waitForSelector('#cntrLeaseAccrue', { timeout: 10000 });
+  await openForm('cntrLeaseAccrue');
+  await fill({ period: '2026-02', owner_id: ownerId, container_id: '', charge_start: '', charge_end: '', office_id: 1, push_to_job: true, notes: `Smoke lease accrual ${stamp}` });
+  const leaseAccrualResult = await submitForm('post lease accrual');
+  assert.match(leaseAccrualResult, /"posted"\s*:\s*1/);
+  assert.match(leaseAccrualResult, new RegExp('LEASE-2026-02-' + 'SMCU' + stamp));
+  const leaseAgain = await openForm('cntrLeaseAccrue').then(() => fill({ period: '2026-02', owner_id: ownerId, container_id: '', charge_start: '', charge_end: '', office_id: 1, push_to_job: true, notes: '' })).then(() => submitForm('re-post lease accrual'));
+  assert.match(leaseAgain, /"posted"\s*:\s*0/);
+  assert.match(leaseAgain, /"already_accrued"\s*:\s*1/);
+  const leaseReport = await (await apiFetch('/api/containers/lease-accrual/report?period=2026-02')).json();
+  assert.ok(Number(leaseReport.summary.accruals) >= 1, 'lease accrual report has no accruals');
+  assert.ok(leaseReport.accruals.some((a) => a.container_no === 'SMCU' + stamp && a.period === '2026-02'), 'accrual row for the smoke container missing');
+  log('lease accrual: posted once for 2026-02 (idempotent re-post), report + owner statement show accrued vs charged');
 
   // partner change history + live owner-container register
   const history = await (await apiFetch(`/api/containers/partner-history?container_id=${containerId}`)).json();

@@ -149,11 +149,11 @@ Trial Balance, P\&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Agi
 ## Tests
 
 ```bash
-npm test           # 19 ledger/API/browser acceptance checks (incl. authentication & RBAC, FX reciprocal, zero-cost edition)
+npm test           # 20 ledger/API/browser acceptance checks (incl. authentication & RBAC, FX reciprocal, zero-cost edition, lease accrual)
 npm run smoke:ops  # browser smoke test of login + forced password change, every form, trade documents, container management, owner refunds, DEM/DET tariffs, damage/repair, copilot skills and reports
 ```
 
-Runs 19 acceptance checks on an in-memory PostgreSQL plus the live server: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, FX rate lookup (direct + 8dp reciprocal), bank reconciliation, AI extraction/NL parsing, NVOCC container/DEM-DET/damage skills, **authentication & RBAC** (no anonymous access, `X-User` ignored, scrypt passwords, session revocation, lockout after 5 failed attempts, login audit log, operator cannot manage users or see the user directory), and a Playwright E2E smoke test of the UI (login, forced first-login password change, navigation), plus the **zero-cost edition** check (no default passwords in source/HTML, random one-time bootstrap, `ADMIN_INITIAL_PASSWORD`, first-run detection, Gemini key validation, offline rule-based `parseCommand`).
+Runs 20 acceptance checks on an in-memory PostgreSQL plus the live server: DB-level balance constraint, immutability/reversals, credit gate + override, accrual lifecycle and variance flag, settlement FX/deductions/disputes, SOA netting, inter-office elimination, report reconciliation, idempotency, FX rate lookup (direct + 8dp reciprocal), bank reconciliation, AI extraction/NL parsing, NVOCC container/DEM-DET/damage skills, **authentication & RBAC** (no anonymous access, `X-User` ignored, scrypt passwords, session revocation, lockout after 5 failed attempts, login audit log, operator cannot manage users or see the user directory), and a Playwright E2E smoke test of the UI (login, forced first-login password change, navigation), plus the **zero-cost edition** check (no default passwords in source/HTML, random one-time bootstrap, `ADMIN_INITIAL_PASSWORD`, first-run detection, Gemini key validation, offline rule-based `parseCommand`), and the **lease accrual** check (period preview `CHARGEABLE`, idempotent post `LEASE-2026-02-<container>` with job COST line, future month rejected, report + owner statement accrued vs charged).
 
 ## Demo data
 
