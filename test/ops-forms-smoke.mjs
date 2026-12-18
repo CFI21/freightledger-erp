@@ -1,0 +1,218 @@
+// Browser smoke test for the Operations Forms workspace.
+// Starts a fresh seeded ERP instance, exercises every tab/form and submits
+// representative transactions through the UI so button->API wiring is verified.
+import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { chromium } from 'playwright';
+
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const port = 3400 + Math.floor(Math.random() * 400);
+const base = `http://127.0.0.1:${port}`;
+const child = spawn(process.execPath, ['src/server.mjs'], {
+  cwd: ROOT,
+  env: { ...process.env, PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: `data/pgdb_ops_smoke_${Date.now()}`, LOG_LEVEL: 'silent' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let serverLog = '';
+child.stdout.on('data', (d) => { serverLog += d.toString(); });
+child.stderr.on('data', (d) => { serverLog += d.toString(); });
+
+const log = (...a) => console.log('  ', ...a);
+let browser;
+try {
+  let ready = false;
+  for (let i = 0; i < 120; i++) {
+    try { const r = await fetch(`${base}/api/health`); if (r.ok) { ready = true; break; } } catch { /* retry */ }
+    await delay(250);
+  }
+  assert.equal(ready, true, `server did not start: ${serverLog.slice(0, 800)}`);
+
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
+  page.on('console', (m) => { if (m.type() === 'error' && !/Failed to load resource/.test(m.text())) errors.push(`console: ${m.text()}`); });
+  page.on('response', (r) => { if (r.status() >= 500) errors.push(`HTTP ${r.status()} ${r.url()}`); });
+  await page.goto(base, { waitUntil: 'networkidle' });
+  await page.locator('#health .dot.ok').waitFor();
+
+  const closeModal = async () => {
+    if (await page.locator('#modal.hidden').count()) return;
+    await page.locator('#modal-card [data-act="0"]').first().click();
+    await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
+  };
+  const openForm = async (id) => {
+    await page.locator(`#${id}`).click();
+    await page.locator('#modal:not(.hidden)').waitFor();
+    const title = await page.locator('#modal-card h2').innerText();
+    assert.ok(await page.locator('#modal-card [data-act]').count() >= 2, `${id}: no submit button`);
+    log(`opened ${id}: ${title}`);
+  };
+  const fill = async (values) => {
+    for (const [key, value] of Object.entries(values)) {
+      const el = page.locator(`#f_${key}`);
+      if (!(await el.count())) throw new Error(`field ${key} not in form`);
+      const tag = await el.evaluate((n) => n.tagName);
+      if (tag === 'SELECT') await el.selectOption(String(value));
+      else if (await el.getAttribute('type') === 'checkbox') value ? await el.check() : await el.uncheck();
+      else await el.fill(String(value));
+    }
+  };
+  const clearToast = async () => page.evaluate(() => {
+    const t = document.querySelector('#toast');
+    t.className = 'toast hidden';
+    t.textContent = '';
+  });
+  const submitForm = async (label) => {
+    await clearToast();
+    const before = errors.length;
+    await page.locator('#modal-card [data-act="1"]').click();
+    await delay(450);
+    const heading = await page.locator('#modal-card h2').innerText().catch(() => '');
+    const toast = await page.locator('#toast').innerText().catch(() => '');
+    const isError = (await page.locator('#toast.error:not(.hidden)').count()) > 0 || /error/i.test(heading);
+    assert.equal(isError, false, `${label} failed: ${toast} ${heading} ${errors.slice(before).join(' | ')}`);
+    const text = await page.locator('#modal-card').innerText().catch(() => '');
+    log(`submitted ${label}: ${text.slice(0, 110).replace(/\s+/g, ' ')}`);
+    await closeModal();
+    return text;
+  };
+
+  // ---------------------------------------------------------------- navigation
+  await page.keyboard.press('8');
+  await page.locator('#view-operations').waitFor({ state: 'visible' });
+  assert.match(await page.locator('#view-operations').innerText(), /Operations Forms/);
+  assert.equal(await page.locator('[data-optab]').count(), 6);
+  log('Operations view opened via keyboard shortcut 8');
+
+  const tabs = [
+    ['quotes', ['opCreateQuote']],
+    ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
+    ['fleet', ['opFleet', 'opPayroll', 'opCreditNote']],
+    ['adjustments', ['opJV', 'opFx', 'opLock']],
+    ['interoffice', ['opIOCharge', 'opIOSettle']],
+    ['agents', ['opSoa', 'opNet', 'opProfit']],
+  ];
+  for (const [tab, ids] of tabs) {
+    await page.locator(`[data-optab="${tab}"]`).click();
+    for (const id of ids) {
+      await openForm(id);
+      await closeModal();
+    }
+    log(`tab ${tab}: ${ids.length} form(s) opened cleanly`);
+  }
+
+  const shipments = await (await fetch(`${base}/api/shipments`)).json();
+  const sid = shipments.shipments[0].id;
+  const job = shipments.shipments[0].job_no;
+  const stamp = Date.now().toString().slice(-7);
+
+  // ---------------------------------------------------------------- quote lifecycle
+  await page.locator('[data-optab="quotes"]').click();
+  await openForm('opCreateQuote');
+  await fill({ customer_id: 1, office_id: 1, service_type: 'OCEAN_FCL', cargo_desc: `Smoke ${stamp}`, est_sell: 5000, est_buy: 3000, currency: 'USD', fx_rate: 1 });
+  await submitForm('create quote');
+  await page.locator('.acceptQuote[data-override="1"]').first().click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  log('quote accepted via override button');
+  await closeModal();
+
+  // ---------------------------------------------------------------- warehouse
+  await page.locator('[data-optab="warehouse"]').click();
+  await openForm('opReceipt');
+  await fill({ shipment_id: sid, goods_desc: `Smoke cargo ${stamp}`, cbm: 10, pallets: 2, free_days: 7, received_at: '2026-01-01' });
+  await submitForm('WMS receipt');
+  const receiptId = await page.evaluate(() => Number(document.querySelector('#view-operations tbody tr:last-child td')?.textContent || 0)).catch(() => 0);
+  const receipts = await (await fetch(`${base}/api/wms/receipts`)).json();
+  const rid = receipts.receipts[0].id;
+  void receiptId;
+  await openForm('opStorageQuote');
+  await fill({ receipt_id: rid, release_date: '2026-02-01' });
+  const quoteResult = await submitForm('storage quote');
+  assert.match(quoteResult, /chargeable_days/);
+  await openForm('opStoragePost');
+  await fill({ receipt_id: rid, release_date: '2026-02-01' });
+  await submitForm('post storage bill');
+  await openForm('opDemurrage');
+  await fill({ applies_to: 'DEMURRAGE', units: 2, free_days: 7, days_total: 20 });
+  await submitForm('demurrage quote');
+
+  // ---------------------------------------------------------------- fleet / HR / credit note
+  await page.locator('[data-optab="fleet"]').click();
+  await openForm('opFleet');
+  await fill({ shipment_id: sid, office_id: 1, trip_date: '2026-02-02', driver_name: 'Smoke Driver', vehicle_plate: 'TEST-1', fuel_cost: 100, toll_cost: 20, per_diem: 10, currency: 'USD', fx_rate: 1 });
+  await submitForm('fleet trip');
+  await openForm('opPayroll');
+  await fill({ office_id: 4, period: '2026-10', headcount: 3, gross_salary: 1000, allowances: 100, deductions: 50, currency: 'USD', fx_rate: 1 });
+  await submitForm('payroll run');
+  await openForm('opCreditNote');
+  await fill({ shipment_id: sid, amount: 25, reason: `Smoke ${stamp}`, cn_no: `CN-SMOKE-${stamp}`, date: '2026-02-03', currency: 'USD', fx_rate: 1 });
+  await submitForm('credit note');
+
+  // ---------------------------------------------------------------- JV / FX / period
+  await page.locator('[data-optab="adjustments"]').click();
+  await openForm('opJV');
+  await fill({ voucher_date: '2026-02-04', office_id: 1, description: `Smoke JV ${stamp}`, debit_account: '1220', credit_account: '4190', amount: 40, currency: 'USD', fx_rate: 1, shipment_id: '', partner_id: '' });
+  await submitForm('journal voucher');
+  await openForm('opFx');
+  await fill({ period: '2026-02', office_id: 1, closing_rates: '{"USD":1,"AED":3.6725,"EUR":0.9129}' });
+  await submitForm('FX revaluation');
+  await openForm('opLock');
+  await fill({ period: '2026-12' });
+  await page.locator('#f_lock').check();
+  await submitForm('period lock');
+
+  // ---------------------------------------------------------------- inter-office
+  await page.locator('[data-optab="interoffice"]').click();
+  await openForm('opIOCharge');
+  await fill({ billing_office: 1, performing_office: 2, amount: 200, currency: 'USD', fx_rate: 1, customer_id: 1, date: '2026-02-05', ref: `SMOKE-${stamp}`, description: 'Smoke inter-office charge' });
+  await submitForm('inter-office charge');
+  await openForm('opIOSettle');
+  await fill({ paying_office: 2, receiving_office: 1, amount: 50, currency: 'USD', fx_rate: 1, date: '2026-02-06', bank_account_code: '1220' });
+  await submitForm('inter-office settlement');
+  await page.locator('#opIORecon').click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  log('inter-office reconciliation opened');
+  await closeModal();
+
+  // ---------------------------------------------------------------- sub-agents
+  await page.locator('[data-optab="agents"]').click();
+  await openForm('opSoa');
+  await fill({ id: 11, as_of: '2026-02-06' });
+  await submitForm('sub-agent SOA');
+  await openForm('opNet');
+  await fill({ id: 11, date: '2026-02-06', idempotency_key: `smoke-net-${stamp}` });
+  await clearToast();
+  await page.locator('#modal-card [data-act="1"]').click();
+  await delay(450);
+  const netToast = await page.locator('#toast').innerText().catch(() => '');
+  const netResult = await page.locator('#modal-card').innerText().catch(() => '');
+  assert.ok(/netting|settlement|No open items/i.test(`${netToast} ${netResult}`), `unexpected netting response: ${netToast} ${netResult}`);
+  log(`netting response: ${(netResult || netToast).slice(0, 120).replace(/\s+/g, ' ')}`);
+  await closeModal();
+  await openForm('opProfit');
+  await fill({ shipment_id: sid, id: 11 });
+  await submitForm('profit share');
+
+  assert.deepEqual(errors, [], `browser errors: ${errors.join(' | ')}`);
+
+  await page.locator('[data-optab="quotes"]').click();
+  await page.locator('#view-operations').screenshot({ path: path.join(ROOT, 'preview/operations.png') });
+  await openForm('opCreateQuote');
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/operations-form.png') });
+  await closeModal();
+  log('saved preview/operations.png and preview/operations-form.png');
+
+  const health = await (await fetch(`${base}/api/health`)).json();
+  log(`final counts: ${JSON.stringify(health.counts)} (${job})`);
+  console.log('\nOPERATIONS FORMS SMOKE: PASS');
+} catch (e) {
+  console.error('\nOPERATIONS FORMS SMOKE: FAIL\n', e);
+  process.exitCode = 1;
+} finally {
+  if (browser) await browser.close();
+  child.kill('SIGTERM');
+}

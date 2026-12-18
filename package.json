@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/server.mjs",
     "seed": "node src/seed.mjs",
-    "test": "node test/run-tests.mjs"
+    "test": "node test/run-tests.mjs",
+    "smoke:ops": "node test/ops-forms-smoke.mjs"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",

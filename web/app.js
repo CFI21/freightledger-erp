@@ -13,7 +13,7 @@ const state = {
   view: 'dashboard', user: 'admin', office: '', currency: '', from: '', to: '',
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
-  vouchers: [], anomalies: [], profitability: [],
+  vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], operationsTab: 'quotes',
 };
 
 async function request(url, opts = {}) {
@@ -45,6 +45,35 @@ function modal(title, content, actions = []) {
   $$('#modal-card [data-act]').forEach((b) => b.onclick = () => actions[Number(b.dataset.act)].run?.());
 }
 const closeModal = () => $('#modal').classList.add('hidden');
+function resultModal(title, result) {
+  modal(title, `<pre>${esc(JSON.stringify(result, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]);
+}
+/** Generic transactional form: fields -> JSON payload -> API call, with result shown in a modal. */
+function formModal(title, fields, onSubmit, submitLabel = 'Submit') {
+  const html = `<div class="form-row">${fields.map((f) => {
+    const id = `f_${f.id}`;
+    if (f.type === 'checkbox') return `<label class="checkline"><input id="${id}" type="checkbox" ${f.value ? 'checked' : ''}> ${esc(f.label)}</label>`;
+    if (f.type === 'select') return `<label class="field">${esc(f.label)}<select id="${id}">${(f.options || []).map(([v, l]) => `<option value="${esc(v)}" ${String(f.value ?? '') === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
+    if (f.type === 'textarea') return `<label class="field" style="flex:1;min-width:260px">${esc(f.label)}<textarea id="${id}" rows="3">${esc(f.value || '')}</textarea></label>`;
+    return `<label class="field">${esc(f.label)}<input id="${id}" type="${f.type || 'text'}" step="${f.step || 'any'}" value="${esc(f.value ?? '')}" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}></label>`;
+  }).join('')}</div>`;
+  modal(title, html, [
+    { label: 'Cancel', class: 'quiet', run: closeModal },
+    { label: submitLabel, run: async () => {
+      const body = {};
+      for (const f of fields) {
+        const el = $(`#f_${f.id}`);
+        if (!el) continue;
+        if (f.type === 'checkbox') body[f.id] = el.checked;
+        else if (f.type === 'number') body[f.id] = el.value === '' ? '' : Number(el.value);
+        else if (f.type === 'json') { try { body[f.id] = JSON.parse(el.value || '{}'); } catch { toast(`${f.label} must be valid JSON`, 'error'); return; } }
+        else body[f.id] = el.value;
+      }
+      try { const r = await onSubmit(body); closeModal(); resultModal(`${title} — result`, r); await refresh(); }
+      catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+    } },
+  ]);
+}
 
 function filterQuery() {
   const p = new URLSearchParams();
@@ -78,6 +107,8 @@ async function refresh() {
     get('/api/anomalies').then((d) => state.anomalies = d.anomalies),
     get('/api/vouchers?limit=100').then((d) => state.vouchers = d.vouchers),
     get('/api/reports/shipment-profitability' + filterQuery()).then((d) => state.profitability = d.shipments),
+    get('/api/quotes?limit=50').then((d) => state.quotes = d.quotes),
+    get('/api/wms/receipts?limit=50').then((d) => state.receipts = d.receipts),
   ];
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
@@ -102,7 +133,7 @@ $('#userFilter').onchange = (e) => { state.user = e.target.value; toast(`Acting 
 
 function render() {
   ({ dashboard: renderDashboard, shipments: renderShipments, voucher: renderVoucher, settlement: renderSettlement,
-     bank: renderBank, reports: renderReports, governance: renderGovernance }[state.view] || (() => {}))();
+     bank: renderBank, reports: renderReports, governance: renderGovernance, operations: renderOperations }[state.view] || (() => {}))();
 }
 
 // ---------------------------------------------------------------- DASHBOARD
@@ -459,7 +490,7 @@ function renderGovernance() {
     <div class="page-head"><div><h1>Governance & Audit</h1><p>Maker-checker · immutable posted vouchers · period locks · full before/after diff</p></div></div>
     <div class="grid two">
       <div class="card"><h2>Voucher queue</h2><div class="scroll"><table><thead><tr><th>No</th><th>Type</th><th>Status</th><th class="num">Debit</th><th></th></tr></thead><tbody>${state.vouchers.slice(0, 60).map((v) => `<tr><td><a href="#" class="vlink" data-id="${v.id}">${esc(v.voucher_no)}</a></td><td>${esc(v.voucher_type)}</td><td><span class="pill ${esc(v.status)}">${esc(v.status)}</span></td><td class="num">${esc(money(v.total_debit))}</td><td class="actions">${v.status === 'PENDING_APPROVAL' ? `<button class="btn approve" data-id="${v.id}">Approve</button>` : ''}${v.status === 'POSTED' ? `<button class="btn quiet reverse" data-id="${v.id}">Reverse</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>
-      <div class="card"><h2>Period control</h2><div class="form-row"><label class="field">Period<input id="period" placeholder="YYYY-MM" value="${new Date().toISOString().slice(0, 7)}"></label><button class="btn quiet" id="lockPeriod">Lock</button><button class="btn quiet" id="unlockPeriod">Reopen</button></div>
+      <div class="card"><h2>Period control</h2><div class="form-row"><label class="field">Period<select id="period">${state.meta.fiscal_periods.map((p) => `<option value="${esc(p.period)}">${esc(p.period)} — ${esc(p.status)}</option>`).join('')}</select></label><button class="btn quiet" id="lockPeriod">Lock</button><button class="btn quiet" id="unlockPeriod">Reopen</button></div>
         <h3 style="margin-top:18px">Anomalies</h3>${state.anomalies.map((a) => `<div class="bar-row"><span class="pill ${esc(a.severity)}">${esc(a.code)}</span><span>${esc(a.message)}</span></div>`).join('') || '<p class="delta">None</p>'}
       </div>
     </div>`;
@@ -475,6 +506,210 @@ function renderGovernance() {
   ]));
   $('#lockPeriod').onclick = async () => { try { await post(`/api/periods/${$('#period').value}/lock`, { lock: true }); toast('Period locked'); } catch (e) { toast(e.message, 'error'); } };
   $('#unlockPeriod').onclick = async () => { try { await post(`/api/periods/${$('#period').value}/lock`, { lock: false }); toast('Period reopened'); } catch (e) { toast(e.message, 'error'); } };
+}
+
+
+// ---------------------------------------------------------------- OPERATIONS FORMS
+const TODAY = () => new Date().toISOString().slice(0, 10);
+const officeOpts = () => state.meta.offices.map((o) => [o.id, `${o.code} — ${o.name}`]);
+const customerOpts = () => state.meta.partners.filter((p) => p.partner_type === 'CUSTOMER').map((p) => [p.id, `${p.code} — ${p.name}`]);
+const vendorOpts = () => state.meta.partners.filter((p) => p.partner_type !== 'CUSTOMER').map((p) => [p.id, `${p.code} — ${p.name}`]);
+const agentOpts = () => state.meta.partners.filter((p) => p.is_dual_role).map((p) => [p.id, `${p.code} — ${p.name}`]);
+const shipmentOpts = () => state.shipments.map((x) => [x.id, `${x.job_no} · ${x.customer_name}`]);
+const accountOpts = () => state.meta.chart_of_accounts.map((a) => [a.account_code, `${a.account_code} — ${a.name}`]);
+const chargeOpts = () => state.meta.charge_codes.map((c) => [c.code, `${c.code} — ${c.description}`]);
+const ccyOpts = () => [['USD', 'USD'], ['AED', 'AED'], ['EUR', 'EUR']];
+const opCard = (id, title, desc, label) => `<div class="card op-card"><h3>${esc(title)}</h3><p>${esc(desc)}</p><button class="btn" id="${id}">${esc(label)}</button></div>`;
+
+function renderOperations() {
+  const tabs = [
+    ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
+    ['adjustments', 'Vouchers & FX'], ['interoffice', 'Inter-Office'], ['agents', 'Sub-Agents'],
+  ];
+  const t = state.operationsTab;
+  let body = '';
+  if (t === 'quotes') {
+    body = `<div class="grid ops">
+      ${opCard('opCreateQuote', 'Create quote', 'CRM quote with live credit control check.', 'New quote')}
+      <div class="card"><h3>Quote register</h3><div class="scroll"><table><thead><tr><th>No</th><th>Customer</th><th class="num">Est. sell</th><th>Status</th><th></th></tr></thead><tbody>
+      ${state.quotes.slice(0, 30).map((q) => `<tr><td>${esc(q.quote_no)}</td><td>${esc(q.customer_name || q.customer_id)}</td><td class="num">${esc(money(q.est_sell))}</td><td><span class="pill ${esc(q.status)}">${esc(q.status)}</span></td><td class="actions">${q.status !== 'ACCEPTED' ? `<button class="btn quiet acceptQuote" data-id="${q.id}" data-override="0">Accept</button><button class="btn quiet acceptQuote" data-id="${q.id}" data-override="1">Override</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="5">No quotes yet</td></tr>'}</tbody></table></div></div>
+    </div>`;
+  } else if (t === 'warehouse') {
+    body = `<div class="grid ops">
+      ${opCard('opReceipt', 'Receive cargo', 'Create a WMS receipt with free-time days.', 'New receipt')}
+      ${opCard('opStorageQuote', 'Storage slab quote', 'Calculate chargeable days and free-time slabs.', 'Calculate')}
+      ${opCard('opStoragePost', 'Post storage bill', 'Post warehouse cost and push billable storage to the job.', 'Post bill')}
+      ${opCard('opDemurrage', 'Demurrage / detention', 'Quote container free-time slabs.', 'Calculate')}
+    </div><div class="card" style="margin-top:14px"><h3>WMS receipts</h3><div class="scroll"><table><thead><tr><th>No</th><th>Job</th><th>CBM</th><th>Received</th><th>Free days</th></tr></thead><tbody>${state.receipts.map((r) => `<tr><td>${esc(r.receipt_no)}</td><td>${esc(r.job_no || r.shipment_id)}</td><td class="num">${esc(r.cbm)}</td><td>${esc(r.received_at)}</td><td>${esc(r.free_days)}</td></tr>`).join('') || '<tr><td colspan="5">No receipts yet</td></tr>'}</tbody></table></div></div>`;
+  } else if (t === 'fleet') {
+    body = `<div class="grid ops">
+      ${opCard('opFleet', 'Fleet trip', 'Fuel, tolls, per-diem and billable haulage to a Shipment ID.', 'Post trip')}
+      ${opCard('opPayroll', 'Payroll run', 'Branch salary, allowance and deduction posting.', 'Run payroll')}
+      ${opCard('opCreditNote', 'Credit note', 'AR credit note / goodwill adjustment against a job.', 'Post credit note')}
+    </div>`;
+  } else if (t === 'adjustments') {
+    body = `<div class="grid ops">
+      ${opCard('opJV', 'Journal voucher', 'Manual two-line journal with full GL validation and approval routing.', 'Create JV')}
+      ${opCard('opFx', 'FX revaluation', 'Restate open foreign-currency items at closing rates.', 'Revalue')}
+      ${opCard('opLock', 'Period control', 'Lock or reopen an accounting period.', 'Manage period')}
+    </div>`;
+  } else if (t === 'interoffice') {
+    body = `<div class="grid ops">
+      ${opCard('opIOCharge', 'Inter-office charge', 'HQ bills a branch; dual vouchers + Due-To/Due-From.', 'Post charge')}
+      ${opCard('opIOSettle', 'Inter-office settlement', 'Clear inter-office balances between two offices.', 'Settle')}
+      ${opCard('opIORecon', 'Reconciliation', 'View all inter-office balances and elimination status.', 'Run')}
+    </div>`;
+  } else {
+    body = `<div class="grid ops">
+      ${opCard('opSoa', 'Sub-Agent SOA', 'Statement of account for dual-role agent / overseas partner.', 'Generate')}
+      ${opCard('opNet', 'Net balances', 'One-voucher AR/AP contra netting on a sub-agent SOA.', 'Post netting')}
+      ${opCard('opProfit', 'Profit share', 'Calculate partner share of shipment margin.', 'Calculate')}
+    </div>`;
+  }
+  $('#view-operations').innerHTML = `
+    <div class="page-head"><div><h1>Operations Forms</h1><p>Every operational action posts to the same GL spine — no disconnected forms</p></div></div>
+    <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${t === k ? 'active' : ''}" data-optab="${k}">${esc(l)}</button>`).join('')}</div>
+    ${body}`;
+  $$('[data-optab]').forEach((b) => b.onclick = () => { state.operationsTab = b.dataset.optab; renderOperations(); });
+  const bind = (id, fn) => { const el = $(`#${id}`); if (el) el.onclick = fn; };
+
+  if (t === 'quotes') {
+    bind('opCreateQuote', () => formModal('Create quote', [
+      { id: 'customer_id', label: 'Customer', type: 'select', options: customerOpts() },
+      { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
+      { id: 'service_type', label: 'Service', type: 'select', options: [['OCEAN_FCL','Ocean FCL'],['OCEAN_LCL','Ocean LCL'],['AIR','Air'],['ROAD','Road'],['CUSTOMS','Customs'],['WAREHOUSE','Warehouse']] },
+      { id: 'cargo_desc', label: 'Cargo description' },
+      { id: 'est_sell', label: 'Estimated sell', type: 'number' },
+      { id: 'est_buy', label: 'Estimated buy', type: 'number' },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
+    ], (b) => post('/api/quotes', b), 'Create'));
+    $$('.acceptQuote').forEach((b) => b.onclick = async () => {
+      try { const r = await post(`/api/quotes/${b.dataset.id}/accept`, { override: b.dataset.override === '1' }); resultModal('Quote accepted', r); await refresh(); }
+      catch (e) { toast(`${e.message}${e.details?.credit ? ' — manager override available' : ''}`, 'error'); }
+    });
+  }
+  if (t === 'warehouse') {
+    bind('opReceipt', () => formModal('Receive cargo', [
+      { id: 'shipment_id', label: 'Shipment', type: 'select', options: shipmentOpts() },
+      { id: 'goods_desc', label: 'Goods description' },
+      { id: 'cbm', label: 'CBM', type: 'number' },
+      { id: 'pallets', label: 'Pallets', type: 'number', value: 0 },
+      { id: 'free_days', label: 'Free days', type: 'number', value: 7 },
+      { id: 'received_at', label: 'Received', type: 'date', value: TODAY() },
+    ], (b) => post('/api/wms/receipts', b), 'Receive'));
+    const receiptField = () => ({ id: 'receipt_id', label: 'Receipt', type: 'select', options: state.receipts.map((r) => [r.id, `${r.receipt_no} · ${r.job_no || ''}`]) });
+    bind('opStorageQuote', () => formModal('Storage slab quote', [receiptField(), { id: 'release_date', label: 'Release date', type: 'date', value: TODAY() }], (b) => post('/api/wms/storage/quote', b), 'Calculate'));
+    bind('opStoragePost', () => formModal('Post storage bill', [receiptField(), { id: 'release_date', label: 'Release date', type: 'date', value: TODAY() }], (b) => post('/api/wms/storage/post', b), 'Post'));
+    bind('opDemurrage', () => formModal('Demurrage / detention quote', [
+      { id: 'applies_to', label: 'Applies to', type: 'select', options: [['DEMURRAGE','Demurrage'],['DETENTION','Detention']] },
+      { id: 'units', label: 'Containers', type: 'number', value: 1 },
+      { id: 'free_days', label: 'Free days', type: 'number', value: 7 },
+      { id: 'days_total', label: 'Total days', type: 'number', value: 0 },
+    ], (b) => post('/api/demurrage/quote', b), 'Calculate'));
+  }
+  if (t === 'fleet') {
+    bind('opFleet', () => formModal('Fleet trip', [
+      { id: 'shipment_id', label: 'Shipment', type: 'select', options: [['', '— none —'], ...shipmentOpts()] },
+      { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
+      { id: 'trip_date', label: 'Trip date', type: 'date', value: TODAY() },
+      { id: 'driver_name', label: 'Driver', value: 'Driver' },
+      { id: 'vehicle_plate', label: 'Vehicle plate', value: 'N/A' },
+      { id: 'fuel_cost', label: 'Fuel', type: 'number' },
+      { id: 'toll_cost', label: 'Tolls', type: 'number' },
+      { id: 'per_diem', label: 'Per diem', type: 'number' },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
+    ], (b) => post('/api/fleet/trips', b), 'Post trip'));
+    bind('opPayroll', () => formModal('Payroll run', [
+      { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
+      { id: 'period', label: 'Period (YYYY-MM)', placeholder: TODAY().slice(0, 7) },
+      { id: 'headcount', label: 'Headcount', type: 'number' },
+      { id: 'gross_salary', label: 'Gross salary', type: 'number' },
+      { id: 'allowances', label: 'Allowances', type: 'number' },
+      { id: 'deductions', label: 'Deductions', type: 'number' },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
+    ], (b) => post('/api/payroll', b), 'Run payroll'));
+    bind('opCreditNote', () => formModal('Credit note', [
+      { id: 'shipment_id', label: 'Shipment', type: 'select', options: shipmentOpts() },
+      { id: 'partner_id', label: 'Customer', type: 'select', options: [['', 'from shipment'], ...customerOpts()] },
+      { id: 'amount', label: 'Amount', type: 'number' },
+      { id: 'reason', label: 'Reason' },
+      { id: 'cn_no', label: 'Credit note no' },
+      { id: 'date', label: 'Date', type: 'date', value: TODAY() },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
+    ], (b) => post('/api/credit-notes', b), 'Post note'));
+  }
+  if (t === 'adjustments') {
+    bind('opJV', () => formModal('Journal voucher', [
+      { id: 'voucher_date', label: 'Date', type: 'date', value: TODAY() },
+      { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
+      { id: 'description', label: 'Description' },
+      { id: 'debit_account', label: 'Debit account', type: 'select', options: accountOpts() },
+      { id: 'credit_account', label: 'Credit account', type: 'select', options: accountOpts() },
+      { id: 'amount', label: 'Amount', type: 'number' },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
+      { id: 'shipment_id', label: 'Shipment', type: 'select', options: [['', '— none —'], ...shipmentOpts()] },
+      { id: 'partner_id', label: 'Partner', type: 'select', options: [['', '— none —'], ...vendorOpts()] },
+    ], async (b) => post('/api/vouchers', {
+      voucher_type: 'JOURNAL', voucher_date: b.voucher_date, office_id: Number(b.office_id), currency: b.currency,
+      fx_rate: b.fx_rate, description: b.description, shipment_id: b.shipment_id || null, partner_id: b.partner_id || null, post: true,
+      lines: [
+        { account_code: b.debit_account, debit: String(b.amount), credit: '0', shipment_id: b.shipment_id || null, partner_id: b.partner_id || null },
+        { account_code: b.credit_account, debit: '0', credit: String(b.amount), shipment_id: b.shipment_id || null, partner_id: b.partner_id || null },
+      ],
+    }), 'Post JV'));
+    bind('opFx', () => formModal('FX revaluation', [
+      { id: 'period', label: 'Period', placeholder: TODAY().slice(0, 7) },
+      { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
+      { id: 'closing_rates', label: 'Closing rates (foreign per USD)', type: 'textarea', value: '{"USD":1,"AED":3.6725,"EUR":0.9129,"SGD":1.3423}' },
+    ], async (b) => post('/api/fx-revaluation', { ...b, closing_rates: typeof b.closing_rates === 'string' ? JSON.parse(b.closing_rates) : b.closing_rates }), 'Revalue'));
+    bind('opLock', () => formModal('Period control', [
+      { id: 'period', label: 'Period', type: 'select', options: state.meta.fiscal_periods.map((p) => [p.period, `${p.period} — ${p.status}`]) },
+      { id: 'lock', label: 'Lock period', type: 'checkbox', value: true },
+    ], async (b) => { const r = await post(`/api/periods/${b.period}/lock`, { lock: b.lock }); await refresh(); return r; }, 'Apply'));
+  }
+  if (t === 'interoffice') {
+    bind('opIOCharge', () => formModal('Inter-office charge', [
+      { id: 'billing_office', label: 'Billing office', type: 'select', options: officeOpts() },
+      { id: 'performing_office', label: 'Performing office', type: 'select', options: officeOpts() },
+      { id: 'amount', label: 'Amount', type: 'number' },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
+      { id: 'customer_id', label: 'Customer', type: 'select', options: [['', '— none —'], ...customerOpts()] },
+      { id: 'date', label: 'Date', type: 'date', value: TODAY() },
+      { id: 'ref', label: 'Reference / Shipment' },
+      { id: 'description', label: 'Description' },
+    ], (b) => post('/api/interoffice/charge', b), 'Post charge'));
+    bind('opIOSettle', () => formModal('Inter-office settlement', [
+      { id: 'paying_office', label: 'Paying office', type: 'select', options: officeOpts() },
+      { id: 'receiving_office', label: 'Receiving office', type: 'select', options: officeOpts() },
+      { id: 'amount', label: 'Amount', type: 'number' },
+      { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+      { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
+      { id: 'date', label: 'Date', type: 'date', value: TODAY() },
+      { id: 'bank_account_code', label: 'Bank account', value: '1220' },
+    ], (b) => post('/api/interoffice/settle', b), 'Settle'));
+    bind('opIORecon', async () => { try { resultModal('Inter-office reconciliation', await get('/api/interoffice/reconciliation')); } catch (e) { toast(e.message, 'error'); } });
+  }
+  if (t === 'agents') {
+    bind('opSoa', () => formModal('Sub-Agent SOA', [
+      { id: 'id', label: 'Sub-agent', type: 'select', options: agentOpts() },
+      { id: 'as_of', label: 'As of', type: 'date', value: TODAY() },
+    ], async (b) => get(`/api/subagents/${encodeURIComponent(b.id)}/soa?as_of=${b.as_of}`), 'Generate'));
+    bind('opNet', () => formModal('Net sub-agent balances', [
+      { id: 'id', label: 'Sub-agent', type: 'select', options: agentOpts() },
+      { id: 'date', label: 'Date', type: 'date', value: TODAY() },
+      { id: 'idempotency_key', label: 'Idempotency key', value: `net-${Date.now()}` },
+    ], async (b) => post(`/api/subagents/${encodeURIComponent(b.id)}/netting`, { date: b.date, idempotency_key: b.idempotency_key }), 'Post netting'));
+    bind('opProfit', () => formModal('Profit share', [
+      { id: 'shipment_id', label: 'Shipment', type: 'select', options: shipmentOpts() },
+      { id: 'id', label: 'Partner', type: 'select', options: agentOpts() },
+    ], async (b) => get(`/api/subagents/${encodeURIComponent(b.id)}/profit-share?shipment_id=${b.shipment_id}`), 'Calculate'));
+  }
 }
 
 // ---------------------------------------------------------------- COMMAND BAR / KEYS
@@ -510,7 +745,7 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { closeModal(); document.activeElement?.blur?.(); return; }
   if (typing || !$('#modal').classList.contains('hidden')) return;
   if (e.key === '/') { e.preventDefault(); $('#cmd').focus(); return; }
-  if (/^[1-7]$/.test(e.key)) { setView(['dashboard', 'shipments', 'voucher', 'settlement', 'bank', 'reports', 'governance'][Number(e.key) - 1]); return; }
+  if (/^[1-8]$/.test(e.key)) { setView(['dashboard', 'shipments', 'voucher', 'settlement', 'bank', 'reports', 'governance', 'operations'][Number(e.key) - 1]); return; }
   if (e.key.toLowerCase() === 'r') { refresh(); return; }
   if (state.view === 'shipments' && (e.key === 'j' || e.key === 'k')) {
     e.preventDefault();

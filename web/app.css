@@ -49,6 +49,9 @@ main { padding:20px; overflow:auto; }
 .grid.cards { grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); }
 .grid.two { grid-template-columns:minmax(0,1fr) minmax(0,1fr); }
 .grid.split { grid-template-columns:360px minmax(0,1fr); align-items:start; }
+.grid.ops { grid-template-columns:repeat(auto-fit,minmax(275px,1fr)); }
+.op-card { display:flex; flex-direction:column; gap:9px; }
+.op-card p { margin:0; font-size:11px; color:var(--muted); min-height:30px; }
 
 .card { background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); box-shadow:var(--shadow); padding:16px; }
 .card h2,.card h3 { margin:0 0 12px; font-size:13px; text-transform:uppercase; letter-spacing:.06em; color:var(--muted); }
