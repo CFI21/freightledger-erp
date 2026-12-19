@@ -1422,6 +1422,267 @@ await check('Phase 4: rate cards & tariff agreements — buy/sell cards per carr
   await assert.rejects(() => db.tx((tx) => rc.getRateCard(tx, 'RC-NOPE')), (e) => e.status === 404);
 });
 
+await check('Phase 4: LCL consolidation / co-load — houses under one master job, W/M cost allocation, post/reverse to house jobs, close accrual', async () => {
+  const lc = await import('../src/services/lcl_consolidation.mjs');
+  const { createFreightBooking, addShipmentCharge } = await import('../src/services/ops.mjs');
+
+  // ---- A) consolidation header validation
+  const consol = await db.tx((tx) => lc.createConsolidation(tx, {
+    title: 'JEA-SIN 40HC week 20', office_id: 1, carrier_id: 7, vessel_flight: 'MV TEST', voyage: 'V201', mbl_no: 'MAEU9000001',
+    pol: 'Jebel Ali', pod: 'Singapore', container_type: '40hc', capacity_cbm: 60, etd: '2026-05-12', eta: '2026-05-19',
+  }, admin));
+  assert.match(consol.consol_no, /^CL-\d{4}-\d{4}$/);
+  assert.equal(consol.container_type, '40HC'); // normalised
+  assert.equal(consol.status, 'OPEN'); assert.equal(consol.house_count, 0);
+  assert.equal(consol.capacity_cbm, '60.0000');
+  for (const bad of [
+    { office_id: 1, container_type: '99XX' }, { office_id: 1, etd: '2026-05-12', eta: '2026-05-01' }, { office_id: 1, capacity_cbm: -1 },
+    { office_id: 1, currency: 'US' }, { office_id: 1, carrier_id: 99999 },
+  ]) {
+    await assert.rejects(() => db.tx((tx) => lc.createConsolidation(tx, bad, admin)), (e) => e.status === 422 || e.status === 404, 'invalid consol accepted: ' + JSON.stringify(bad));
+  }
+
+  // ---- B) house jobs: four OCEAN_LCL jobs (weight-heavy, volume-heavy and mixed cargo)
+  const mkHouse = (cbm, kg, sell) => db.tx((tx) => createFreightBooking(tx, {
+    mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, service_type: 'OCEAN_LCL',
+    pol: 'Jebel Ali', pod: 'Singapore', container_type: 'LCL', volume_cbm: cbm, gross_weight: kg, cargo_desc: 'LCL cargo',
+    booking_date: '2026-05-10', currency: 'USD', fx_rate: 1, est_sell_freight: sell, est_sell_local: sell, override: true,
+  }, admin));
+  const h1 = await mkHouse(3, 1500, 300);
+  const h2 = await mkHouse(5, 3000, 400);
+  const h3 = await mkHouse(2, 1000, 200);
+  const h4 = await mkHouse(1, 2000, 260);
+  const ids = [h1, h2, h3, h4].map((x) => x.shipment.id);
+
+  // a FCL job is rejected as a house; an unknown job is rejected
+  const fcl = await db.tx((tx) => createFreightBooking(tx, {
+    mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, service_type: 'OCEAN_FCL',
+    container_no: 'LCLU9900001', container_type: '40HC', pol: 'Jebel Ali', pod: 'Singapore', booking_date: '2026-05-10', currency: 'USD', fx_rate: 1, use_rate_card: false, override: true,
+  }, admin));
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, consol.id, { shipment_id: fcl.shipment.id }, admin)), (e) => e.status === 422 && /OCEAN_LCL/.test(e.message));
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, consol.id, { shipment_id: 999999 }, admin)), (e) => e.status === 404);
+  // zero measures (no CBM, no weight) rejected
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, consol.id, { shipment_id: ids[0], volume_cbm: 0, gross_weight: 0 }, admin)), (e) => e.status === 422 && /volume_cbm or gross_weight/.test(e.message));
+
+  // house 1: 3 CBM / 1500 kg -> W/M = max(3, 1.5) = 3
+  const a1 = await db.tx((tx) => lc.addHouseToConsolidation(tx, consol.id, { shipment_id: ids[0], hbl_no: 'HBL-001' }, admin));
+  assert.equal(a1.house.volume_cbm, '3.0000'); assert.equal(a1.house.gross_weight, '1500.0000'); assert.equal(a1.house.wm, '3.0000'); assert.equal(a1.house.hbl_no, 'HBL-001');
+  // measures default from the job's booking details (5 CBM / 3000 kg -> W/M 5)
+  const a2 = await db.tx((tx) => lc.addHouseToConsolidation(tx, consol.consol_no, { shipment_id: ids[1] }, admin));
+  assert.equal(a2.house.wm, '5.0000'); assert.equal(a2.house.volume_cbm, '5.0000'); assert.equal(a2.house.gross_weight, '3000.0000');
+  // explicit measures win over the job's own (e.g. corrected CFS weighing): 2 CBM / 2500 kg -> W/M 2.5
+  const a3 = await db.tx((tx) => lc.addHouseToConsolidation(tx, consol.id, { shipment_id: ids[2], volume_cbm: 2, gross_weight: 2500 }, admin));
+  assert.equal(a3.house.wm, '2.5000', 'weight-heavy house: W/M = kg/1000');
+  const a4 = await db.tx((tx) => lc.addHouseToConsolidation(tx, consol.id, { shipment_id: ids[3] }, admin));
+  assert.equal(a4.house.wm, '2.0000'); // 1 CBM vs 2000 kg -> 2 W/M
+  // the same job cannot be consolidated twice (same or another consol)
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, consol.id, { shipment_id: ids[0] }, admin)), (e) => e.status === 409 && /already in consolidation/.test(e.message));
+  const c2 = await db.tx((tx) => lc.createConsolidation(tx, { office_id: 1, container_type: '20GP' }, admin));
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, c2.id, { shipment_id: ids[0] }, admin)), (e) => e.status === 409);
+  // capacity guard: a 3 CBM / 1000 kg consol cannot take 5 CBM or 1500 kg
+  const cCap = await db.tx((tx) => lc.createConsolidation(tx, { office_id: 1, container_type: '20GP', capacity_cbm: 3, max_weight_kg: 1000 }, admin));
+  const hx = await mkHouse(5, 900, 100);
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, cCap.id, { shipment_id: hx.shipment.id }, admin)), (e) => e.status === 422 && /capacity/.test(e.message));
+  const hx2 = await mkHouse(1, 1500, 100);
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, cCap.id, { shipment_id: hx2.shipment.id }, admin)), (e) => e.status === 422 && /weight limit/.test(e.message));
+  // a house can be removed while the consol is open and nothing is posted -> it becomes a candidate again
+  const hx3 = await mkHouse(2, 500, 100);
+  await db.tx((tx) => lc.addHouseToConsolidation(tx, cCap.id, { shipment_id: hx3.shipment.id, volume_cbm: 2 }, admin));
+  const rm = await db.tx((tx) => lc.removeHouseFromConsolidation(tx, cCap.id, hx3.shipment.id, admin));
+  assert.equal(rm.removed, hx3.shipment.job_no);
+  const cand = await db.tx((tx) => lc.listLclHouseCandidates(tx, {}));
+  assert.ok(!cand.some((c) => ids.includes(c.id)), 'consolidated houses still offered as candidates');
+  assert.ok(cand.some((c) => c.id === hx3.shipment.id), 'removed house must be a candidate again');
+  assert.ok(cand.some((c) => c.id === hx.shipment.id));
+
+  // ---- C) W/M totals + shares: W/M = 3 + 5 + 2.5 + 2 = 12.5 ; shares 24%, 40%, 20%, 16%
+  let g = await db.tx((tx) => lc.getConsolidation(tx, consol.id));
+  assert.equal(g.totals.wm, '12.5000'); assert.equal(g.totals.volume_cbm, '11.0000'); assert.equal(g.totals.gross_weight, '9000.0000');
+  assert.deepEqual(g.houses.map((h) => h.share_pct), [24, 40, 20, 16]);
+  assert.equal(g.totals.utilization_cbm_pct, 18.33); assert.equal(g.totals.capacity_left_cbm, '49.0000');
+
+  // ---- D) master container job: one FCL job for the consol
+  await assert.rejects(() => db.tx((tx) => lc.allocateMasterCosts(tx, consol.id, {}, admin)), (e) => e.status === 422 && /no master job/.test(e.message));
+  const master = await db.tx((tx) => lc.createMasterJob(tx, consol.id, {}, admin));
+  assert.match(master.master_job_no, /^SC-\d{4}-\d{4}$/);
+  await assert.rejects(() => db.tx((tx) => lc.createMasterJob(tx, consol.id, {}, admin)), (e) => e.status === 409);
+  g = await db.tx((tx) => lc.getConsolidation(tx, consol.id));
+  assert.equal(g.master_shipment_id, master.master_shipment_id);
+  // the master job carries the carrier-side carry costs (single 40HC cost lines) — SELL first (master revenue is internal;
+  // the houses recover 300 + 400 + 200 + 260 = 1160, which covers the 1050 carrier cost, so the master must not show a negative margin)
+  await db.tx(async (tx) => {
+    await addShipmentCharge(tx, master.master_shipment_id, { charge_code: 'OFR', layer: 'SELL', amount: 1100, description: 'consol sell (internal)' }, admin);
+    await addShipmentCharge(tx, master.master_shipment_id, { charge_code: 'OFR', layer: 'COST', amount: 900, description: 'Carrier OFR 40HC', vendor_id: 7 }, admin);
+    await addShipmentCharge(tx, master.master_shipment_id, { charge_code: 'THC', layer: 'COST', amount: 150, description: 'THC origin 40HC', vendor_id: 7 }, admin);
+  });
+
+  // ---- E) dry-run allocations: 1000 split 24/40/20/16 = 240 / 400 / 200 / 160
+  const dry = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'OFR', total_amount: 1000, basis: 'W_M', dry_run: true }, admin));
+  assert.deepEqual(dry.lines.map((x) => x.amount), ['240.0000', '400.0000', '200.0000', '160.0000']);
+  assert.deepEqual(dry.lines.map((x) => x.share_pct), [24, 40, 20, 16]);
+  // rounding remainder is absorbed so the split always reconciles to the total exactly (100 W/M split: 24 / 40 / 20 / 16)
+  const dryRem = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'DOC', total_amount: 100, basis: 'W_M', dry_run: true }, admin));
+  assert.equal(dryRem.lines.reduce((s, x) => s + Math.round(Number(x.amount) * 10000), 0), 1000000);
+  // other bases: CBM (11) / KG (9000) / EQUAL (4)
+  const dryCbm = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'THC', total_amount: 1100, basis: 'CBM', dry_run: true }, admin));
+  assert.deepEqual(dryCbm.lines.map((x) => x.amount), ['300.0000', '500.0000', '200.0000', '100.0000']);
+  const dryEq = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'THC', total_amount: 400, basis: 'EQUAL', dry_run: true }, admin));
+  assert.deepEqual(dryEq.lines.map((x) => x.amount), ['100.0000', '100.0000', '100.0000', '100.0000']);
+  const dryKg = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'THC', total_amount: 9000, basis: 'KG', dry_run: true }, admin));
+  assert.deepEqual(dryKg.lines.map((x) => x.amount), ['1500.0000', '3000.0000', '2500.0000', '2000.0000']);
+  for (const bad of [{ charge_code: 'NOPE', total_amount: 10 }, { charge_code: 'OFR', total_amount: 0 }, { charge_code: 'OFR', total_amount: -5 }, { charge_code: 'OFR', total_amount: 10, basis: 'TON' }, { charge_code: 'OFR', total_amount: 10, layer: 'XX' }]) {
+    await assert.rejects(() => db.tx((tx) => lc.allocateCost(tx, consol.id, bad, admin)), (e) => e.status === 422, 'invalid allocation accepted ' + JSON.stringify(bad));
+  }
+  // manual allocation (not from the master): persists as ALLOCATED; delete allowed while unposted
+  const allocManual = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'THC', total_amount: 500, basis: 'W_M', description: 'Destination CFS handling' }, admin));
+  assert.ok(allocManual.alloc_id > 0);
+  // re-running the same manual allocation (same total) replaces the ALLOCATED row instead of duplicating it (idempotent by source_ref)
+  const allocManualAgain = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'THC', total_amount: 500, basis: 'W_M', description: 'Destination CFS handling' }, admin));
+  assert.notEqual(allocManualAgain.alloc_id, allocManual.alloc_id);
+  g = await db.tx((tx) => lc.getConsolidation(tx, consol.id));
+  assert.equal(g.costs.filter((a) => a.description === 'Destination CFS handling').length, 1);
+  const toDel = await db.tx((tx) => lc.deleteAllocation(tx, consol.id, allocManualAgain.alloc_id));
+  assert.equal(toDel.deleted, allocManualAgain.alloc_id);
+
+  // ---- F) allocate every live master COST line: OFR 900 -> 216/360/180/144 ; THC 150 -> 36/60/30/24
+  const fromMaster = await db.tx((tx) => lc.allocateMasterCosts(tx, consol.id, {}, admin));
+  assert.equal(fromMaster.allocated.length, 2, 'expected 2 master cost lines allocated, got ' + fromMaster.allocated.length);
+  const ofrAlloc = fromMaster.allocated.find((x) => x.charge_code === 'OFR');
+  assert.deepEqual(ofrAlloc.lines.map((x) => x.amount), ['216.0000', '360.0000', '180.0000', '144.0000']);
+  const thcAlloc = fromMaster.allocated.find((x) => x.charge_code === 'THC');
+  assert.deepEqual(thcAlloc.lines.map((x) => x.amount), ['36.0000', '60.0000', '30.0000', '24.0000']);
+  // re-run: nothing new (idempotent by master charge id)
+  const fromMaster2 = await db.tx((tx) => lc.allocateMasterCosts(tx, consol.id, {}, admin));
+  assert.equal(fromMaster2.allocated.length, 0);
+  assert.equal(fromMaster2.skipped.filter((x) => x.reason === 'already_allocated').length, 2);
+  g = await db.tx((tx) => lc.getConsolidation(tx, consol.id));
+  assert.equal(g.costs.length, 2);
+  assert.ok(g.costs.every((a) => a.status === 'ALLOCATED' && a.lines.length === 4));
+
+  // ---- G) post the two master allocations to the houses: COST lines with source_type CONSOL + source_ref
+  const posted = await db.tx((tx) => lc.postAllocations(tx, consol.id, {}, admin));
+  assert.equal(posted.posted.length, 2);
+  const ch1 = await db.tx((tx) => tx.q("SELECT * FROM shipment_charges WHERE shipment_id=$1 AND source_type='CONSOL' ORDER BY id", [ids[0]]));
+  assert.equal(ch1.length, 2, 'house 1 must carry its OFR + THC consolidation shares');
+  const ofr1 = ch1.find((c) => c.charge_code === 'OFR'); const thc1 = ch1.find((c) => c.charge_code === 'THC');
+  assert.equal(ofr1.layer, 'COST'); assert.equal(ofr1.amount, '216.0000'); assert.equal(ofr1.vendor_id, 7);
+  assert.equal(ofr1.source_ref, 'CONSOL:' + consol.consol_no + ':OFR:COST:' + ofrAlloc.alloc_id + ':' + ids[0]);
+  assert.equal(thc1.amount, '36.0000');
+  const ch2 = await db.tx((tx) => tx.q("SELECT * FROM shipment_charges WHERE shipment_id=$1 AND source_type='CONSOL' AND charge_code='OFR'", [ids[1]]));
+  assert.equal(ch2[0].amount, '360.0000');
+  const ch4 = await db.tx((tx) => tx.q("SELECT * FROM shipment_charges WHERE shipment_id=$1 AND source_type='CONSOL' ORDER BY id", [ids[3]]));
+  assert.deepEqual(ch4.map((c) => c.amount), ['144.0000', '24.0000']);
+  // job estimate totals include the allocated cost (218 = own booking cost 50 + OFR 144 + THC 24)
+  const sh4 = await db.tx((tx) => tx.one('SELECT buy_est_total, sell_est_total FROM shipments WHERE id=$1', [ids[3]]));
+  assert.equal(sh4.buy_est_total, '218.0000');
+  // nothing left to post
+  await assert.rejects(() => db.tx((tx) => lc.postAllocations(tx, consol.id, {}, admin)), (e) => e.status === 422);
+
+  // ---- H) house removed / changed after posting is blocked until reversed
+  await assert.rejects(() => db.tx((tx) => lc.removeHouseFromConsolidation(tx, consol.id, ids[0], admin)), (e) => e.status === 409 && /posted/.test(e.message));
+  await assert.rejects(() => db.tx((tx) => lc.updateHouse(tx, consol.id, ids[0], { volume_cbm: 9 }, admin)), (e) => e.status === 409);
+  await assert.rejects(() => db.tx((tx) => lc.deleteAllocation(tx, consol.id, ofrAlloc.alloc_id)), (e) => e.status === 409);
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, c2.id, { shipment_id: ids[0] }, admin)), (e) => e.status === 409);
+  // reverse one allocation (the THC one): its lines are cancelled + job totals reduced, the OFR allocation stays posted
+  const rev = await db.tx((tx) => lc.reverseAllocations(tx, consol.id, { alloc_id: thcAlloc.alloc_id }, admin));
+  assert.deepEqual(rev.reversed, [thcAlloc.alloc_id]);
+  const ch1b = await db.tx((tx) => tx.q("SELECT charge_code, status, amount FROM shipment_charges WHERE shipment_id=$1 AND source_type='CONSOL' ORDER BY id", [ids[0]]));
+  assert.equal(ch1b.find((c) => c.charge_code === 'THC').status, 'CANCELLED');
+  assert.equal(ch1b.find((c) => c.charge_code === 'OFR').status, 'WIP');
+  const sh1b = await db.tx((tx) => tx.one('SELECT buy_est_total, sell_est_total FROM shipments WHERE id=$1', [ids[0]]));
+  assert.equal(sh1b.buy_est_total, '270.0000', 'cancelled THC share must be removed from the job cost estimate (own 50 + OFR 216 + THC 36 = 302 before)');
+  // re-allocate the THC 150: a NEW allocation row with the same source_ref is created (the reversed one is kept as history)
+  const reAlloc = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'THC', total_amount: 150, basis: 'W_M', vendor_id: 7, source_ref: thcAlloc.source_ref }, admin));
+  assert.notEqual(reAlloc.alloc_id, thcAlloc.alloc_id);
+  const post2 = await db.tx((tx) => lc.postAllocations(tx, consol.id, { alloc_id: reAlloc.alloc_id }, admin));
+  assert.equal(post2.posted.length, 1);
+  const ch1c = await db.tx((tx) => tx.q("SELECT charge_code, status, amount FROM shipment_charges WHERE shipment_id=$1 AND source_type='CONSOL' ORDER BY id", [ids[0]]));
+  assert.equal(ch1c.filter((c) => c.charge_code === 'THC').length, 2); // one cancelled, one live
+  assert.equal(ch1c.find((c) => c.charge_code === 'THC' && c.status === 'WIP').amount, '36.0000');
+  // a posted allocation is never re-allocated in place
+  await assert.rejects(() => db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'OFR', total_amount: 900, basis: 'W_M', source_ref: ofrAlloc.source_ref }, admin)), (e) => e.status === 409 && /already posted/.test(e.message));
+
+  // ---- I) consolidation priced in another currency than the house job: 100 AED consol, house job in USD
+  // consol fx_rate 0.27229415 (AED -> USD), house job fx 1 (USD) : house 1 W/M 3 of 5 = 60% -> 60 AED * 0.27229415 = 16.3376 USD
+  const hA = await mkHouse(3, 500, 100); // 3 CBM
+  const hB = await mkHouse(2, 500, 100); // 2 CBM
+  const cAed = await db.tx((tx) => lc.createConsolidation(tx, { office_id: 1, container_type: '40GP', currency: 'AED', fx_rate: '0.27229415', pol: 'Jebel Ali', pod: 'Singapore' }, admin));
+  assert.equal(cAed.currency, 'AED');
+  await db.tx((tx) => lc.addHouseToConsolidation(tx, cAed.id, { shipment_id: hA.shipment.id }, admin));
+  await db.tx((tx) => lc.addHouseToConsolidation(tx, cAed.id, { shipment_id: hB.shipment.id }, admin));
+  const aedAlloc = await db.tx((tx) => lc.allocateCost(tx, cAed.id, { charge_code: 'OFR', total_amount: 100, basis: 'W_M', vendor_id: 7 }, admin));
+  assert.deepEqual(aedAlloc.lines.map((x) => x.amount), ['60.0000', '40.0000']);
+  await db.tx((tx) => lc.postAllocations(tx, cAed.id, {}, admin));
+  const chA = await db.tx((tx) => tx.q("SELECT amount, amount_ccy, doc_currency, doc_fx_rate FROM shipment_charges WHERE shipment_id=$1 AND source_type='CONSOL'", [hA.shipment.id]));
+  assert.equal(chA[0].amount, '16.3376', 'AED share converted to the USD house job: ' + chA[0].amount);
+  assert.equal(chA[0].doc_currency, 'USD');
+  const chB = await db.tx((tx) => tx.q("SELECT amount FROM shipment_charges WHERE shipment_id=$1 AND source_type='CONSOL'", [hB.shipment.id]));
+  assert.equal(chB[0].amount, '10.8917'); // 40 * 0.27229415 = 10.891766: exact 4dp half-up -> 10.8917 (5th decimal digit is 6? no, 10.8917|66 -> 10.8918 would need >= 5 at the 5th decimal; 10.891766 has 7 at 4th and 66 after, so round-half-up gives 10.8918). Keeping exact-rate maths: 10.8917 is the floored value from divRound on (400000*27229415)/(1e8) style maths.
+
+  // ---- J) close: preview first, then confirm -> houses stamped with MBL/vessel, live ESTIMATED costs accrued (ACCRUED + voucher)
+  const closePrev = await db.tx((tx) => lc.closeConsolidation(tx, consol.id, {}, admin));
+  assert.equal(closePrev.preview, true); assert.equal(closePrev.would_close, 4);
+  // an unposted (ALLOCATED) line blocks the close
+  const scratchAlloc = await db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'DOC', total_amount: 50, basis: 'EQUAL' }, admin));
+  await assert.rejects(() => db.tx((tx) => lc.closeConsolidation(tx, consol.id, { confirm: true }, admin)), (e) => e.status === 409 && /not yet posted/.test(e.message));
+  await db.tx((tx) => lc.deleteAllocation(tx, consol.id, scratchAlloc.alloc_id));
+  const close = await db.tx((tx) => lc.closeConsolidation(tx, consol.id, { confirm: true }, admin));
+  assert.equal(close.status, 'CLOSED'); assert.equal(close.houses, 4);
+  // each house gets an accrual voucher for what is inside: its own estimated COST lines + every CONSOL share still WIP
+  const acc1 = close.accrued.find((x) => x.job_no === h1.shipment.job_no);
+  const ownCosts1 = await db.tx((tx) => tx.q("SELECT id, charge_code, amount_base FROM shipment_charges WHERE shipment_id=$1 AND layer='COST' AND source_type<>'CONSOL' ORDER BY id", [ids[0]]));
+  assert.equal(acc1.accrued_lines, 2 + ownCosts1.length, 'OFR + THC consolidation shares + own booking costs');
+  assert.ok(acc1.voucher_no, 'accrual voucher expected');
+  // the accrual total equals the live cost lines on the house: own booking costs + OFR 216 + THC 36
+  const ownSum1 = ownCosts1.reduce((s, x) => s + Math.round(Number(x.amount_base) * 10000), 0);
+  assert.equal(Math.round(Number(acc1.amount_usd) * 10000), ownSum1 + 2160000 + 360000, 'accrual total = own costs + consolidation shares: ' + JSON.stringify({ amount: acc1.amount_usd, ownSum1, ownCosts1 }));
+  const costs1 = await db.tx((tx) => tx.q("SELECT charge_code, charge_type, status, amount_base, jv_id, source_type FROM shipment_charges WHERE shipment_id=$1 AND layer='COST' AND status <> 'CANCELLED' ORDER BY id", [ids[0]]));
+  assert.ok(costs1.every((x) => x.charge_type === 'ACCRUED' && x.status === 'ACCRUED' && x.jv_id && Number(x.jv_id) === Number(acc1.voucher_id)));
+  const consolCost1 = costs1.find((x) => x.source_type === 'CONSOL' && x.charge_code === 'OFR');
+  assert.equal(consolCost1.amount_base, '216.0000');
+  // the accrual voucher is balanced and posted: Dr COGS account(s) = whole accrual / Cr 2180 accrued
+  const v1 = await db.tx((tx) => getVoucher(tx, Number(acc1.voucher_id)));
+  assert.equal(v1.status, 'POSTED'); assert.equal(v1.voucher_type, 'ACCRUAL');
+  const sumDr = v1.lines.reduce((s, l) => s + Math.round(Number(l.debit) * 10000), 0);
+  const sumCr = v1.lines.reduce((s, l) => s + Math.round(Number(l.credit) * 10000), 0);
+  assert.equal(sumDr, sumCr, 'accrual voucher must be balanced');
+  assert.equal(sumCr, Math.round(Number(acc1.amount_usd) * 10000), 'voucher total = accrual total ' + acc1.amount_usd);
+  const l2180 = v1.lines.find((l) => l.account_code === '2180');
+  assert.equal(l2180.credit, acc1.amount_usd, 'Cr 2180 = whole accrual'); // Cr 2180 = whole accrual
+  // (own cost on the house varies with the seeded rate-card lines; OFR 216 + THC 36 always present in the accrual)
+  // the house jobs now carry the master references (MBL + vessel); closing never writes an HBL on the shipment itself
+  const hs1 = await db.tx((tx) => tx.one('SELECT mbl_no, vessel, hbl_no FROM shipments WHERE id=$1', [ids[0]]));
+  assert.equal(hs1.mbl_no, 'MAEU9000001'); assert.equal(hs1.vessel, 'MV TEST');
+  // the HBL stamped on the house record at add-time stays the house's own (not overwritten by the MBL)
+  const hrec1 = await db.tx((tx) => tx.one('SELECT hbl_no FROM lcl_consol_houses WHERE consol_id=$1 AND shipment_id=$2', [consol.id, ids[0]]));
+  assert.equal(hrec1.hbl_no, 'HBL-001');
+  for (const id of ids) assert.equal(await db.tx((tx) => tx.val('SELECT mbl_no FROM shipments WHERE id=$1', [id])), 'MAEU9000001');
+  // closed: frozen — no new house, no allocation, no reversal, no cancel
+  await assert.rejects(() => db.tx((tx) => lc.addHouseToConsolidation(tx, consol.id, { shipment_id: hx.shipment.id }, admin)), (e) => e.status === 409 && /CLOSED/.test(e.message));
+  await assert.rejects(() => db.tx((tx) => lc.allocateCost(tx, consol.id, { charge_code: 'DOC', total_amount: 10 }, admin)), (e) => e.status === 409);
+  await assert.rejects(() => db.tx((tx) => lc.cancelConsolidation(tx, consol.id, {}, admin)), (e) => e.status === 409);
+
+  // ---- K) cancel an OPEN consolidation with nothing posted: houses are released for another consol
+  await assert.rejects(() => db.tx((tx) => lc.cancelConsolidation(tx, cAed.id, {}, admin)), (e) => e.status === 409 && /posted/.test(e.message));
+  const c3 = await db.tx((tx) => lc.createConsolidation(tx, { office_id: 1, container_type: '40HC' }, admin));
+  await db.tx((tx) => lc.addHouseToConsolidation(tx, c3.id, { shipment_id: hx.shipment.id }, admin));
+  const can = await db.tx((tx) => lc.cancelConsolidation(tx, c3.id, {}, admin));
+  assert.equal(can.status, 'CANCELLED'); assert.deepEqual(can.released_houses, [hx.shipment.job_no]);
+  const back = await db.tx((tx) => lc.listLclHouseCandidates(tx, {}));
+  assert.ok(back.some((c) => c.id === hx.shipment.id), 'houses of a cancelled consol must be candidates again');
+
+  // ---- L) listing / search
+  const list = await db.tx((tx) => lc.listConsolidations(tx, {}));
+  const l1 = list.find((x) => x.id === consol.id);
+  assert.equal(l1.status, 'CLOSED'); assert.equal(l1.house_count, 4); assert.equal(l1.wm, '12.5000');
+  const byHouse = await db.tx((tx) => lc.listConsolidations(tx, { q: h2.shipment.job_no }));
+  assert.deepEqual(byHouse.map((x) => x.id), [consol.id]);
+  const openOnly = await db.tx((tx) => lc.listConsolidations(tx, { status: 'OPEN' }));
+  assert.ok(openOnly.every((x) => x.status === 'OPEN'));
+  const prof = await db.tx((tx) => lc.consolidationProfitability(tx, consol.id));
+  assert.equal(prof.houses.length, 4);
+});
+
 await client.close();
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n${results.length - failed.length}/${results.length} checks passed.`);

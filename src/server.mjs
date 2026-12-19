@@ -72,6 +72,11 @@ import {
   createRateCard, cancelRateCard, listRateCards, getRateCard, previewRateCards, previewRateCardsForJob,
   applyRateCardsToJob, RATE_MODES, RATE_SERVICES,
 } from './services/rate_cards.mjs';
+import {
+  createConsolidation, listConsolidations, getConsolidation, addHouseToConsolidation, removeHouseFromConsolidation,
+  updateHouse, createMasterJob, allocateCost, allocateMasterCosts, deleteAllocation, postAllocations, reverseAllocations,
+  closeConsolidation, cancelConsolidation, listLclHouseCandidates, consolidationProfitability, CONSOL_TYPES, CONSOL_ALLOC_BASES,
+} from './services/lcl_consolidation.mjs';
 import { dec, fmt, today } from './core/dec.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -452,6 +457,28 @@ POST('/api/rate-cards/preview', async (tx, b) => previewRateCards(tx, b));
 // Apply the matched rate cards to an existing job (adds the missing estimated lines; idempotent).
 POST('/api/shipments/:id/rate-cards', async (tx, b, q, user) => applyRateCardsToJob(tx, q.id, b, user));
 GET('/api/shipments/:id/rate-card-preview', async (tx, b, q) => previewRateCardsForJob(tx, q.id));
+
+// ---------------------------------------------------------------- LCL CONSOLIDATION (CO-LOAD)
+GET('/api/consolidations', async (tx, b, q) => ({
+  consolidations: await listConsolidations(tx, q),
+  container_types: CONSOL_TYPES,
+  alloc_bases: CONSOL_ALLOC_BASES,
+}));
+POST('/api/consolidations', async (tx, b, q, user) => createConsolidation(tx, b, user));
+GET('/api/consolidations/house-candidates', async (tx, b, q) => ({ candidates: await listLclHouseCandidates(tx, q) }));
+GET('/api/consolidations/:id', async (tx, b, q) => getConsolidation(tx, q.id));
+GET('/api/consolidations/:id/profitability', async (tx, b, q) => consolidationProfitability(tx, q.id));
+POST('/api/consolidations/:id/houses', async (tx, b, q, user) => addHouseToConsolidation(tx, q.id, b, user));
+POST('/api/consolidations/:id/houses/:shipment_id', async (tx, b, q, user) => updateHouse(tx, q.id, q.shipment_id, b, user));
+DELETE('/api/consolidations/:id/houses/:shipment_id', async (tx, b, q, user) => removeHouseFromConsolidation(tx, q.id, q.shipment_id, user));
+POST('/api/consolidations/:id/master-job', async (tx, b, q, user) => createMasterJob(tx, q.id, b, user));
+POST('/api/consolidations/:id/allocate', async (tx, b, q, user) => allocateCost(tx, q.id, b, user));
+POST('/api/consolidations/:id/allocate-from-master', async (tx, b, q, user) => allocateMasterCosts(tx, q.id, b, user));
+DELETE('/api/consolidations/:id/allocations/:alloc_id', async (tx, b, q) => deleteAllocation(tx, q.id, q.alloc_id));
+POST('/api/consolidations/:id/post', async (tx, b, q, user) => postAllocations(tx, q.id, b, user));
+POST('/api/consolidations/:id/reverse', async (tx, b, q, user) => reverseAllocations(tx, q.id, b, user));
+POST('/api/consolidations/:id/close', async (tx, b, q, user) => closeConsolidation(tx, q.id, b, user));
+POST('/api/consolidations/:id/cancel', async (tx, b, q, user) => cancelConsolidation(tx, q.id, b, user));
 GET('/api/bookings', async (tx, b, q) => ({
   bookings: await tx.q(
     `SELECT b.id, b.booking_no, b.booking_date, b.status, b.gross_weight, b.volume_cbm,

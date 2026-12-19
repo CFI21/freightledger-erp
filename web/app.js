@@ -13,7 +13,7 @@ const state = {
   view: 'dashboard', authenticated: false, me: null, office: '', currency: '', from: '', to: '',
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
-  authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], rateCards: [], operationsTab: 'bookings',
+  authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], rateCards: [], consolidations: [], operationsTab: 'bookings',
   cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrAcqRegister: null, cntrDropOff: null, cntrDropOffParams: {}, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, cntrDetWaivers: { pending: [], audit: [] }, cntrDamageApprovals: { pending: [], threshold_usd: '1000' }, containerTab: 'containers',
 };
 
@@ -35,6 +35,10 @@ async function request(url, opts = {}) {
 }
 const get = (url) => request(url);
 const post = (url, body) => request(url, { method: 'POST', body: JSON.stringify(body || {}) });
+// Like post(), but keeps the server's structured error details instead of flattening them into the message
+// (detail = { __apiError: true, error: { message, status, details } }); re-thrown so callers can toast the message.
+const postApi = (url, body) => request(url, { method: 'POST', body: JSON.stringify(body || {}) }).catch((e) => { throw { __apiError: true, api_error: e }; });
+const apiErrorText = (e) => { const a = e?.api_error || e; return `${a.message || e}${a.details ? ' ' + JSON.stringify(a.details).slice(0, 180) : ''}`; };
 const del = (url) => request(url, { method: 'DELETE' });
 
 let toastTimer;
@@ -54,6 +58,18 @@ function modal(title, content, actions = []) {
 const closeModal = () => $('#modal').classList.add('hidden');
 function resultModal(title, result) {
   modal(title, `<pre>${esc(JSON.stringify(result, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]);
+}
+/** Resolves once the #modal overlay is hidden (i.e. the operator dismissed the modal currently on screen). */
+function whenModalDismissed(timeoutMs = 60000) {
+  const root = $('#modal');
+  return new Promise((resolve) => {
+    if (root.classList.contains('hidden')) return resolve();
+    const finish = () => { clearInterval(timer); obs.disconnect(); resolve(); };
+    const obs = new MutationObserver(() => { if (root.classList.contains('hidden')) finish(); });
+    obs.observe(root, { attributes: true, attributeFilter: ['class'] });
+    const timer = setInterval(() => { if (root.classList.contains('hidden')) finish(); }, 100);
+    setTimeout(finish, timeoutMs);
+  });
 }
 /** Fetch a file download (CSV) and save it through the browser; shows a toast when the server refuses. */
 async function downloadFile(url) {
@@ -181,11 +197,15 @@ function formModal(title, fields, onSubmit, submitLabel = 'Submit') {
         // An onSubmit that already opened its own view (e.g. the printable owner statement) returns undefined: keep that view open.
         if (r === undefined) { if (onSubmit.length < 2) await refresh(); return; }
         closeModal(); await refresh(); resultModal(`${title} — result`, r);
+        formModal.onResult?.(await whenModalDismissed(), r);
       }
       catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
 }
+// Optional hook invoked after the "result" modal has been shown; the callback receives a Promise that resolves
+// once that modal has been dismissed (its Close button or backdrop), so callers can re-open their own view then.
+formModal.onResult = null;
 
 function projQuery() {
   const p = new URLSearchParams();
@@ -375,6 +395,7 @@ async function refresh() {
     get('/api/logistics/container-operations?limit=50').then((d) => state.containerOps = d.operations).catch(() => { state.containerOps = []; }),
     get('/api/logistics/trade-documents?limit=50').then((d) => state.tradeDocs = d.documents).catch(() => { state.tradeDocs = []; }),
     get('/api/rate-cards?limit=200').then((d) => state.rateCards = d.rate_cards).catch(() => { state.rateCards = []; }),
+    get('/api/consolidations?limit=200').then((d) => state.consolidations = d.consolidations || []).catch(() => { state.consolidations = []; }),
     get('/api/containers?limit=100').then((d) => state.cntrContainers = d.containers).catch(() => { state.cntrContainers = []; }),
     get('/api/containers/movements?limit=100').then((d) => state.cntrMovements = d.movements).catch(() => { state.cntrMovements = []; }),
     get('/api/containers/depots?limit=100').then((d) => state.cntrDepots = d.depots).catch(() => { state.cntrDepots = []; }),
@@ -1189,6 +1210,180 @@ async function jobRateCardPreview(mode, direction) {
   } catch (e) { box.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`; }
 }
 
+// ---------------------------------------------------------------- LCL CONSOLIDATION / CO-LOAD
+async function consolNewForm() {
+  formModal('New LCL consolidation', [
+    { id: 'title', label: 'Title (e.g. JEA-SIN week 20)' },
+    { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
+    { id: 'carrier_id', label: 'Carrier / co-loader', type: 'select', options: [['', '— none —'], ...agentOpts(), ...state.meta.partners.filter((p) => p.partner_type !== 'CUSTOMER' && !p.is_dual_role).map((p) => [p.id, `${p.code} — ${p.name}`])] },
+    { id: 'container_type', label: 'Container type', type: 'select', options: [['40HC', '40HC'], ['40GP', '40GP'], ['20GP', '20GP'], ['45HC', '45HC'], ['OTHER', 'OTHER']] },
+    { id: 'capacity_cbm', label: 'Capacity CBM (0 = unlimited)', type: 'number', value: 60 },
+    { id: 'max_weight_kg', label: 'Max weight kg (0 = unlimited)', type: 'number', value: 0 },
+    { id: 'vessel_flight', label: 'Vessel / flight' },
+    { id: 'voyage', label: 'Voyage' },
+    { id: 'mbl_no', label: 'Master BL (MBL)' },
+    { id: 'pol', label: 'Port of loading' },
+    { id: 'pod', label: 'Port of discharge' },
+    { id: 'etd', label: 'ETD', type: 'date' },
+    { id: 'eta', label: 'ETA', type: 'date' },
+    { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+    { id: 'fx_rate', label: 'FX rate (to USD)', type: 'number', value: 1 },
+    { id: 'notes', label: 'Notes', type: 'textarea' },
+  ], async (b) => {
+    if (b.carrier_id === '') b.carrier_id = null;
+    for (const k of ['etd', 'eta']) if (!b[k]) delete b[k];
+    const r = await post('/api/consolidations', b);
+    await refresh();
+    // the generic "result" modal follows; when the operator closes it (only then, never on refresh) land on the new consolidation
+    let visits = 0;
+    const root = $('#modal');
+    const obs = new MutationObserver(() => {
+      if (root.classList.contains('hidden')) {
+        visits += 1;
+        if (visits >= 2) { obs.disconnect(); consolDetailModal(r.id); }
+      }
+    });
+    obs.observe(root, { attributes: true, attributeFilter: ['class'] });
+    setTimeout(() => obs.disconnect(), 60000);
+    return r;
+  }, 'Create consolidation');
+}
+
+let consolViewToken = 0; // monotonic: only the newest detail/reload render may paint (older in-flight fetches are dropped)
+let consolDetailCtx = null; // { id, c } of the consolidation currently shown in the detail modal (used by the form callbacks)
+const consolReload = (id) => { refresh().catch(() => {}); consolDetailModal(id); };
+async function consolDetailModal(id) {
+  const token = ++consolViewToken;
+  try {
+    const c = await get(`/api/consolidations/${id}`);
+    if (token !== consolViewToken) return; // a newer open/reload superseded this render
+    consolDetailCtx = { id: c.id, c };
+    const isOpen = c.status === 'OPEN';
+    const caps = `${Number(c.capacity_cbm) > 0 ? c.capacity_cbm + ' CBM' : 'no CBM cap'}${Number(c.max_weight_kg) > 0 ? ' / ' + c.max_weight_kg + ' kg' : ''}`;
+    const util = c.totals.utilization_cbm_pct != null ? `${c.totals.utilization_cbm_pct}% used · ${c.totals.capacity_left_cbm} CBM left` : 'no capacity cap';
+    const houses = c.houses.map((h) => `<tr>
+        <td><b>${esc(h.job_no)}</b>${h.hbl_no ? ` <span class="pill">${esc(h.hbl_no)}</span>` : ''}<div style="font-size:10px;color:var(--muted)">${esc(h.customer_name || '')} · ${esc(h.shipment_status)}</div></td>
+        <td class="num">${esc(Number(h.volume_cbm).toFixed(2))}</td><td class="num">${esc(Number(h.gross_weight).toFixed(0))}</td><td class="num"><b>${esc(Number(h.wm).toFixed(2))}</b></td><td class="num">${esc(Number(h.share_pct).toFixed(2))}%</td>
+        <td>${esc(h.cargo_desc || '—')}</td>
+        <td class="actions">${isOpen ? `<button class="btn quiet cEditHouse" data-sid="${h.shipment_id}">Edit</button><button class="btn quiet cRemoveHouse" data-sid="${h.shipment_id}">Remove</button>` : '—'}</td></tr>`).join('');
+    const costs = c.costs.map((a) => `<tr>
+        <td><b>${esc(a.charge_code)}</b> <span class="pill ${esc(a.layer)}">${esc(a.layer)}</span><div style="font-size:10px;color:var(--muted)">${esc(a.description || '')}${a.vendor_name ? ` · ${esc(a.vendor_name)}` : ''}</div></td>
+        <td class="num">${esc(money(a.total_amount, a.currency))}</td><td>${esc(a.basis)}</td><td>${esc(a.source_ref ? (String(a.source_ref).startsWith('CONSOL_MASTER') ? 'master job' : 'manual') : '')}</td>
+        <td><span class="pill ${esc(a.status)}">${esc(a.status)}</span></td>
+        <td>${a.lines.map((l) => `${esc(l.job_no)} <span class="num">${esc(money(l.amount))}</span> <span style="color:var(--muted)">(${esc(Number(l.share_pct).toFixed(1))}%)</span>`).join('<br>')}</td>
+        <td class="actions">${isOpen && a.status === 'ALLOCATED' ? `<button class="btn quiet cDelAlloc" data-id="${a.id}">Delete</button>` : '—'}</td></tr>`).join('');
+    const masterRows = c.master ? c.master.charges.map((x) => `<tr><td><span class="pill ${esc(x.layer)}">${esc(x.layer)}</span></td><td><b>${esc(x.charge_code)}</b> ${esc(x.description || '')}</td><td><span class="pill ${esc(x.status)}">${esc(x.status)}</span></td><td class="num">${esc(money(x.amount, c.currency))}</td></tr>`).join('') : '';
+    $('#modal-card').classList.add('modal-wide');
+    modal(`${c.consol_no} — ${c.title || 'LCL consolidation'}`,
+      `<div class="grid cards" style="grid-template-columns:repeat(4,1fr);gap:8px;margin-bottom:10px">
+        <div class="card"><div class="metric-label">Status</div><div><span class="pill ${esc(c.status)}">${esc(c.status)}</span></div></div>
+        <div class="card"><div class="metric-label">Container</div><div><b>${esc(c.container_type)}</b> · ${esc(caps)}</div></div>
+        <div class="card"><div class="metric-label">Loaded</div><div><b>${esc(Number(c.totals.volume_cbm).toFixed(2))}</b> CBM · ${esc(Number(c.totals.gross_weight).toFixed(0))} kg · <b>${esc(Number(c.totals.wm).toFixed(2))}</b> W/M</div><div style="font-size:10px;color:var(--muted)">${esc(util)}</div></div>
+        <div class="card"><div class="metric-label">Cost allocated / posted</div><div><b>${esc(money(c.totals.allocated_cost, c.currency))}</b> / ${esc(money(c.totals.posted_cost, c.currency))}</div></div>
+      </div>
+      <p style="margin:0 0 8px;font-size:12px">${esc(c.carrier_name || 'no carrier')} · MBL <b>${esc(c.mbl_no || '—')}</b> · ${esc(c.vessel_flight || '')} ${esc(c.voyage || '')} · ${esc(c.pol || '?')} → ${esc(c.pod || '?')} · ETD ${esc(c.etd || '—')}${c.master_job_no ? ` · master job <b>${esc(c.master_job_no)}</b>` : ''}</p>
+      <div class="actions" style="flex-wrap:wrap;gap:6px;margin-bottom:10px">
+        ${isOpen ? `<button class="btn" id="cAddHouse">Add house job</button><button class="btn quiet" id="cMasterJob" ${c.master_job_no || !c.house_count ? 'disabled' : ''}>Create master job</button><button class="btn quiet" id="cAllocMaster" ${c.master_job_no ? '' : 'disabled'}>Allocate master COST lines</button><button class="btn quiet" id="cAllocManual" ${c.house_count ? '' : 'disabled'}>Manual allocation</button><button class="btn quiet" id="cPost">Post allocations</button><button class="btn quiet" id="cReverse">Reverse posted</button><button class="btn" id="cClose">Close &amp; accrue</button><button class="btn quiet" id="cCancel">Cancel consol</button>` : ''}
+      </div>
+      <h3 style="margin:8px 0 4px;font-size:12px">House jobs (${c.house_count}) — W/M share ${c.house_count ? c.houses.map((h) => Number(h.share_pct).toFixed(1) + '%').join(' / ') : '—'}</h3>
+      <div class="scroll"><table><thead><tr><th>Job / HBL</th><th class="num">CBM</th><th class="num">Kg</th><th class="num">W/M</th><th class="num">Share</th><th>Cargo</th><th></th></tr></thead><tbody>${houses || '<tr><td colspan="7">No house jobs yet — add OCEAN_LCL jobs</td></tr>'}</tbody></table></div>
+      ${c.master ? `<h3 style="margin:12px 0 4px;font-size:12px">Master job ${esc(c.master.job_no)} charges (carrier-side)</h3><div class="scroll"><table><thead><tr><th>Layer</th><th>Charge</th><th>Status</th><th class="num">Amount (${esc(c.currency)})</th></tr></thead><tbody>${masterRows || '<tr><td colspan="4">No live charges on the master job yet</td></tr>'}</tbody></table></div>` : ''}
+      <h3 style="margin:12px 0 4px;font-size:12px">Cost allocations (${c.costs.length})</h3>
+      <div class="scroll"><table><thead><tr><th>Charge</th><th class="num">Total</th><th>Basis</th><th>Source</th><th>Status</th><th>Split by house</th><th></th></tr></thead><tbody>${costs || '<tr><td colspan="7">No allocations — click “Allocate master COST lines” or “Manual allocation”</td></tr>'}</tbody></table></div>`,
+      [{ label: 'Close', class: 'quiet', run: () => { $('#modal-card').classList.remove('modal-wide'); closeModal(); } }]);
+    $('#modal-card').classList.add('modal-wide');
+    const fail = (e) => toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 160) : ''}`, 'error');
+    const on = (sel, fn) => { const el = $(sel); if (el) el.onclick = fn; };
+    on('#cAddHouse', async () => {
+      try {
+        const d = await get('/api/consolidations/house-candidates?limit=200');
+        const opts = (d.candidates || []).map((x) => [x.id, `${x.job_no} · ${x.customer_name || ''} · ${Number(x.volume_cbm || 0).toFixed(2)} CBM / ${Number(x.gross_weight || 0).toFixed(0)} kg`]);
+        if (!opts.length) { toast('No OCEAN_LCL jobs available — create an SEA LCL job first', 'error'); return; }
+        formModal('Add house job to ' + c.consol_no, [
+          { id: 'shipment_id', label: 'OCEAN_LCL job', type: 'select', options: opts },
+          { id: 'hbl_no', label: 'House BL (blank = job default)' },
+          { id: 'volume_cbm', label: 'CBM (blank = job default)', type: 'number' },
+          { id: 'gross_weight', label: 'Gross weight kg (blank = job default)', type: 'number' },
+          { id: 'packages', label: 'Packages (blank = job default)', type: 'number' },
+          { id: 'cargo_desc', label: 'Cargo description' },
+          { id: 'notes', label: 'Notes' },
+        ], async (b) => { const ctx = consolDetailCtx; const r = await post(`/api/consolidations/${ctx.id}/houses`, b); refresh().catch(() => {}); return r; }, 'Add house');
+        formModal.onResult = () => { const ctx = consolDetailCtx; consolDetailModal(ctx.id); };
+      } catch (e) { fail(e); }
+    });
+    $$('.cEditHouse').forEach((b) => b.onclick = () => {
+      const h = c.houses.find((x) => String(x.shipment_id) === b.dataset.sid);
+      formModal('Edit house ' + h.job_no, [
+        { id: 'volume_cbm', label: 'CBM', type: 'number', value: Number(h.volume_cbm) },
+        { id: 'gross_weight', label: 'Gross weight kg', type: 'number', value: Number(h.gross_weight) },
+        { id: 'packages', label: 'Packages', type: 'number', value: h.packages },
+        { id: 'hbl_no', label: 'House BL', value: h.hbl_no || '' },
+        { id: 'cargo_desc', label: 'Cargo description', value: h.cargo_desc || '' },
+        { id: 'notes', label: 'Notes', value: h.notes || '' },
+      ], async (body) => { const r = await post(`/api/consolidations/${id}/houses/${h.shipment_id}`, body); refresh().catch(() => {}); return r; }, 'Save house');
+      formModal.onResult = () => consolDetailModal(id);
+    });
+    $$('.cRemoveHouse').forEach((b) => b.onclick = async () => {
+      try { const r = await del(`/api/consolidations/${id}/houses/${b.dataset.sid}`); toast(`Removed ${r.removed} from ${r.consol_no}`); consolReload(id); } catch (e) { fail(e); }
+    });
+    $$('.cDelAlloc').forEach((b) => b.onclick = async () => {
+      try { await del(`/api/consolidations/${id}/allocations/${b.dataset.id}`); toast('Allocation deleted'); consolReload(id); } catch (e) { fail(e); }
+    });
+    on('#cMasterJob', async () => {
+      try { const r = await post(`/api/consolidations/${id}/master-job`, {}); toast(`Master job ${r.master_job_no} created`); consolReload(id); } catch (e) { fail(e); }
+    });
+    on('#cAllocMaster', async () => {
+      try {
+        const r = await post(`/api/consolidations/${id}/allocate-from-master`, { basis: 'W_M' });
+        toast(`${r.allocated.length} master cost line(s) allocated, ${r.skipped.length} skipped`); consolReload(id);
+      } catch (e) { fail(e); }
+    });
+    on('#cAllocManual', () => {
+      formModal('Manual cost allocation — ' + c.consol_no, [
+        { id: 'charge_code', label: 'Charge code', type: 'select', options: chargeOpts() },
+        { id: 'layer', label: 'Layer', type: 'select', options: [['COST', 'COST (cost to houses)'], ['SELL', 'SELL']] },
+        { id: 'description', label: 'Description' },
+        { id: 'total_amount', label: `Total amount (${c.currency})`, type: 'number' },
+        { id: 'basis', label: 'Allocation basis', type: 'select', options: [['W_M', 'W/M = max(CBM, tonnes)'], ['CBM', 'CBM'], ['KG', 'KG'], ['EQUAL', 'EQUAL per house']] },
+        { id: 'vendor_id', label: 'Vendor', type: 'select', options: [['', '— none —'], ...vendorOpts()] },
+        { id: 'dry_run', label: 'Dry run (preview only)', type: 'checkbox' },
+      ], async (b) => {
+        if (b.vendor_id === '') b.vendor_id = null;
+        const r = await post(`/api/consolidations/${id}/allocate`, b);
+        if (!r.dry_run) refresh().catch(() => {});
+        return r;
+      }, 'Allocate');
+      formModal.onResult = () => consolDetailModal(id);
+    });
+    on('#cPost', async () => {
+      try {
+        const r = await postApi(`/api/consolidations/${id}/post`, {}).catch((e) => { throw e.api_error; });
+        if (r.failed_count) { toast(`${r.posted_count} allocation(s) posted, ${r.failed_count} NOT posted — ${r.failed[0]?.error || ''}`.slice(0, 400), 'error'); }
+        else toast(`${r.posted_count} allocation(s) posted to house jobs`);
+        consolReload(id);
+      } catch (e) { fail(e); }
+    });
+    on('#cReverse', async () => {
+      try { const r = await postApi(`/api/consolidations/${id}/reverse`, {}).catch((e) => { throw e.api_error; }); toast(`${r.reversed.length} allocation(s) reversed`); consolReload(id); } catch (e) { fail(e); }
+    });
+    on('#cClose', async () => {
+      try {
+        const p = await post(`/api/consolidations/${id}/close`, {});
+        modal(`Close ${c.consol_no}?`, `<p>Closing stamps the MBL / vessel on <b>${p.would_close}</b> house job(s) and accrues their open estimated COST lines into the GL:</p><ul>${p.houses.map((j) => `<li>${esc(j)}</li>`).join('')}</ul><p style="font-size:11px;color:var(--muted)">${esc(p.note || '')}</p>`, [
+          { label: 'Cancel', class: 'quiet', run: closeModal },
+          { label: 'Confirm close', run: async () => {
+            try { const r = await postApi(`/api/consolidations/${id}/close`, { confirm: true }).catch((e) => { throw e.api_error; }); closeModal(); toast(`${r.consol_no} closed — ${r.accrued.filter((a) => a.voucher_no).length} accrual voucher(s)`); consolReload(id); }
+            catch (e) { closeModal(); fail(e); }
+          } },
+        ]);
+      } catch (e) { fail(e); }
+    });
+    on('#cCancel', async () => {
+      try { const r = await post(`/api/consolidations/${id}/cancel`, {}); toast(`${r.consol_no} cancelled — houses released`); consolReload(id); } catch (e) { fail(e); }
+    });
+  } catch (e) { toast(e.message, 'error'); }
+}
+
 // ---------------------------------------------------------------- TRADE DOCUMENTS
 const TRADE_DOCS = [
   ['CUSTOMS_DECLARATION', 'Customs declaration'], ['PACKING_LIST', 'Packing list'],
@@ -1273,7 +1468,7 @@ function tradeDocForm() {
 function renderOperations() {
   const tabs = [
     ['bookings', 'Create Job · Modes'], ['logistics', 'Logistics'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
-    ['ratecards', 'Rate cards'], ['adjustments', 'Vouchers & FX'], ['interoffice', 'Inter-Office'], ['agents', 'Sub-Agents'],
+    ['ratecards', 'Rate cards'], ['consolidations', 'LCL Consolidation'], ['adjustments', 'Vouchers & FX'], ['interoffice', 'Inter-Office'], ['agents', 'Sub-Agents'],
   ];
   const t = state.operationsTab;
   let body = '';
@@ -1320,6 +1515,14 @@ function renderOperations() {
     </div><div class="card" style="margin-top:14px"><h3>Rate card register</h3><div class="scroll"><table><thead><tr><th>Card</th><th>Layer</th><th>Mode / service</th><th>Dir</th><th>Partner</th><th>Lane</th><th>Type</th><th>Charge</th><th>Basis</th><th class="num">Rate</th><th class="num">Min</th><th>Valid</th><th>Status</th><th></th></tr></thead><tbody>
       ${state.rateCards.map((c) => `<tr><td><b>${esc(c.card_no)}</b><div style="font-size:10px;color:var(--muted)">${esc(c.title)}</div></td><td><span class="pill ${esc(c.layer)}">${esc(c.layer)}</span></td><td>${esc(c.mode)} · ${esc(c.service_type)}</td><td>${esc(c.direction)}</td><td>${esc(c.partner_name || 'any')}</td><td>${esc(c.pol || 'any')} → ${esc(c.pod || 'any')}</td><td>${esc(c.container_type || 'any')}</td><td><b>${esc(c.charge_code)}</b></td><td>${esc(c.pricing_basis)}${c.pricing_basis !== 'UNIT' ? ` × ${esc(Number(c.qty))}` : ''}</td><td class="num">${esc(money(c.unit_rate, c.currency))}</td><td class="num">${Number(c.min_charge) ? esc(money(c.min_charge, c.currency)) : '—'}</td><td>${esc(c.valid_from)} → ${esc(c.valid_to || 'open')}</td><td><span class="pill ${esc(c.status)}">${esc(c.status)}</span></td><td class="actions">${c.status === 'CANCELLED' ? '—' : `<button class="btn quiet cancelRateCard" data-id="${c.id}" data-card="${esc(c.card_no)}">Cancel</button>`}</td></tr>`).join('') || '<tr><td colspan="14">No rate cards yet — create one above</td></tr>'}
       </tbody></table></div></div>`;
+  } else if (t === 'consolidations') {
+    body = `<div class="grid ops">
+      ${opCard('opConsolNew', 'New consolidation', 'A master container (MBL, vessel, type, capacity) that groups OCEAN_LCL house jobs and splits the carry cost by W/M.', 'New consolidation')}
+      <div class="card op-card"><h3>How it works</h3><p>Add house jobs → create the master job → its carrier COST lines are allocated to the houses (W/M = max(CBM, tonnes); or CBM / KG / EQUAL) → post the shares as estimated CONSOL cost lines on each house → close accrues them into the GL. Close preview first; reversal is always possible while OPEN.</p></div>
+    </div>
+    <div class="card" style="margin-top:14px"><h3>Consolidation register</h3><div class="scroll"><table><thead><tr><th>Consol</th><th>Status</th><th>MBL / carrier</th><th>Container</th><th class="num">Houses</th><th class="num">CBM</th><th class="num">W/M</th><th class="num">Allocated cost</th><th></th></tr></thead><tbody>
+      ${state.consolidations.map((c) => `<tr><td><b>${esc(c.consol_no)}</b><div style="font-size:10px;color:var(--muted)">${esc(c.title || '')}</div></td><td><span class="pill ${esc(c.status)}">${esc(c.status)}</span></td><td>${esc(c.mbl_no || '—')}<div style="font-size:10px;color:var(--muted)">${esc(c.carrier_name || '')}${c.etd ? ` · ETD ${esc(String(c.etd).slice(0, 10))}` : ''}</div></td><td>${esc(c.container_type)}</td><td class="num">${esc(c.house_count)}</td><td class="num">${esc(Number(c.volume_cbm || 0).toFixed(2))}</td><td class="num">${esc(Number(c.wm || 0).toFixed(2))}</td><td class="num">${esc(money(c.allocated_cost, c.currency))}</td><td class="actions"><button class="btn quiet openConsol" data-id="${c.id}">Open</button></td></tr>`).join('') || '<tr><td colspan="9">No consolidations yet — create one above</td></tr>'}
+      </tbody></table></div></div>`;
   } else if (t === 'adjustments') {
     body = `<div class="grid ops">
       ${opCard('opJV', 'Journal voucher', 'Manual two-line journal with full GL validation and approval routing.', 'Create JV')}
@@ -1356,6 +1559,10 @@ function renderOperations() {
       try { const r = await post(`/api/rate-cards/${b.dataset.id}/cancel`, {}); toast(`Rate card ${r.card_no} cancelled`); await refresh(); resultModal(`Rate card ${r.card_no} cancelled`, r); }
       catch (e) { toast(e.message, 'error'); }
     });
+  }
+  if (t === 'consolidations') {
+    bind('opConsolNew', consolNewForm);
+    $$('.openConsol').forEach((b) => b.onclick = () => { refresh().catch(() => {}); consolDetailModal(Number(b.dataset.id)); });
   }
   if (t === 'logistics') {
     bind('opMilestone', () => formModal('Logistics milestone', [

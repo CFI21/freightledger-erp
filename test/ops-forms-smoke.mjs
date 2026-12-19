@@ -137,7 +137,7 @@ try {
   await page.keyboard.press('8');
   await page.locator('#view-operations').waitFor({ state: 'visible' });
   assert.match(await page.locator('#view-operations').innerText(), /Operations Forms/);
-  assert.equal(await page.locator('[data-optab]').count(), 9);
+  assert.equal(await page.locator('[data-optab]').count(), 10);
   log('Operations view opened via keyboard shortcut 8');
 
   const tabs = [
@@ -147,6 +147,7 @@ try {
     ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
     ['fleet', ['opFleet', 'opPayroll', 'opCreditNote']],
     ['ratecards', ['opRateCardNew']],
+    ['consolidations', ['opConsolNew']],
     ['adjustments', ['opJV', 'opFx', 'opLock']],
     ['interoffice', ['opIOCharge', 'opIOSettle']],
     ['agents', ['opSoa', 'opNet', 'opProfit']],
@@ -1498,6 +1499,124 @@ try {
   await openForm('opProfit');
   await fill({ shipment_id: sid, id: 11 });
   await submitForm('profit share');
+
+  // ---------------------------------------------------------------- LCL consolidation / co-load
+  // The UI books an SEA LCL house job through the Create job form (the seeded LCL jobs carry no measures); used as the consol house.
+  await page.locator('[data-optab="bookings"]').click();
+  await openForm('opCreateJob');
+  await page.locator('#jobMode').selectOption('SEA');
+  // est_sell_freight covers the house's own buy + the allocated master SELL OFR/THC shares (the DB margin guard rejects cost > sell on post)
+  await fill({ ...commonJob('IMPORT'), service_type: 'OCEAN_LCL', vessel_flight: 'HANSA LCL', voyage: 'V-LCL', mbl_no: `MBL-LCL-${stamp}`, hbl_no: `HBL-LCL-${stamp}`, pol: 'Shenzhen', pod: 'Jebel Ali', packages: 20, gross_weight: 800, volume_cbm: 14, cargo_desc: `LCL smoke house ${stamp}`, est_sell_freight: 2600, est_buy_freight: 500 });
+  const lclText = await submitForm('SEA IMPORT OCEAN_LCL house job');
+  const lclJobNo = (/\"job_no\"\s*:\s*\"(SI-\d{6}-\d+)\"/.exec(lclText) || [])[1];
+  assert.ok(lclJobNo, 'OCEAN_LCL house job has no generated job number');
+  log(`SEA LCL house job ${lclJobNo} booked through the UI (14 CBM / 800 kg)`);
+  await page.locator('[data-optab="consolidations"]').click();
+  await openForm('opConsolNew');
+  await fill({ title: `JEA-SIN smoke ${stamp}`, office_id: 1, carrier_id: 7, container_type: '40HC', capacity_cbm: 60, max_weight_kg: 0, vessel_flight: 'MV CONSOL', voyage: 'V-77', mbl_no: `MBL-CL-${stamp}`, pol: 'Jebel Ali', pod: 'Singapore', etd: '2026-03-12', eta: '2026-03-19', currency: 'USD', fx_rate: 1, notes: 'smoke' });
+  await clearToast();
+  await page.locator('#modal-card [data-act="1"]').click();
+  await page.waitForFunction(() => /New LCL consolidation — result/.test(document.querySelector('#modal-card h2')?.textContent || ''), null, { timeout: 20000 });
+  await delay(150);
+  // closing the "result" modal lands directly on the new consolidation's detail view
+  await page.locator('#modal-card [data-act="0"]').first().click();
+  await page.waitForFunction(() => /CL-\d{4}-\d{4}/.test(document.querySelector('#modal-card h2')?.textContent || '') && !!document.querySelector('#cAddHouse'), null, { timeout: 20000 });
+  assert.match(await page.locator('#modal-card h2').innerText(), /CL-\d{4}-\d{4}/);
+  log('consolidation created through the UI form and detail modal opened');
+  // add the SEA LCL house job booked through the UI above (measures left blank -> job defaults 14 CBM / 800 kg)
+  await page.locator('#cAddHouse').click();
+  await page.locator('#modal:not(.hidden) #f_shipment_id').waitFor({ state: 'visible' });
+  await page.waitForFunction((jobNo) => [...document.querySelectorAll('#f_shipment_id option')].some((o) => o.textContent.includes(jobNo)), lclJobNo, { timeout: 10000 });
+  const candidateNo = await page.locator('#f_shipment_id option').filter({ hasText: lclJobNo }).first().getAttribute('value');
+  assert.ok(candidateNo, `LCL house job ${lclJobNo} is not offered as a consolidation candidate`);
+  await fill({ shipment_id: candidateNo, hbl_no: `HBL-CL-${stamp}`, volume_cbm: '', gross_weight: '', packages: '', cargo_desc: 'LCL smoke cargo', notes: '' });
+  await clearToast();
+  await page.locator('#modal-card [data-act="1"]').click();
+  // the "Add house job — result" modal follows; once it is dismissed the detail modal re-opens on the refreshed consol
+  await page.waitForFunction((needle) => {
+    const h = document.querySelector('#modal-card h2')?.textContent || '';
+    const t = document.querySelector('#toast');
+    return h.includes(needle) || Boolean(t && t.classList.contains('error') && !t.classList.contains('hidden'));
+  }, 'Add house job to CL-', { timeout: 20000 });
+  const errToast = await page.locator('#toast.error:not(.hidden)').innerText().catch(() => '');
+  assert.equal(errToast, '', `add house rejected: ${errToast}`);
+  await delay(150);
+  await page.locator('#modal-card [data-act="0"]').first().click();
+  await page.waitForFunction(() => /CL-\d{4}-\d{4}/.test(document.querySelector('#modal-card h2')?.textContent || '') && !!document.querySelector('#cAddHouse'), null, { timeout: 10000 });
+  await delay(150);
+  await page.waitForFunction(() => /House jobs \(1\)/.test(document.querySelector('#modal-card')?.innerText || ''), null, { timeout: 15000 });
+  log('OCEAN_LCL house job added from the candidate picker with its job-default measures');
+  // edit a house (corrected CFS weighing) -> W/M recomputed
+  await page.locator('.cEditHouse').first().click();
+  await page.locator('#modal:not(.hidden) #f_volume_cbm').waitFor({ state: 'visible' });
+  await fill({ volume_cbm: 2, gross_weight: 2500 });
+  await clearToast();
+  await page.locator('#modal-card [data-act="1"]').click();
+  await page.waitForFunction(() => /Edit house SI-.* — result/.test(document.querySelector('#modal-card h2')?.textContent || ''), null, { timeout: 20000 });
+  await delay(150);
+  await page.locator('#modal-card [data-act="0"]').first().click();
+  await page.waitForFunction(() => /CL-\d{4}-\d{4}/.test(document.querySelector('#modal-card h2')?.textContent || '') && !!document.querySelector('#cAddHouse'), null, { timeout: 10000 });
+  await page.waitForFunction(() => /2\.50/.test(document.querySelector('#modal-card')?.innerText || ''), null, { timeout: 15000 });
+  log('house measures edited (2 CBM / 2500 kg -> 2.5 W/M)');
+  // create the master job
+  await page.locator('#cMasterJob').click();
+  await page.waitForFunction(() => /master job\s+SC-\d{4}-\d{4}/.test(document.querySelector('#modal-card')?.innerText || ''), null, { timeout: 20000 });
+  const masterNo = (await page.locator('#modal-card').innerText()).match(/SC-\d{4}-\d{4}/)[0];
+  log(`master job ${masterNo} created`);
+  // master job carrier costs via the API (same as the Job sheet charge form; SELL first: the margin guard needs the sell estimate to cover the carrier costs), then allocate from master in the UI
+  const masterList = await (await apiFetch('/api/consolidations')).json();
+  const created = masterList.consolidations.find((x) => x.title === `JEA-SIN smoke ${stamp}`);
+  assert.ok(created && created.master_shipment_id, 'consolidation with master job missing from the register');
+  for (const [layer, code, amount, desc] of [['SELL', 'OFR', 1100, 'consol sell internal'], ['COST', 'OFR', 900, 'Carrier OFR 40HC'], ['COST', 'THC', 150, 'THC origin 40HC']]) {
+    const r = await apiFetch(`/api/shipments/${created.master_shipment_id}/charges`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ charge_code: code, layer, amount, description: desc, vendor_id: 7 }) });
+    assert.equal(r.ok, true, `master charge ${layer} ${code}: ${r.status} ${await r.text()}`);
+  }
+  // reload the detail modal so the master charges appear, then allocate from master
+  await closeModal();
+  await page.locator('[data-optab="consolidations"]').click();
+  await page.waitForFunction(() => (document.querySelector('#view-operations')?.innerText || '').includes('CL-'), null, { timeout: 10000 });
+  await page.locator(`.openConsol[data-id="${created.id}"]`).click();
+  await page.locator('.cEditHouse').first().waitFor({ state: 'visible' });
+  await page.locator('#cAllocMaster').click();
+  // the detail modal reloads after the allocation — wait for the confirmation toast, then for the POSTED reload to settle
+  await page.waitForFunction(() => /master cost line\(s\) allocated/.test(document.querySelector('#toast')?.textContent || ''), null, { timeout: 20000 });
+  await page.waitForFunction(() => /ALLOCATED/.test(document.querySelector('#modal-card')?.innerText || ''), null, { timeout: 20000 });
+  await delay(400);
+  const allocText = await page.locator('#modal-card').innerText();
+  assert.match(allocText, /OFR/, 'OFR allocation missing');
+  assert.match(allocText, /THC/, 'THC allocation missing');
+  assert.match(allocText, /master job/, 'allocation source should be the master job');
+  log('master COST lines allocated to the houses by W/M');
+  // post the allocations to the house jobs (the modal reloads: wait for the confirmation toast, then for posting to finish)
+  await page.locator('#cPost').click();
+  await page.waitForFunction(() => /allocation\(s\) posted/.test(document.querySelector('#toast')?.textContent || '') || Boolean(document.querySelector('#toast.error:not(.hidden)')), null, { timeout: 20000 });
+  await delay(600);
+  await page.waitForFunction(() => /\bPOSTED\b/.test(document.querySelector('#modal-card')?.innerText || ''), null, { timeout: 20000 });
+  await delay(200);
+  await closeModal();
+  const afterPost = await (await apiFetch(`/api/consolidations/${created.id}`)).json();
+  assert.equal(afterPost.status, 'OPEN');
+  assert.equal(afterPost.costs.filter((x) => x.status === 'POSTED').length, 2, 'both allocations must be POSTED');
+  for (const h of afterPost.houses) {
+    const job = await (await apiFetch(`/api/shipments/${h.job_no}`)).json();
+    const consolLines = (job.charges || []).filter((x) => x.source_type === 'CONSOL');
+    assert.equal(consolLines.length, 2, `house ${h.job_no}: expected OFR + THC CONSOL cost lines on the job`);
+    assert.ok(consolLines.every((x) => x.layer === 'COST'), 'consolidation shares must be COST lines on the house');
+  }
+  // posted: house edits/removals blocked in the UI state (buttons hidden) -> reverse in UI, lines cancelled
+  await page.locator(`.openConsol[data-id="${created.id}"]`).click();
+  await page.locator('#cReverse').waitFor({ state: 'visible' });
+  await page.locator('#cReverse').click();
+  await page.waitForFunction(() => /REVERSED/.test(document.querySelector('#modal-card')?.innerText || ''), null, { timeout: 20000 });
+  log('allocations posted to house jobs as CONSOL cost lines and reversed from the UI');
+  await closeModal();
+  await page.locator('[data-optab="consolidations"]').click();
+  await page.waitForFunction(() => (document.querySelector('#view-operations')?.innerText || '').includes('CL-'), null, { timeout: 10000 });
+  await page.locator('#view-operations').screenshot({ path: path.join(ROOT, 'preview/lcl-consolidations.png') });
+  await page.locator(`.openConsol[data-id="${created.id}"]`).click();
+  await page.locator('#cAllocMaster').waitFor({ state: 'visible' });
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/lcl-consolidation-detail.png') });
+  await closeModal();
 
   assert.deepEqual(errors, [], `browser errors: ${errors.join(' | ')}`);
 

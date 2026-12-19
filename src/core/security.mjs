@@ -225,6 +225,7 @@ export function permissionFor(method, path) {
   // Admin-only surfaces are restricted for reads too (the user directory, login audit log).
   if (/^\/api\/auth\/(users|login-log)(\/|$)/.test(p)) return 'users.manage';
   if (m === 'GET' || m === 'HEAD' || m === 'OPTIONS') return 'read';
+  if (/^\/api\/consolidations\/[^/]+\/(post|reverse|close|cancel)$/.test(p)) return 'gl.write';
   if (/^\/(api\/)?(auth\/)?sessions\/\d+\/(revoke|delete)$/.test(p)) return 'session.revoke';
   if (p === '/api/auth/change-password') return 'self';
   if (p === '/api/auth/users' || p.startsWith('/api/auth/users/')) return 'users.manage';

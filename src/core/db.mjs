@@ -1,6 +1,6 @@
 // Transaction manager + thin query wrapper over PGlite (PostgreSQL)
 export class Tx {
-  constructor(db) { this.db = db; this.depth = 0; }
+  constructor(db) { this.db = db; this.depth = 0; this.spSeq = 0; }
   async q(sql, params = []) {
     const r = await this.db.query(sql, params);
     return r.rows;
@@ -16,6 +16,20 @@ export class Tx {
   }
   async run(sql, params = []) {
     return this.db.query(sql, params);
+  }
+  /** Run fn inside a savepoint: all-or-nothing on its own; a failure rolls back just this block and rethrows. */
+  async atomic(fn) {
+    this.spSeq = (this.spSeq || 0) + 1;
+    const name = `sp_${this.spSeq}`;
+    await this.db.query(`SAVEPOINT ${name}`);
+    try {
+      const r = await fn();
+      await this.db.query(`RELEASE SAVEPOINT ${name}`);
+      return r;
+    } catch (e) {
+      try { await this.db.query(`ROLLBACK TO SAVEPOINT ${name}`); await this.db.query(`RELEASE SAVEPOINT ${name}`); } catch { /* ignore */ }
+      throw e;
+    }
   }
 }
 
