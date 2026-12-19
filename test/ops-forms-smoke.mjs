@@ -1186,6 +1186,101 @@ try {
   await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-damage-approval.png') });
   log('damage repair approval: 1500 USD repair starts PENDING (no post button, queue card + anomaly), self-approval 403, manager approves -> posts SETTLED');
 
+  // ---------------------------------------------------------------- Phase 4.5: multi-container job list (job sheet)
+  // Create a SEA job through the form with a multi-line container list (number + type per line)…
+  // 4 letters + 7 digits, unique within the run: the first 6 digits of the stamp + a fixed last digit.
+  const mjBase = String(stamp).padStart(7, '0').slice(0, 6);
+  const mjNo = `MCJU${mjBase}0`;
+  const mjNo2 = `MCJU${mjBase}1`;
+  const mjNo3 = `MCJU${mjBase}2`;
+  await page.keyboard.press('8');
+  await page.locator('#view-operations').waitFor({ state: 'visible' });
+  await page.locator('[data-optab="bookings"]').click();
+  await openForm('opCreateJob');
+  await page.locator('#jobMode').selectOption('SEA');
+  await fill({
+    direction: 'EXPORT', customer_id: 1, office_id: 1, shipper: `MCJ Shipper ${stamp}`, consignee: `MCJ Consignee ${stamp}`,
+    notify_party: '', carrier_id: '', service_type: 'OCEAN_FCL', vessel_flight: 'MSC MCJ', voyage: 'V-777', mbl_no: `MBL-MCJ-${stamp}`, hbl_no: `HBL-MCJ-${stamp}`,
+    container_no: `${mjNo} 40HC | SL-MCJ | first seal\n${mjNo2} 40HC\n${mjNo3} 20GP`,
+    container_type: '40HC', packages: 30, gross_weight: 9000, volume_cbm: 55, pol: 'Jebel Ali', pod: 'Rotterdam',
+    cargo_desc: `Multi-container cargo ${stamp}`, incoterm: 'FOB', currency: 'USD', fx_rate: 1, est_sell_freight: 6000, est_buy_freight: 3000,
+    est_sell_local: 100, est_buy_local: 40, booking_date: '2026-02-10', override: true, notes: `MCJ ${stamp}`,
+  });
+  const mjResult = await submitForm('multi-container job');
+  assert.match(mjResult, /"job_no"\s*:\s*"SE-[0-9]{6}-\d{4}"/, 'multi-container job number missing');
+  assert.match(mjResult, /"container_list"\s*:\s*\[/, 'container_list missing from booking result');
+  for (const no of [mjNo, mjNo2, mjNo3]) assert.ok(mjResult.includes(no), `created job result does not mention ${no}`);
+  const mjJobs = await (await apiFetch(`/api/shipments?limit=5`)).json();
+  const mjJob = mjJobs.shipments.find((s) => String(s.job_no).startsWith('SE-') && s.container_no && s.container_no.includes(mjNo));
+  assert.ok(mjJob, 'multi-container job not found in shipment list');
+  const mjList = await (await apiFetch(`/api/shipments/${mjJob.id}/containers`)).json();
+  assert.equal(mjList.count, 3, `job ${mjJob.job_no} should list 3 containers, got ${mjList.count}`);
+  assert.deepEqual(mjList.containers.map((c) => c.container_no), [mjNo, mjNo2, mjNo3]);
+  assert.deepEqual(mjList.containers.map((c) => c.container_type), ['40HC', '40HC', '20GP']);
+  assert.equal(mjList.containers[0].seal_no, 'SL-MCJ');
+  assert.equal(mjJob.container_no, [mjNo, mjNo2, mjNo3].join(', '));
+  log(`multi-container job ${mjJob.job_no}: 3 containers registered from one booking line list, summary synced`);
+
+  // …then open the job on the shipment sheet → Containers tab shows the list editor.
+  await page.keyboard.press('2');
+  await page.locator('#view-shipments').waitFor({ state: 'visible' });
+  await page.locator(`.ship-row[data-job="${mjJob.job_no}"]`).click();
+  await page.locator('#shipment-detail .tabs [data-tab="containers"]').waitFor({ state: 'visible' });
+  await page.locator('#shipment-detail .tabs [data-tab="containers"]').click();
+  await page.locator('#jobContainerListInput').waitFor({ state: 'visible' });
+  const inputBefore = await page.locator('#jobContainerListInput').inputValue();
+  assert.match(inputBefore, new RegExp(`${mjNo} 40HC \\| SL-MCJ`));
+  assert.match(inputBefore, new RegExp(`${mjNo2} 40HC`));
+  assert.match(inputBefore, new RegExp(`${mjNo3} 20GP`));
+  assert.equal(await page.locator('.jobCntrDetach').count(), 3, 'detach button per container expected');
+  // edit the list: keep #1, drop #2, add a new #4 with a seal and a remark
+  const mjNo4 = `MCJU${mjBase}3`;
+  await page.locator('#jobContainerListInput').fill(`${mjNo} 40HC | SL-MCJ | first seal\n${mjNo4} 45HC | SL-MCJ-D | added later`);
+  await page.locator('#btnSaveContainerList').click();
+  // The save re-renders the sheet: wait for the success toast, then for the editor to be re-drawn from the API (no pending message).
+  await page.waitForFunction(() => { const t = document.querySelector('#toast')?.textContent || ''; const m = document.querySelector('#jobContainerListMsg')?.textContent || ''; return /Container list saved/.test(t) || /Save failed/.test(m) || document.querySelector('#toast.error:not(.hidden)'); }, null, { timeout: 15000 });
+  assert.equal((await page.locator('#toast.error:not(.hidden)').count()), 0, `container list save failed: ${await page.locator('#jobContainerListMsg').innerText().catch(() => '')} ${await page.locator('#toast').innerText().catch(() => '')}`);
+  // The editor is re-drawn from the API after refresh() + loadShipment(): wait until it shows the new line rendered by the server
+  // ("NUMBER TYPE | SEAL | NOTE") and the table has 2 rows.
+  await page.waitForFunction((no) => (document.querySelector('#jobContainerListInput')?.value || '').includes(no) && /45HC \| SL-MCJ-D \| added later/.test(document.querySelector('#jobContainerListInput')?.value || '') && document.querySelectorAll('.jobCntrDetach').length === 2, mjNo4, { timeout: 15000 });
+  const inputAfter = await page.locator('#jobContainerListInput').inputValue();
+  assert.ok(!inputAfter.includes(mjNo2), 'removed container still in the list editor');
+  assert.match(inputAfter, new RegExp(`${mjNo4} 45HC \\| SL-MCJ-D \\| added later`));
+  assert.equal(await page.locator('.jobCntrDetach').count(), 2, 'expected 2 containers after editing the list');
+  const mjAfter = await (await apiFetch(`/api/shipments/${mjJob.id}/containers`)).json();
+  assert.deepEqual(mjAfter.containers.map((c) => c.container_no), [mjNo, mjNo4]);
+  assert.deepEqual(mjAfter.containers.map((c) => c.container_type), ['40HC', '45HC']);
+  assert.equal(mjAfter.containers[1].notes, 'added later');
+  const mjSummary = await (await apiFetch(`/api/shipments/${mjJob.id}`)).json();
+  assert.equal(mjSummary.shipment.container_no, [mjNo, mjNo4].join(', '), 'job container summary not re-synced after list edit');
+  // the detached container stays in the master, no longer on the job
+  const mjMaster = await (await apiFetch(`/api/containers?limit=300`)).json();
+  const detachedC = mjMaster.containers.find((c) => c.container_no === mjNo2);
+  assert.ok(detachedC, 'detached container disappeared from the container master');
+  assert.equal(detachedC.shipment_id, null);
+  const addedC = mjMaster.containers.find((c) => c.container_no === mjNo4);
+  assert.equal(addedC.container_type, '45HC'); assert.equal(addedC.seal_no, 'SL-MCJ-D');
+  // detach through the UI button
+  await page.locator(`.jobCntrDetach[data-no="${mjNo4}"]`).click();
+  await page.waitForFunction((no) => /detached from/.test(document.querySelector('#toast')?.textContent || '') && !(document.querySelector('#jobContainerListInput')?.value || '').includes(no) && document.querySelectorAll('.jobCntrDetach').length === 1, mjNo4, { timeout: 15000 });
+  await delay(150);
+  assert.equal(await page.locator('.jobCntrDetach').count(), 1);
+  const mjFinal = await (await apiFetch(`/api/shipments/${mjJob.id}/containers`)).json();
+  assert.deepEqual(mjFinal.containers.map((c) => c.container_no), [mjNo]);
+  assert.equal(mjFinal.text, `${mjNo} 40HC | SL-MCJ | first seal`);
+  await page.locator('#shipment-detail').screenshot({ path: path.join(ROOT, 'preview/job-containers.png') });
+  // invalid token is rejected without touching the list
+  await page.locator('#jobContainerListInput').fill(`${mjNo} 40HC\nBADTOKEN`);
+  await page.locator('#btnSaveContainerList').click();
+  await page.waitForFunction(() => /Save failed|not a valid ISO container/i.test(document.querySelector('#jobContainerListMsg')?.textContent || ''), null, { timeout: 10000 });
+  assert.match(await page.locator('#jobContainerListMsg').innerText(), /not a valid ISO container/i);
+  const mjStill = await (await apiFetch(`/api/shipments/${mjJob.id}/containers`)).json();
+  assert.equal(mjStill.count, 1, 'invalid list edit must not change the job containers');
+  log('job sheet container list: list editor renders, save adds/detaches + re-syncs summary, detach button, invalid token rejected');
+  // The next block expects the Containers view (keyboard 9) to be open.
+  await page.keyboard.press('9');
+  await page.locator('#view-containers').waitFor({ state: 'visible' });
+
   // ---------------------------------------------------------------- AI copilot NVOCC skills
   const skill = async (text) => {
     const r = await apiFetch(`/api/ai/draft`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });

@@ -66,6 +66,71 @@ export function parseContainerNumbers(...sources) {
 }
 
 /**
+ * Parse a first-class job container list. Accepts:
+ *   - an array of numbers / objects ({ container_no, container_type, seal_no, notes, ... })  (API / JSON)
+ *   - a newline / comma separated textarea: "MSCU1234567 40HC | SEAL123 | remark" per line
+ * Returns [{ container_no, container_type?, seal_no?, notes? }] in input order, de-duplicated by number.
+ * Throws 422 with the offending token so typos never silently disappear.
+ */
+export function normalizeContainerList(input) {
+  const rows = [];
+  const seen = new Set();
+  const push = (raw) => {
+    if (raw == null) return;
+    if (typeof raw === 'object') {
+      const no = String(raw.container_no || raw.no || '').trim().toUpperCase();
+      if (!no) return;
+      if (!/^[A-Z]{2,5}\d{4,8}$/.test(no)) fail(422, `container no "${no}" is not a valid ISO container number (e.g. MSCU1234567)`);
+      if (seen.has(no)) return;
+      seen.add(no);
+      rows.push({ container_no: no, container_type: upperOr(raw.container_type, null), seal_no: nullIf(raw.seal_no), notes: nullIf(raw.notes) });
+      return;
+    }
+    const text = String(raw).trim();
+    if (!text) return;
+    // Structured line: "NUMBER [TYPE] | SEAL | NOTE" — the first whitespace token is the container number.
+    const parts = text.split('|')[0].trim().toUpperCase().split(/[\s,;\/]+/).filter(Boolean);
+    // Only a bare type token after the first number ("MSCU1234567 40HC", "MSCU1234567 40HC | SEAL") marks a structured line;
+    // anything else is treated as a list of numbers so "A, B, C" or "A 40HC, B 40HC" never loses entries.
+    const structured = text.includes('|') || (parts.length === 2 && CONTAINER_TYPES.includes(parts[1]));
+    if (structured) {
+      if (!parts.length) return;
+      const no = parts[0];
+      if (!/^[A-Z]{2,5}\d{4,8}$/.test(no)) fail(422, `container no "${no}" is not a valid ISO container number (e.g. MSCU1234567). Use one container per line: NUMBER [TYPE] | [SEAL] | [NOTE]`);
+      if (seen.has(no)) return;
+      const type = parts[1] ? upperOr(parts[1], null) : null;
+      if (type && !CONTAINER_TYPES.includes(type)) fail(422, `container type "${type}" for ${no} must be one of ${CONTAINER_TYPES.join(', ')}`);
+      const rest = text.includes('|') ? text.split('|').slice(1).map((s) => s.trim()) : [];
+      seen.add(no);
+      rows.push({ container_no: no, container_type: type, seal_no: rest[0] || null, notes: rest.slice(1).join(' | ') || null });
+      return;
+    }
+    // Comma / semicolon / whitespace separated numbers (booking box).
+    for (const part of parts) {
+      if (!/^[A-Z]{2,5}\d{4,8}$/.test(part)) fail(422, `container no "${part}" is not a valid ISO container number (e.g. MSCU1234567)`);
+      if (seen.has(part)) continue;
+      seen.add(part);
+      rows.push({ container_no: part, container_type: null, seal_no: null, notes: null });
+    }
+  };
+  if (Array.isArray(input)) input.forEach(push);
+  else if (input != null && typeof input === 'object') [input].forEach(push);
+  else String(input ?? '').split(/\r?\n/).forEach(push);
+  return rows;
+}
+
+/** The job's container list as text, one per line: "NUMBER TYPE | SEAL | NOTE" (the auto-note is not echoed). */
+export function containerListText(containers = []) {
+  return (containers || []).map((c) => {
+    const row = [c.container_no, c.container_type || ''].join(' ').trim();
+    const autoNote = /^Registered from booking /.test(c.notes || '') ? null : c.notes;
+    // Always emit the seal slot (even when empty) when a note follows, so "NUMBER TYPE | SEAL | NOTE" round-trips.
+    const seal = c.seal_no ? ` | ${c.seal_no}` : (autoNote ? ' |' : '');
+    return row + seal + (autoNote ? ` | ${autoNote}` : '');
+  }).join('\n');
+}
+
+/**
  * Register (or attach) a container to a Job ID from the booking flow.
  * Creates the container master, ensures the lessor is in the owner register, records
  * the initial owner / agent partner history and logs the gate-out movement that puts
@@ -91,9 +156,10 @@ export async function attachContainerToJob(tx, p, user) {
           SET shipment_id=$2, current_office_id=COALESCE($3, current_office_id),
               current_depot_id=COALESCE($4, current_depot_id), current_agent_id=COALESCE($5, current_agent_id),
               owner_partner_id=COALESCE($6, owner_partner_id), free_until=COALESCE($7::date, free_until),
-              container_type=COALESCE($8, container_type), updated_at=now()
+              container_type=COALESCE($8, container_type), seal_no=COALESCE($9, seal_no),
+              notes=COALESCE($10, notes), updated_at=now()
         WHERE id=$1 RETURNING *`,
-      [existing.id, shipment.id, officeId, depot?.id || null, agent?.id || null, ownerPartner?.id || null, nullIf(p.free_until), nullIf(p.container_type)]
+      [existing.id, shipment.id, officeId, depot?.id || null, agent?.id || null, ownerPartner?.id || null, nullIf(p.free_until), nullIf(p.container_type), nullIf(p.seal_no), nullIf(p.notes)]
     );
     await recordPartnerChange(tx, { containerId: existing.id, role: 'OWNER', fromPartnerId: existing.owner_partner_id, toPartnerId: updated.owner_partner_id, notes: `Linked to job ${shipment.job_no}` });
     await recordPartnerChange(tx, { containerId: existing.id, role: 'AGENT', fromPartnerId: existing.current_agent_id, toPartnerId: updated.current_agent_id, notes: `Linked to job ${shipment.job_no}` });
@@ -102,13 +168,13 @@ export async function attachContainerToJob(tx, p, user) {
   const created = await tx.one(
     `INSERT INTO cntr_containers(
        container_no, container_type, owner_type, owner_partner_id, status, current_office_id,
-       current_depot_id, current_agent_id, shipment_id, last_location, free_until, notes, created_by
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+       current_depot_id, current_agent_id, shipment_id, last_location, seal_no, free_until, notes, created_by
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
     [
       no, upperOr(p.container_type, '40GP'), upperOr(p.owner_type, ownerPartner ? 'LEASED' : 'OWNED'),
       ownerPartner?.id || null, upperOr(p.container_status, depot ? 'AT_DEPOT' : 'GATED_OUT'), officeId,
       depot?.id || null, agent?.id || null, shipment.id, depot?.name || shipment.origin || null,
-      nullIf(p.free_until), nullIf(p.notes) || `Registered from booking ${shipment.job_no}`, user?.id || null,
+      nullIf(p.seal_no), nullIf(p.free_until), nullIf(p.notes) || `Registered from booking ${shipment.job_no}`, user?.id || null,
     ]
   );
   await recordPartnerChange(tx, { containerId: created.id, role: 'OWNER', fromPartnerId: null, toPartnerId: ownerPartner?.id, notes: `Registered from booking ${shipment.job_no}` });
@@ -128,6 +194,105 @@ export async function attachContainerToJob(tx, p, user) {
     movement = move.movement;
   }
   return { container, created: true, movement };
+}
+
+/** Refresh shipments.container_no / container_type from the container master (first class-job list is the source of truth). */
+export async function syncJobContainerSummary(tx, shipmentId) {
+  const rows = await tx.q(`SELECT container_no, container_type FROM cntr_containers WHERE shipment_id=$1 ORDER BY id`, [shipmentId]);
+  const list = rows.map((r) => r.container_no).join(', ') || null;
+  const type = rows[0]?.container_type || null;
+  const s = rows.length
+    ? await tx.one(`UPDATE shipments SET container_no=$2, container_type=COALESCE($3, container_type), updated_at=now() WHERE id=$1 RETURNING id, job_no, container_no, container_type`, [shipmentId, list, type])
+    : await tx.one(`UPDATE shipments SET container_no=NULL, updated_at=now() WHERE id=$1 RETURNING id, job_no, container_no, container_type`, [shipmentId]);
+  return { count: rows.length, container_no: s?.container_no || null, container_type: s?.container_type || null };
+}
+
+/** All containers on one Job ID (first-class list), with owner / agent codes and depot. */
+export async function listJobContainers(tx, shipmentIdOrJob) {
+  const s = await getShipment(tx, shipmentIdOrJob);
+  if (!s) fail(404, 'shipment not found');
+  return tx.q(
+    `SELECT c.*, o.code office_code, d.code depot_code, d.name depot_name, a.code agent_code, a.name agent_name,
+            ow.code owner_code, ow.name owner_name, s.job_no
+       FROM cntr_containers c
+       LEFT JOIN offices o ON o.id=c.current_office_id
+       LEFT JOIN cntr_depots d ON d.id=c.current_depot_id
+       LEFT JOIN partners a ON a.id=c.current_agent_id
+       LEFT JOIN partners ow ON ow.id=c.owner_partner_id
+       LEFT JOIN shipments s ON s.id=c.shipment_id
+      WHERE c.shipment_id=$1 ORDER BY c.id`, [s.id]
+  );
+}
+
+/**
+ * Set the whole container list of a Job ID in one call (first-class multi-container job list).
+ *   - listed containers are attached (new ones auto-registered in the master, owner register,
+ *     partner history and gate-out movement; existing ones linked to this job)
+ *   - containers previously on the job but missing from the list are detached (shipment_id = NULL)
+ *   - the job's container_no summary is re-synced to the list ("MSCU..., TCLU...")
+ * Pass p.container_no = "" to clear the list. Other job fields (mbl, vessel, ...) are left untouched.
+ * Returns { job_no, containers, added, removed, count, container_no, text }.
+ */
+export async function setJobContainers(tx, p, user) {
+  const s = await getShipment(tx, p.shipment_id || p.job_no);
+  const input = p.containers !== undefined ? p.containers : p.container_no;
+  const wanted = normalizeContainerList(input);
+  const carrierRow = await tx.one(
+    `SELECT carrier_id FROM bookings WHERE shipment_id=$1 AND carrier_id IS NOT NULL ORDER BY id DESC LIMIT 1`, [s.id]
+  ) || await tx.one(`SELECT carrier_id FROM shipment_booking_details WHERE shipment_id=$1 AND carrier_id IS NOT NULL LIMIT 1`, [s.id]);
+  const existing = await tx.q(`SELECT id, container_no FROM cntr_containers WHERE shipment_id=$1`, [s.id]);
+  const existingNos = new Set(existing.map((r) => r.container_no));
+  const added = [];
+  const removed = [];
+  for (const r of wanted) {
+    const wasOnJob = existingNos.has(r.container_no);
+    const res = await attachContainerToJob(tx, {
+      container_no: r.container_no,
+      container_type: r.container_type || null,
+      seal_no: r.seal_no || null,
+      notes: r.notes || null,
+      shipment_id: s.id,
+      office_id: p.office_id || s.office_id,
+      owner_partner_id: p.owner_partner_id || carrierRow?.carrier_id || null,
+      current_agent_id: p.current_agent_id || null,
+      free_until: p.free_until || null,
+    }, user);
+    if (!wasOnJob) added.push(res.container.container_no);
+  }
+  for (const row of existing) {
+    if (wanted.some((r) => r.container_no === row.container_no)) continue;
+    await tx.run(`UPDATE cntr_containers SET shipment_id=NULL, updated_at=now() WHERE id=$1`, [row.id]);
+    removed.push(row.container_no);
+  }
+  const summary = await syncJobContainerSummary(tx, s.id);
+  const containers = await listJobContainers(tx, s.id);
+  return {
+    shipment_id: s.id,
+    job_no: s.job_no,
+    count: containers.length,
+    container_no: summary.container_no,
+    container_type: summary.container_type,
+    added,
+    removed,
+    containers,
+    text: containerListText(containers),
+  };
+}
+
+/** Remove one container from a Job ID (detach only — the container stays in the master). */
+export async function detachContainerFromJob(tx, p, user) {
+  const s = await getShipment(tx, p.shipment_id || p.job_no);
+  const no = String(p.container_no || '').trim().toUpperCase();
+  if (!no) fail(422, 'container_no is required');
+  const row = await tx.one(`SELECT id, shipment_id, container_no FROM cntr_containers WHERE container_no=$1`, [no]);
+  if (!row) fail(404, `container ${no} not found`);
+  if (Number(row.shipment_id) !== Number(s.id)) fail(409, `container ${no} is not on job ${s.job_no}`);
+  const open = await tx.one(`SELECT COUNT(*)::int n FROM cntr_det_applications WHERE container_id=$1 AND waiver_status IN ('REQUESTED')`, [row.id]);
+  if (Number(open?.n || 0) > 0) fail(409, `container ${no} has a DEM/DET waiver awaiting approval and cannot be detached from ${s.job_no}`);
+  await tx.run(`UPDATE cntr_containers SET shipment_id=NULL, updated_at=now() WHERE id=$1`, [row.id]);
+  const summary = await syncJobContainerSummary(tx, s.id);
+  const containers = await listJobContainers(tx, s.id);
+  return { shipment_id: s.id, job_no: s.job_no, detached: no, count: containers.length, container_no: summary.container_no, container_no_list: containers.map((c) => c.container_no), containers, text: containerListText(containers) };
 }
 
 /**
@@ -209,8 +374,9 @@ export async function listContainers(tx, q = {}) {
       WHERE ($1::int IS NULL OR c.current_office_id=$1)
         AND ($2::text IS NULL OR c.status=$2)
         AND ($4::text IS NULL OR s.job_no=$4)
+        AND ($5::int IS NULL OR c.shipment_id=$5)
       ORDER BY c.id DESC LIMIT $3`,
-    [intOrNull(q.office_id), nullIf(q.status), Number(q.limit) || 100, nullIf(q.job_no)]
+    [intOrNull(q.office_id), nullIf(q.status), Number(q.limit) || 100, nullIf(q.job_no), intOrNull(q.shipment_id)]
   );
 }
 

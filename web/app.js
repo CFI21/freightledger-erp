@@ -35,6 +35,7 @@ async function request(url, opts = {}) {
 }
 const get = (url) => request(url);
 const post = (url, body) => request(url, { method: 'POST', body: JSON.stringify(body || {}) });
+const del = (url) => request(url, { method: 'DELETE' });
 
 let toastTimer;
 function toast(msg, kind = '') {
@@ -150,7 +151,7 @@ function formFieldsHtml(fields) {
     const id = `f_${f.id}`;
     if (f.type === 'checkbox') return `<label class="checkline"><input id="${id}" type="checkbox" ${f.value ? 'checked' : ''}> ${esc(f.label)}</label>`;
     if (f.type === 'select') return `<label class="field">${esc(f.label)}<select id="${id}">${(f.options || []).map(([v, l]) => `<option value="${esc(v)}" ${String(f.value ?? '') === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
-    if (f.type === 'textarea') return `<label class="field" style="flex:1;min-width:260px">${esc(f.label)}<textarea id="${id}" rows="3">${esc(f.value || '')}</textarea></label>`;
+    if (f.type === 'textarea') return `<label class="field" style="flex:1;min-width:260px">${esc(f.label)}<textarea id="${id}" rows="3" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}>${esc(f.value || '')}</textarea></label>`;
     return `<label class="field">${esc(f.label)}<input id="${id}" type="${f.type || 'text'}" step="${f.step || 'any'}" value="${esc(f.value ?? '')}" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}></label>`;
   }).join('')}</div>`;
 }
@@ -551,9 +552,38 @@ async function loadShipment(idOrJob) {
       </tbody></table></div>`;
     };
     const showContainers = () => {
-      $('#tab-body').innerHTML = `<div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Owner</th><th>Agent</th><th>Depot</th><th>Free until</th><th>Last location</th></tr></thead><tbody>
-        ${jobContainers.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(String(c.status).toLowerCase())}">${esc(String(c.status).replace(/_/g, ' '))}</span></td><td>${esc(c.owner_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.free_until ? String(c.free_until).slice(0, 10) : '—')}</td><td>${esc(c.last_location || '—')}</td></tr>`).join('') || '<tr><td colspan="8">No containers registered for this job yet — add a container number in the booking / BL screen and it registers automatically.</td></tr>'}
-      </tbody></table></div>`;
+      // Prefer the server-rendered list text (order + "NUMBER TYPE | SEAL | NOTE" + auto-note suppressed); fall back to a local rendering.
+      const rows = [...(jobContainers || [])].sort((x, y) => Number(x.id) - Number(y.id)); // same order as the server-rendered list (id ASC)
+      const listText = d.container_list?.text ?? rows.map((c) => `${c.container_no} ${c.container_type || ''}`.trim() + (c.seal_no ? ` | ${c.seal_no}` : '')).join('\n');
+      $('#tab-body').innerHTML = `<div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Owner</th><th>Agent</th><th>Depot</th><th>Free until</th><th>Last location</th><th class="actions">Actions</th></tr></thead><tbody>
+        ${rows.map((c) => `<tr><td><b>${esc(c.container_no)}</b>${c.seal_no ? ` <span class="delta">seal ${esc(c.seal_no)}</span>` : ''}</td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(String(c.status).toLowerCase())}">${esc(String(c.status).replace(/_/g, ' '))}</span></td><td>${esc(c.owner_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.free_until ? String(c.free_until).slice(0, 10) : '—')}</td><td>${esc(c.last_location || '—')}</td><td class="actions"><button class="btn quiet jobCntrDetach" data-no="${esc(c.container_no)}" title="Detach from this job (container stays in the master)">Detach</button></td></tr>`).join('') || '<tr><td colspan="9">No containers on this job yet — list container numbers below (one per line) and press Save list; each one is registered in the container master, owner register and movements automatically.</td></tr>'}
+      </tbody></table></div>
+      <div class="card" style="margin-top:12px" id="jobContainerListCard">
+        <h3 style="margin:0 0 6px">Container list (${jobContainers.length})</h3>
+        <p class="delta" style="margin:0 0 8px">One container per line: <b>NUMBER TYPE | SEAL | NOTE</b> (type and note optional). Saving attaches the listed containers to this Job ID, detaches ones removed from the list and re-syncs the job's container summary. The container master stays the single source of truth.</p>
+        <textarea id="jobContainerListInput" rows="3" style="width:100%;font-family:monospace" placeholder="MSCU1234567 40HC | SL123456 | shipper seal&#10;TCLU7654321 40HC">${esc(listText)}</textarea>
+        <div class="actions" style="margin-top:8px"><button class="btn" id="btnSaveContainerList">Save container list</button><span class="delta" id="jobContainerListMsg"></span></div>
+      </div>`;
+      const msg = (t, ok = true) => { const el = $('#jobContainerListMsg'); if (el) { el.textContent = t; el.style.color = ok ? '' : 'var(--red, #b00020)'; } };
+      $('#btnSaveContainerList').onclick = async () => {
+        try {
+          const r = await post(`/api/shipments/${encodeURIComponent(d.shipment.id)}/containers`, { containers: $('#jobContainerListInput').value });
+          toast(`Container list saved: ${r.count} container(s)${r.added.length ? ` · added ${r.added.join(', ')}` : ''}${r.removed.length ? ` · detached ${r.removed.join(', ')}` : ''}`);
+          await refresh();
+          await loadShipment(idOrJob);
+          const tabBtn = $$('[data-tab]').find((x) => x.dataset.tab === 'containers'); if (tabBtn) tabBtn.click();
+        } catch (e) { msg(`Save failed: ${e.message}`, false); toast(`Save container list failed: ${e.message}`, 'error'); }
+      };
+      $$('.jobCntrDetach').forEach((b) => b.onclick = async () => {
+        const no = b.dataset.no;
+        try {
+          const r = await del(`/api/shipments/${encodeURIComponent(d.shipment.id)}/containers/${encodeURIComponent(no)}`);
+          toast(`Container ${no} detached from ${r.job_no} (${r.count} left on job)`);
+          await refresh();
+          await loadShipment(idOrJob);
+          const tabBtn = $$('[data-tab]').find((x) => x.dataset.tab === 'containers'); if (tabBtn) tabBtn.click();
+        } catch (e) { msg(`Detach failed: ${e.message}`, false); toast(`Detach ${no} failed: ${e.message}`, 'error'); }
+      });
     };
     showCharges();
     $$('[data-tab]').forEach((t) => t.onclick = () => {
@@ -946,8 +976,8 @@ function jobModeFields(mode, direction) {
     { id: 'service_type', label: 'Service', type: 'select', options: [['OCEAN_FCL', 'FCL'], ['OCEAN_LCL', 'LCL']] },
     { id: 'vessel_flight', label: 'Vessel' }, { id: 'voyage', label: 'Voyage' },
     { id: 'mbl_no', label: 'MBL no' }, { id: 'hbl_no', label: 'HBL no' },
-    { id: 'container_no', label: 'Container no' },
-    { id: 'container_type', label: 'Container type', type: 'select', options: [['', '— none —'], ['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['LCL', 'LCL']] },
+    { id: 'container_no', label: 'Container no(s) — one per line or comma separated', type: 'textarea', placeholder: 'MSCU1234567, TCLU7654321' },
+    { id: 'container_type', label: 'Default container type', type: 'select', options: [['', '— none —'], ['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['45HC', '45HC'], ['20RF', '20RF'], ['40RF', '40RF'], ['LCL', 'LCL'], ['OTHER', 'OTHER']] },
     { id: 'packages', label: 'Packages', type: 'number', value: 0 },
     { id: 'gross_weight', label: 'Gross weight (kg)', type: 'number', value: 0 },
     { id: 'volume_cbm', label: 'Volume (CBM)', type: 'number', value: 0 }

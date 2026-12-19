@@ -5,7 +5,7 @@ import { createPostedVoucher, createDraftVoucher, reverseVoucher, submitVoucher,
 import { getOffice, getPartner, getShipment, idempotent } from '../core/masters.mjs';
 import { checkCredit, assertCreditOk, computeCreditExposure } from '../core/credit.mjs';
 import { emitEvent } from './events.mjs';
-import { attachContainerToJob, parseContainerNumbers, postMovement } from './containers.mjs';
+import { attachContainerToJob, parseContainerNumbers, normalizeContainerList, postMovement } from './containers.mjs';
 
 // ---------------------------------------------------------------- QUOTES
 export async function createQuote(tx, p, user) {
@@ -89,20 +89,24 @@ export async function addShipmentCharge(tx, shipmentIdOrJob, c, user) {
  * into the container register, owner register and partner history. Safe to call repeatedly.
  */
 async function registerJobContainers(tx, shipment, p, user) {
-  const nos = parseContainerNumbers(p?.container_no, shipment?.container_no);
+  // First-class list (array of rows or "NUMBER [TYPE]" lines) wins over the free-text summary field.
+  const hasList = Array.isArray(p?.containers) || (typeof p?.containers === 'string' && p.containers.trim() !== '');
+  const listRows = hasList ? normalizeContainerList(p.containers) : [];
+  const rows = listRows.length ? listRows : normalizeContainerList(parseContainerNumbers(p?.container_no, shipment?.container_no).join('\n'));
   const out = [];
-  for (const no of nos) {
-    const r = await attachContainerToJob(tx, {
-      container_no: no,
-      container_type: p?.container_type || shipment?.container_type || null,
+  for (const r of rows) {
+    const res = await attachContainerToJob(tx, {
+      container_no: r.container_no,
+      container_type: r.container_type || p?.container_type || shipment?.container_type || null,
+      seal_no: r.seal_no || null,
       shipment_id: shipment.id,
       office_id: shipment.office_id,
       owner_partner_id: p?.owner_partner_id || p?.carrier_id || null,
       current_agent_id: p?.current_agent_id || p?.agent_id || null,
       free_until: p?.free_until || null,
-      notes: p?.notes || null,
+      notes: r.notes || p?.notes || null,
     }, user);
-    out.push({ id: r.container.id, container_no: r.container.container_no, status: r.container.status, created: r.created });
+    out.push({ id: res.container.id, container_no: res.container.container_no, status: res.container.status, created: res.created });
   }
   return out;
 }
@@ -167,6 +171,13 @@ export async function createFreightBooking(tx, p, user) {
   const ccy = p.currency || 'USD';
   const fx = fmtRate(p.fx_rate || '1');
   const numeric = (v) => (v === '' || v == null ? null : fmt(dec(v)));
+  // First-class container list (SEA only): accepts a free-text list ("MSCU1234567, TCLU7654321"),
+  // one number per line with optional type ("MSCU1234567 40HC") or a JSON array of { container_no, container_type }.
+  const seaContainers = mode === 'SEA' ? normalizeContainerList(p.containers ?? p.container_no ?? '') : [];
+  if (mode === 'SEA' && (p.containers ?? p.container_no) != null && String(p.containers ?? p.container_no).trim() && !seaContainers.length) {
+    fail(422, 'At least one valid ISO container number is required (e.g. MSCU1234567)');
+  }
+  const containerNos = seaContainers.map((c) => c.container_no).join(', ') || null;
 
   const s = await createShipment(tx, {
     job_no: jobNo,
@@ -178,8 +189,8 @@ export async function createFreightBooking(tx, p, user) {
     destination: p.pod || p.destination || null,
     mbl_no: p.mbl_no || null,
     hbl_no: p.hbl_no || null,
-    container_no: mode === 'SEA' ? p.container_no || null : null,
-    container_type: mode === 'SEA' ? p.container_type || null : null,
+    container_no: containerNos,
+    container_type: seaContainers.length ? (p.container_type || seaContainers[0].container_type || null) : (mode === 'SEA' ? p.container_type || null : null),
     awb_no: mode === 'AIR' ? p.awb_no || p.mbl_no || null : null,
     vessel: mode === 'SEA' ? p.vessel_flight || null : null,
     pol: p.pol || null,
@@ -248,8 +259,9 @@ export async function createFreightBooking(tx, p, user) {
     carrier_id: carrierId,
     booking_date: bookingDate,
     mbl_no: p.mbl_no || null,
-    container_no: mode === 'SEA' ? p.container_no || null : null,
-    container_type: mode === 'SEA' ? p.container_type || null : null,
+    container_no: mode === 'SEA' ? (containerNos || undefined) : null,
+    containers: mode === 'SEA' ? seaContainers : undefined,
+    container_type: mode === 'SEA' ? (p.container_type || seaContainers[0]?.container_type || null) : null,
     owner_partner_id: p.owner_partner_id || carrierId || null,
     current_agent_id: p.agent_id || p.current_agent_id || null,
     free_until: p.free_until || null,
@@ -267,6 +279,7 @@ export async function createFreightBooking(tx, p, user) {
     credit: booked.credit,
     wm_receipt: wmReceiptRow ? { id: wmReceiptRow.id, receipt_no: wmReceiptRow.receipt_no } : null,
     containers: booked.containers || [],
+    container_list: seaContainers.map((c) => c.container_no),
     charges: charges.map((c) => ({ id: c.id, charge_code: c.charge_code, layer: c.layer, amount: c.amount, status: c.status })),
   };
 }

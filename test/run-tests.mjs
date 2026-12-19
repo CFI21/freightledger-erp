@@ -835,7 +835,7 @@ await check('Acquisition cost posting & one-way drop-off settlement: PURCHASE ca
   // ---- 3) ONE_WAY lease fee -> TO_OWNER owner charge (LEASE_RENT, charge code OWF) to the lessor owner, optionally a Job COST line
   // Fresh freight job with ample margin so the Job COST line passes the DB margin guard (estimated cost <= estimated sell).
   const { createFreightBooking } = await import('../src/services/ops.mjs');
-  const bk = await db.tx((tx) => createFreightBooking(tx, { mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, container_no: 'ACQOWJOB01', booking_date: '2026-01-05', est_sell_freight: 1800, est_buy_freight: 1000, currency: 'USD' }, admin));
+  const bk = await db.tx((tx) => createFreightBooking(tx, { mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, container_no: 'ACQO1000001', booking_date: '2026-01-05', est_sell_freight: 1800, est_buy_freight: 1000, currency: 'USD' }, admin));
   const jobId = bk.shipment.id;
   const jobNo = bk.shipment.job_no;
   const ow = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-OW-0001', container_type: '40HC', acquisition_type: 'ONE_WAY', partner_id: 10, acquisition_date: '2026-01-01', acquisition_cost: 450, acquisition_currency: 'USD', current_office_id: 2, return_office_id: 3, status: 'AT_DEPOT', shipment_id: jobId }, admin));
@@ -1108,6 +1108,111 @@ await check('Phase 3.7: DEM/DET waiver maker-checker (request -> approve/reject,
   const pBig2 = await db.tx((tx) => postDamageRepair(tx, dBig2.id, {}, admin));
   assert.equal(pBig2.record.status, 'SETTLED');
   await db.tx((tx) => tx.run(`UPDATE app_settings SET value='1000' WHERE key='damage_approval_threshold_usd'`));
+});
+
+await check('Phase 4.5: multi-container jobs — first-class container list per Job ID (create, edit, detach, auto-registration, summary sync)', async () => {
+  const { normalizeContainerList, containerListText, listJobContainers, setJobContainers, detachContainerFromJob, listContainers } = await import('../src/services/containers.mjs');
+  const { createFreightBooking, postContainerOperation } = await import('../src/services/ops.mjs');
+  const { permissionFor } = await import('../src/core/security.mjs');
+  assert.equal(permissionFor('POST', '/api/shipments/5/containers'), 'write');
+  assert.equal(permissionFor('DELETE', '/api/shipments/5/containers/MSCU1234567'), 'write');
+  assert.equal(permissionFor('GET', '/api/shipments/5/containers'), 'read');
+
+  // ---- parser: textarea lines, JSON array, free-text commas, duplicates, invalid tokens
+  assert.deepEqual(normalizeContainerList('MSCU1234567 40HC | SL111 | fast seal\nTCLU7654321 20GP\n\nMSCU1234567 40HC'), [
+    { container_no: 'MSCU1234567', container_type: '40HC', seal_no: 'SL111', notes: 'fast seal' },
+    { container_no: 'TCLU7654321', container_type: '20GP', seal_no: null, notes: null },
+  ]);
+  assert.deepEqual(normalizeContainerList('AAAU1111111, BBBU2222222; CCCU3333333'), [
+    { container_no: 'AAAU1111111', container_type: null, seal_no: null, notes: null },
+    { container_no: 'BBBU2222222', container_type: null, seal_no: null, notes: null },
+    { container_no: 'CCCU3333333', container_type: null, seal_no: null, notes: null },
+  ]);
+  assert.deepEqual(normalizeContainerList([{ container_no: 'dddu4444444', container_type: '45hc' }]), [{ container_no: 'DDDU4444444', container_type: '45HC', seal_no: null, notes: null }]);
+  assert.equal(normalizeContainerList('').length, 0);
+  assert.throws(() => normalizeContainerList('NOTACONTAINER\nMSCU1234567'), (e) => e.status === 422 && /NOTACONTAINER/.test(e.message));
+  assert.throws(() => normalizeContainerList('MSCU1234567 99ZZ'), (e) => e.status === 422 && /99ZZ/.test(e.message));
+  assert.throws(() => normalizeContainerList('MSCU1234567 badtype'), (e) => e.status === 422);
+
+  // ---- A) create a SEA job with a 3-container list in one call
+  const bk = await db.tx((tx) => createFreightBooking(tx, {
+    mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7,
+    container_no: 'MCJU1000001 40HC | SL-A | first\nMCJU1000002 40HC\nMCJU1000003 20GP', container_type: '40HC',
+    booking_date: '2026-04-02', est_sell_freight: 12000, est_buy_freight: 6000, currency: 'USD',
+  }, admin));
+  const jobId = bk.shipment.id;
+  assert.deepEqual(bk.container_list, ['MCJU1000001', 'MCJU1000002', 'MCJU1000003']);
+  assert.equal(bk.containers.length, 3, `expected 3 registered containers, got ${bk.containers.length}`);
+  assert.ok(bk.containers.every((c) => c.created === true));
+  // one header/job but 3 containers in the master, all linked to the job
+  const master1 = await db.tx((tx) => listJobContainers(tx, jobId));
+  assert.deepEqual(master1.map((c) => c.container_no), ['MCJU1000001', 'MCJU1000002', 'MCJU1000003']);
+  assert.deepEqual(master1.map((c) => c.container_type), ['40HC', '40HC', '20GP']);
+  assert.equal(master1[0].seal_no, 'SL-A');
+  assert.equal(master1[0].notes, 'first');
+  // shipment summary + booking/booking details mirror the list
+  const s1 = await db.tx((tx) => tx.one(`SELECT container_no, container_type FROM shipments WHERE id=$1`, [jobId]));
+  assert.equal(s1.container_no, 'MCJU1000001, MCJU1000002, MCJU1000003');
+  assert.equal(s1.container_type, '40HC');
+  const b1 = await db.tx((tx) => tx.one(`SELECT container_no FROM bookings WHERE shipment_id=$1`, [jobId]));
+  assert.equal(b1.container_no, 'MCJU1000001, MCJU1000002, MCJU1000003');
+  const d1 = await db.tx((tx) => tx.one(`SELECT container_no, container_type FROM shipment_booking_details WHERE shipment_id=$1`, [jobId]));
+  assert.equal(d1.container_type, '40HC');
+  assert.equal(containerListText(master1), 'MCJU1000001 40HC | SL-A | first\nMCJU1000002 40HC\nMCJU1000003 20GP');
+  // the auto-generated "Registered from booking ..." note is never echoed back into the editable list
+  assert.equal(bk.container_list.length, 3);
+  assert.deepEqual(normalizeContainerList(containerListText(master1)).map((r) => r.container_no), ['MCJU1000001', 'MCJU1000002', 'MCJU1000003']);
+  // gate-out movement + partner history recorded for every container; the carrier is auto-registered as owner
+  const hist1 = await db.tx((tx) => tx.q(`SELECT h.role, h.to_partner_id, c.container_no FROM cntr_partner_history h JOIN cntr_containers c ON c.id=h.container_id WHERE c.shipment_id=$1 ORDER BY h.id`, [jobId]));
+  assert.equal(hist1.filter((h) => h.role === 'OWNER' && Number(h.to_partner_id) === 7).length, 3, 'carrier owner history expected on all 3 containers');
+  const gate1 = await db.tx((tx) => tx.val(`SELECT COUNT(*)::int FROM cntr_movements WHERE shipment_id=$1 AND movement_type='GATE_OUT'`, [jobId]));
+  assert.equal(gate1, 3);
+
+  // ---- B) setJobContainers: add 1 new, change type of 1, remove 1 -> one transaction, summary re-synced
+  const upd = await db.tx((tx) => setJobContainers(tx, { shipment_id: jobId, containers: 'MCJU1000001 40HC | SL-A\nMCJU1000002 45HC | SEAL-B\nMCJU1000004 20GP | | reefer plug' }, admin));
+  assert.deepEqual(upd.added, ['MCJU1000004']);
+  assert.deepEqual(upd.removed, ['MCJU1000003']);
+  assert.equal(upd.count, 3);
+  assert.equal(upd.container_no, 'MCJU1000001, MCJU1000002, MCJU1000004');
+  assert.equal(upd.containers.find((c) => c.container_no === 'MCJU1000002').container_type, '45HC');
+  assert.equal(upd.containers.find((c) => c.container_no === 'MCJU1000002').seal_no, 'SEAL-B');
+  assert.equal(upd.containers.find((c) => c.container_no === 'MCJU1000004').notes, 'reefer plug');
+  // detached container stays in the master, unlinked from the job
+  const detached = await db.tx((tx) => tx.one(`SELECT shipment_id, status FROM cntr_containers WHERE container_no='MCJU1000003'`));
+  assert.equal(detached.shipment_id, null);
+  // idempotent re-save: no adds, no removals
+  const again = await db.tx((tx) => setJobContainers(tx, { shipment_id: jobId, containers: upd.text }, admin));
+  assert.deepEqual(again.added, []); assert.deepEqual(again.removed, []); assert.equal(again.count, 3);
+  // listContainers can filter by job (shipment_id) and by job_no
+  const byJob = await db.tx((tx) => listContainers(tx, { job_no: bk.shipment.job_no, limit: 100 }));
+  assert.equal(byJob.length, 3);
+  const byId = await db.tx((tx) => listContainers(tx, { shipment_id: jobId, limit: 100 }));
+  assert.equal(byId.length, 3);
+
+  // ---- C) detach one container (stays in the master, summary shrinks)
+  const det = await db.tx((tx) => detachContainerFromJob(tx, { shipment_id: jobId, container_no: 'MCJU1000002' }, admin));
+  assert.equal(det.detached, 'MCJU1000002');
+  assert.equal(det.count, 2);
+  assert.equal(det.container_no, 'MCJU1000001, MCJU1000004');
+  await assert.rejects(() => db.tx((tx) => detachContainerFromJob(tx, { shipment_id: jobId, container_no: 'MCJU1000002' }, admin)), (e) => e.status === 409 && /is not on job/.test(e.message));
+  await assert.rejects(() => db.tx((tx) => detachContainerFromJob(tx, { shipment_id: jobId, container_no: 'ZZZU9999999' }, admin)), (e) => e.status === 404);
+
+  // ---- D) clearing the list
+  const cleared = await db.tx((tx) => setJobContainers(tx, { shipment_id: jobId, containers: '' }, admin));
+  assert.equal(cleared.count, 0); assert.equal(cleared.container_no, null); assert.equal(cleared.removed.length, 2);
+  const s0 = await db.tx((tx) => tx.one(`SELECT container_no FROM shipments WHERE id=$1`, [jobId]));
+  assert.equal(s0.container_no, null);
+
+  // ---- E) stuffing/destuffing logs a movement for every container on the job (multi-container aware)
+  const bk2 = await db.tx((tx) => createFreightBooking(tx, {
+    mode: 'SEA', direction: 'IMPORT', customer_id: 1, office_id: 1, carrier_id: 7,
+    container_no: 'MCJU2000001 40HC\nMCJU2000002 40HC', booking_date: '2026-04-03',
+    est_sell_freight: 9000, est_buy_freight: 5000, currency: 'USD',
+  }, admin));
+  const op = await db.tx((tx) => postContainerOperation(tx, { shipment_id: bk2.shipment.id, op_type: 'DESTUFFING', containers: 2, rate_per_container: 50, executed_at: '2026-04-04' }, admin));
+  assert.equal(op.movements.length, 2, `expected 2 DISCHARGE movements (one per container), got ${op.movements.length}`);
+  assert.deepEqual(op.movements.map((m) => m.container_no).sort(), ['MCJU2000001', 'MCJU2000002']);
+  assert.ok(op.movements.every((m) => m.movement_type === 'DISCHARGE'));
 });
 
 await client.close();

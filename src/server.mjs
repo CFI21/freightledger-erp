@@ -34,6 +34,7 @@ import {
   agentStockReport, movementStatusReport, listPartnerHistory, listOwnerContainers,
   globalStockReport, attachContainerToJob, backfillContainerRegisters,
   startContainerJourney, containerJourney,
+  listJobContainers, setJobContainers, detachContainerFromJob, containerListText,
 } from './services/containers.mjs';
 import { bookingProjection } from './services/container_projection.mjs';
 import {
@@ -190,6 +191,7 @@ function api(method, url, handler, opts = {}) {
 }
 const GET = (u, h) => api('GET', u, h);
 const POST = (u, h) => api('POST', u, h);
+const DELETE = (u, h) => api('DELETE', u, h);
 
 // ---------------------------------------------------------------- AUTH & USER MANAGEMENT
 // The /api/auth/login route is registered explicitly so the generic api() wrapper does not shadow it.
@@ -403,6 +405,8 @@ GET('/api/shipments', async (tx, b, q) => ({
 GET('/api/shipments/:id', async (tx, b, q) => {
   const s = await getShipment(tx, q.id);
   if (!s) fail(404, 'shipment not found');
+  const containers = await listContainers(tx, { job_no: s.job_no, limit: 100 });
+  const ordered = await listJobContainers(tx, s.id); // first-class list, id ASC (stable editor order)
   return {
     shipment: s,
     customer: await tx.one('SELECT * FROM partners WHERE id=$1', [s.customer_id]),
@@ -412,11 +416,20 @@ GET('/api/shipments/:id', async (tx, b, q) => {
     milestones: await tx.q('SELECT * FROM shipment_milestones WHERE shipment_id=$1 ORDER BY occurred_at, id', [s.id]),
     events: await tx.q('SELECT * FROM shipment_events WHERE shipment_id=$1 ORDER BY id DESC LIMIT 50', [s.id]),
     bookings: await tx.q('SELECT * FROM bookings WHERE shipment_id=$1 ORDER BY id', [s.id]),
-    containers: await listContainers(tx, { job_no: s.job_no, limit: 100 }),
+    containers,
+    container_list: { count: ordered.length, text: containerListText(ordered) },
     vouchers: await tx.q(`SELECT id, voucher_no, voucher_type, status, currency, description, posted_at FROM journal_vouchers WHERE shipment_id=$1 ORDER BY id`, [s.id]),
     open_items: await tx.q(`SELECT * FROM open_items WHERE shipment_id=$1 ORDER BY id`, [s.id]),
   };
 });
+GET('/api/shipments/:id/containers', async (tx, b, q) => {
+  const s = await getShipment(tx, q.id);
+  if (!s) fail(404, 'shipment not found');
+  const containers = await listJobContainers(tx, s.id);
+  return { shipment_id: s.id, job_no: s.job_no, count: containers.length, containers, text: containerListText(containers) };
+});
+POST('/api/shipments/:id/containers', async (tx, b, q, user) => setJobContainers(tx, { ...b, shipment_id: q.id }, user));
+DELETE('/api/shipments/:id/containers/:container_no', async (tx, b, q, user) => detachContainerFromJob(tx, { shipment_id: q.id, container_no: q.container_no }, user));
 POST('/api/shipments', async (tx, b, q, user) => createShipment(tx, b, user));
 POST('/api/bookings/freight', async (tx, b, q, user) => createFreightBooking(tx, b, user));
 GET('/api/bookings', async (tx, b, q) => ({
