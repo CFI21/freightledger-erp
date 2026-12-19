@@ -368,12 +368,24 @@ try {
   const ownersAfterReturn = await (await apiFetch(`/api/containers/owners`)).json();
   assert.ok(ownersAfterReturn.owners.find((o) => o.id === ownerId)?.in_stock >= 1, 'owner stock count not updated');
 
+  // Owner statement opens the printable statement; its JSON view is still reachable from the modal toolbar.
   await openForm('cntrOwnerStatement');
   await fill({ owner_id: ownerId });
-  const statementResult = await submitForm('owner statement');
+  await clearToast();
+  await page.locator('#modal-card [data-act="1"]').click();
+  await page.waitForSelector('#ownerStatementFrame', { timeout: 15000 });
+  const stmtText0 = await page.frameLocator('#ownerStatementFrame').locator('body').innerText();
+  assert.match(stmtText0, /Statement of account/);
+  assert.match(stmtText0, /OWN-VEN-EMIR/);
+  assert.match(stmtText0, /Open balances/i);
+  await page.locator('#stmtJson').click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  const statementResult = await page.locator('#modal-card').innerText();
   assert.match(statementResult, /"open_balances"/);
   assert.match(statementResult, /"stock"/);
   assert.match(statementResult, /"lease_accrued_vs_charged"/);
+  log('owner statement: printable view + JSON data both available from the statement dialog');
+  await closeModal();
 
   // Lease accrual automation: period job for 2026-02 posts idempotent LEASE_RENT charges and shows up in the report card
   await page.waitForSelector('#cntrLeaseAccrue', { timeout: 10000 });
@@ -489,6 +501,54 @@ try {
 
   await page.locator('[data-cntrtab="owners"]').click();
   await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-owners.png') });
+
+  // Owner statement printable (HTML -> PDF via browser print) + CSV export, and container register CSV download
+  await closeModal().catch(() => {});
+  await page.locator('#cntrOwnerStmtCsv').click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  await fill({ owner_id: ownerId });
+  await page.locator('#modal-card [data-act="1"]').click();
+  await page.waitForSelector('#ownerStatementFrame', { timeout: 10000 });
+  const stmtFrameText = await page.frameLocator('#ownerStatementFrame').locator('body').innerText();
+  assert.match(stmtFrameText, /Statement of account/);
+  assert.match(stmtFrameText, /OWN-VEN-EMIR/);
+  assert.ok(stmtFrameText.includes('SMCU' + stamp), 'statement must list the owner container');
+  assert.match(stmtFrameText, /CHARGES \(\d+\)/i);
+  assert.match(stmtFrameText, /SETTLEMENTS \(\d+\)/i);
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/owner-statement-print.png') });
+  const [stmtDl] = await Promise.all([page.waitForEvent('download', { timeout: 15000 }), page.locator('#stmtCsv').click()]);
+  assert.match(stmtDl.suggestedFilename(), /^owner-statement-OWN-VEN-EMIR-\d{4}-\d{2}-\d{2}\.csv$/);
+  const stmtCsvText = (await (await apiFetch(`/api/containers/owner-statement/export?owner_id=${ownerId}&format=csv`)).text()).replace(/^\uFEFF/, '');
+  assert.match(stmtCsvText, /\r\nCHARGES\r\n/);
+  assert.match(stmtCsvText, new RegExp('SMCU' + stamp));
+  assert.match(stmtCsvText, /\r\nSETTLEMENTS\r\n/);
+  const stmtHtmlRes = await apiFetch(`/api/containers/owner-statement/export?owner_id=${ownerId}&format=html`);
+  assert.match(stmtHtmlRes.headers.get('content-type') || '', /text\/html/);
+  const stmtHtml = await stmtHtmlRes.text();
+  assert.match(stmtHtml, /Statement of account/);
+  assert.match(stmtHtml, /window\.print\(\)/);
+  await page.locator('#stmtClose').click();
+  log('owner statement: printable HTML view opens in the modal (Print / Save as PDF), CSV download + HTML export carry charges, settlements, stock and balances');
+
+  await page.locator('[data-cntrtab="containers"]').click();
+  await page.locator('#cntrExportCsv').waitFor();
+  await page.locator('#cntrExportCsv').click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  const [regDl] = await Promise.all([page.waitForEvent('download', { timeout: 15000 }), page.locator('#modal-card [data-act="1"]').click()]);
+  assert.match(regDl.suggestedFilename(), /^containers-\d{4}-\d{2}-\d{2}\.csv$/);
+  const regRes = await apiFetch('/api/containers/export?register=containers');
+  assert.match(regRes.headers.get('content-type') || '', /text\/csv/);
+  assert.match(regRes.headers.get('content-disposition') || '', /^attachment; filename="containers-\d{4}-\d{2}-\d{2}\.csv"$/);
+  const regText = (await regRes.text()).replace(/^\uFEFF/, '');
+  assert.match(regText.split('\r\n')[0], /container_no,container_type,status/);
+  assert.match(regText, new RegExp('SMCU' + stamp));
+  const stmtMeta = await (await apiFetch(`/api/containers/owner-statement?owner_id=${ownerId}`)).json();
+  const ocRes = await apiFetch(`/api/containers/export?register=owner-containers&owner_partner_id=${stmtMeta.owner.partner_id}`);
+  const ocText = (await ocRes.text()).replace(/^\uFEFF/, '');
+  assert.match(ocText.split('\r\n')[0], /owner_code,owner_name/);
+  assert.match(ocText, new RegExp('SMCU' + stamp));
+  log('container register CSV download from the UI and API (containers, owner-containers) with RFC 4180 quoting + attachment headers');
+
   await page.locator('[data-cntrtab="reports"]').click();
   await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-reports.png') });
 
@@ -832,7 +892,10 @@ try {
   }
   assert.match(await page.locator('[data-cntrtab="det"]').getAttribute('class'), /active/, 'dashboard CTA did not open the DEM/DET tab');
   await page.waitForFunction((no) => (document.querySelector('#detExposureTabCard')?.innerText || '').includes(no), OV8NO, { timeout: 15000 });
-  await page.locator('#detExposureTabCard').scrollIntoViewIfNeeded();
+  await delay(300); // let the last re-render settle before scrolling/screenshotting
+  for (let i = 0; ; i++) {
+    try { await page.locator('#detExposureTabCard').scrollIntoViewIfNeeded({ timeout: 2000 }); break; } catch (e) { if (i >= 10) throw e; await delay(200); }
+  }
   await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-det-exposure.png') });
   log('free-time expiry alerts: det-exposure API, dashboard card + metric, DEM/DET tab card, window/filter modal, apply-tariff shortcut');
   log('DEM/DET: slab quote, owner charge, container tariff application and new port slab');

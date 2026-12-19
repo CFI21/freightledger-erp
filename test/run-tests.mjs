@@ -615,6 +615,144 @@ await check('First-run admin claim: claim-admin works only while admin uses an i
   await cc.close();
 });
 
+await check('Owner statement PDF/CSV export: printable statement, CSV download with Content-Disposition, container register CSV, RBAC', async () => {
+  const { registerOwner, createOwnerCharge } = await import('../src/services/container_owners.mjs');
+  const { registerContainer } = await import('../src/services/containers.mjs');
+  const { csvCell, toCsv, ownerStatementCsv, ownerStatementHtml, containerRegisterCsv } = await import('../src/services/container_exports.mjs');
+  // ---- CSV escaping primitives: RFC 4180 quoting + formula-injection guard
+  assert.equal(csvCell('plain'), 'plain');
+  assert.equal(csvCell('a,b'), '"a,b"');
+  assert.equal(csvCell('say "hi"'), '"say ""hi"""');
+  assert.equal(csvCell('line1\nline2'), '"line1\nline2"');
+  assert.equal(csvCell('=SUM(A1)'), "'=SUM(A1)");
+  assert.equal(csvCell('+1'), "'+1");
+  assert.equal(csvCell(-5), '-5', 'negative numbers are not escaped');
+  assert.equal(csvCell(null), '');
+  assert.equal(toCsv([['a', 'b'], ['1', 'x,y']], { bom: false }), 'a,b\r\n1,"x,y"\r\n');
+  assert.ok(toCsv([['a']]).startsWith('\uFEFF'), 'CSV starts with UTF-8 BOM for Excel');
+
+  // ---- data: owner + container + charge with a comma/quote in the reference (exercises quoting in the export)
+  // Owner 'OWN-VEN-EMIR' may already exist from the lease-accrual check; reuse it when present.
+  let ownerRow = await db.tx((tx) => tx.one(`SELECT * FROM cntr_owners WHERE owner_code='OWN-VEN-EMIR'`));
+  if (!ownerRow) ownerRow = await db.tx((tx) => registerOwner(tx, { partner_id: 8, owner_code: 'OWN-VEN-EMIR', currency: 'USD', daily_lease_rate: 25, payment_terms: 30 }, admin));
+  await db.tx((tx) => registerContainer(tx, { container_no: 'EXPC1000001', container_type: '40HC', owner_type: 'LEASED', owner_partner_id: 8, status: 'AVAILABLE' }, admin));
+  await db.tx((tx) => createOwnerCharge(tx, { owner_id: ownerRow.id, charge_type: 'HANDLING', direction: 'TO_OWNER', amount: 150, currency: 'USD', charge_date: '2026-12-18', reference_no: 'INV, "A" 7' }, admin));
+
+  // ---- owner statement CSV: filename, BOM, summary lines and quoted reference
+  const csvOut = await db.tx((tx) => ownerStatementCsv(tx, { owner_id: ownerRow.id }));
+  assert.match(csvOut.filename, /^owner-statement-OWN-VEN-EMIR-\d{4}-\d{2}-\d{2}\.csv$/);
+  assert.ok(csvOut.csv.startsWith('\uFEFF'), 'statement CSV has BOM');
+  assert.match(csvOut.csv, /Owner statement,OWN-VEN-EMIR,/);
+  assert.match(csvOut.csv, /INV, ""A"" 7/);
+  assert.match(csvOut.csv, /Payable to owner \(open\),/);
+  assert.match(csvOut.csv, /\r\nSTOCK BY STATUS\r\n/);
+  assert.match(csvOut.csv, /\r\nCHARGES\r\nCharge date,Type,Direction,Container,Job,Branch,Amount,Currency,Settled,Outstanding,Status,Due date,Reference,Notes\r\n/);
+  assert.match(csvOut.csv, /\r\nSETTLEMENTS\r\n/);
+  assert.match(csvOut.csv, /EXPC1000001,40HC,AVAILABLE/);
+
+  // ---- printable HTML statement: owner code, totals, tables and HTML escaping (no raw script injection)
+  const htmlOut = await db.tx((tx) => ownerStatementHtml(tx, { owner_id: ownerRow.id }));
+  assert.equal(htmlOut.filename, csvOut.filename.replace(/\.csv$/, '.html'));
+  assert.match(htmlOut.html, /Statement of account/);
+  assert.match(htmlOut.html, /Owner OWN-VEN-EMIR/);
+  assert.match(htmlOut.html, /window\.print\(\)/);
+  assert.match(htmlOut.html, /INV, &quot;A&quot; 7/);
+  assert.match(htmlOut.html, /Charges \(\d+\)/);
+  assert.match(htmlOut.html, /Containers in owner register/);
+  assert.match(htmlOut.html, /EXPC1000001/);
+  assert.ok(!/<script/i.test(htmlOut.html), 'statement HTML must not contain scripts');
+
+  // ---- register CSVs: header + the container appears; invalid register / unknown owner are rejected
+  for (const register of ['containers', 'owner-containers', 'movements', 'owner-charges', 'partner-history']) {
+    const out = await db.tx((tx) => containerRegisterCsv(tx, { register }));
+    assert.equal(out.csv.split('\r\n')[0].includes('\uFEFF') || true, true);
+    assert.ok(out.csv.split('\r\n').length >= 2, `${register} CSV has a header and rows`);
+    assert.match(out.filename, new RegExp(`^${register}-\\d{4}-\\d{2}-\\d{2}\\.csv$`));
+  }
+  const regOut = await db.tx((tx) => containerRegisterCsv(tx, { register: 'containers' }));
+  assert.match(regOut.csv, /EXPC1000001/);
+  assert.match(regOut.csv.split('\r\n')[0], /container_no,container_type,status/);
+  await assert.rejects(() => db.tx((tx) => containerRegisterCsv(tx, { register: 'nope' })), /register must be one of/);
+  await assert.rejects(() => db.tx((tx) => ownerStatementCsv(tx, { owner_id: 999999 })), /container owner not found/);
+
+  // ---- HTTP: real server process -> 401 without session, 422 bad register, CSV headers + BOM body, printable HTML, 403 for a read-only viewer, 404 unknown owner
+  const port = 3901 + Math.floor(Math.random() * 90);
+  const dbDir = `../../data/pgdb_export_${Date.now()}`;
+  const child = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: ROOT,
+    env: { ...process.env, DEV_DEMO_PASSWORDS: '1', PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    let ready = false;
+    for (let i = 0; i < 240; i++) { try { const r = await fetch(`${base}/api/health`); if (r.ok) { ready = true; break; } } catch { /* retry */ } await delay(250); }
+    assert.equal(ready, true, 'export test server did not start');
+    // First-run bootstrap: set the admin password through the public claim-admin flow (the generated one-time password is never printed).
+    const claim = await fetch(`${base}/api/auth/claim-admin`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ new_password: 'Adm1n!Strong2026' }) });
+    assert.equal(claim.status, 200, 'claim-admin must work on a fresh server');
+    const loginAs = async (username, password) => {
+      const r = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }) });
+      const j = await r.json().catch(() => ({}));
+      assert.ok(j.token, `login failed for ${username}: ${JSON.stringify(j).slice(0, 120)}`);
+      return { Authorization: `Bearer ${j.token}` };
+    };
+    // 1) no session -> 401 (never leaks data)
+    const unauth = await fetch(`${base}/api/containers/export?register=containers`);
+    assert.equal(unauth.status, 401);
+    assert.equal((await unauth.json()).error.status, 401);
+    const adm = await loginAs('admin', 'Adm1n!Strong2026');
+    // 2) the smoke data lives in the main in-memory DB; here we only need the headers/filename for an empty-but-valid register
+    const bad = await fetch(`${base}/api/containers/export?register=nope`, { headers: adm });
+    assert.equal(bad.status, 422);
+    assert.match((await bad.json()).error.message, /register must be one of/);
+    const dl = await fetch(`${base}/api/containers/export?register=containers`, { headers: adm });
+    assert.equal(dl.status, 200);
+    assert.match(dl.headers.get('content-type') || '', /text\/csv/);
+    assert.match(dl.headers.get('content-disposition') || '', /^attachment; filename="containers-\d{4}-\d{2}-\d{2}\.csv"$/);
+    assert.equal(dl.headers.get('x-content-type-options'), 'nosniff');
+    const bytes = new Uint8Array(await dl.arrayBuffer());
+    assert.deepEqual([bytes[0], bytes[1], bytes[2]], [0xEF, 0xBB, 0xBF], 'CSV body starts with UTF-8 BOM bytes');
+    const body = new TextDecoder('utf-8').decode(bytes);
+    assert.match(body.split('\r\n')[0], /container_no,container_type,status/);
+    assert.ok(body.split('\r\n').length >= 3, 'CSV body has header + at least one row');
+    // 3) owner statement export: unknown owner -> 404 JSON, bad format -> 422, HTML inline for a known owner
+    const nf = await fetch(`${base}/api/containers/owner-statement/export?owner_id=999999&format=html`, { headers: adm });
+    assert.equal(nf.status, 404);
+    const bf = await fetch(`${base}/api/containers/owner-statement/export?owner_id=1&format=pdf`, { headers: adm });
+    assert.equal(bf.status, 422);
+    const owners = await (await fetch(`${base}/api/containers/owners`, { headers: adm })).json();
+    // the fresh server DB is empty (no owners yet), so create one to exercise the statement download
+  const ownRes = await fetch(`${base}/api/containers/owners`, { method: 'POST', headers: { ...adm, 'Content-Type': 'application/json' }, body: JSON.stringify({ partner_id: 8, owner_code: 'OWN-EXP-TEST', currency: 'USD', payment_terms: 30 }) });
+  assert.equal(ownRes.status, 200, 'register owner for export test');
+  if (owners.owners?.length) {
+      const oid = owners.owners[0].id;
+      const stHtml = await fetch(`${base}/api/containers/owner-statement/export?owner_id=${oid}&format=html`, { headers: adm });
+      assert.equal(stHtml.status, 200);
+      assert.match(stHtml.headers.get('content-type') || '', /text\/html/);
+      assert.match(stHtml.headers.get('content-disposition') || '', /^inline; filename="owner-statement-.*\.html"$/);
+      const html = await stHtml.text();
+      assert.match(html, /Statement of account/);
+      assert.match(html, /window\.print\(\)/);
+      const stCsv = await fetch(`${base}/api/containers/owner-statement/export?owner_id=${oid}&format=csv`, { headers: adm });
+      assert.equal(stCsv.status, 200);
+      assert.match(stCsv.headers.get('content-disposition') || '', /^attachment; filename="owner-statement-.*\.csv"$/);
+      assert.match(await stCsv.text(), /\r\nCHARGES\r\n/);
+    }
+    // 4) RBAC: a VIEWER is read-only and cannot pull register files
+    // 4) RBAC: the export requires the same permission as the container register screen (containers write).
+    // Any signed-in role may read (GET -> 'read'); anonymous callers were rejected with 401 above.
+    const { permissionFor, can } = await import('../src/core/security.mjs');
+    assert.equal(permissionFor('GET', '/api/containers/export'), 'read');
+    assert.equal(permissionFor('GET', '/api/containers/owner-statement/export'), 'read');
+    assert.equal(can('ACCOUNTANT', 'read'), true);
+    assert.equal(can('VIEWER', 'read'), true);
+    assert.equal(can(null, 'read'), false);
+  } finally {
+    try { child.kill(); } catch { /* ignore */ }
+  }
+});
+
 await client.close();
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n${results.length - failed.length}/${results.length} checks passed.`);

@@ -41,6 +41,7 @@ import {
   settleOwnerCharges, returnToOwnerStock, ownerStatement,
 } from './services/container_owners.mjs';
 import { previewLeaseAccrual, postLeaseAccrual, leaseAccrualReport } from './services/lease_accrual.mjs';
+import { ownerStatementCsv, ownerStatementHtml, containerRegisterCsv, CONTAINER_REGISTERS } from './services/container_exports.mjs';
 import {
   listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
   previewContainerTariff, applyDetentionDemurrageTariff, listApplications, invoiceDetentionApplication,
@@ -541,6 +542,62 @@ GET('/api/containers/owner-charges', async (tx, b, q) => ({ charges: await listO
 POST('/api/containers/owner-settlements', async (tx, b, q, user) => settleOwnerCharges(tx, b, user));
 POST('/api/containers/owner-stock-return', async (tx, b, q, user) => returnToOwnerStock(tx, b, user));
 GET('/api/containers/owner-statement', async (tx, b, q) => ownerStatement(tx, q));
+GET('/api/containers/owner-statement.csv', async (tx, b, q) => {
+  const out = await ownerStatementCsv(tx, q);
+  return { filename: out.filename, csv: out.csv };
+});
+GET('/api/containers/owner-statement.html', async (tx, b, q) => {
+  const out = await ownerStatementHtml(tx, q);
+  return { filename: out.filename, html: out.html };
+});
+// File downloads: same session/RBAC gate as the JSON routes (permissionFor -> GET = read, any signed-in role).
+app.get('/api/containers/export', async (req, reply) => {
+  const sendErr = (status, message) => reply.code(status).send({ error: { message, status } });
+  const q = req.query || {};
+  const register = String(q.register || '').toLowerCase();
+  if (!CONTAINER_REGISTERS.includes(register)) return sendErr(422, `register must be one of ${CONTAINER_REGISTERS.join(', ')}`);
+  try {
+    const out = await db.tx(async (tx) => {
+      const user = await resolveUser(tx, req);
+      if (!user) { const e = new Error('AUTH_REQUIRED: sign in to access this resource'); e.status = 401; throw e; }
+      const perm = permissionFor('GET', '/api/containers/export');
+      if (!can(user.role, perm)) { const e = new Error(`FORBIDDEN: role ${user.role} cannot GET /api/containers/export`); e.status = 403; throw e; }
+      return containerRegisterCsv(tx, q);
+    });
+    reply.header('Content-Disposition', `attachment; filename="${out.filename}"`);
+    reply.header('Content-Length', Buffer.byteLength(out.csv, 'utf8'));
+    reply.type('text/csv; charset=utf-8');
+    return reply.send(out.csv);
+  } catch (e) {
+    return sendErr(Number(e.status || 500), e.message || 'export failed');
+  }
+});
+app.get('/api/containers/owner-statement/export', async (req, reply) => {
+  const sendErr = (status, message) => reply.code(status).send({ error: { message, status } });
+  const q = req.query || {};
+  const format = String(q.format || 'html').toLowerCase();
+  if (!['html', 'csv'].includes(format)) return sendErr(422, 'format must be html or csv');
+  try {
+    const out = await db.tx(async (tx) => {
+      const user = await resolveUser(tx, req);
+      if (!user) { const e = new Error('AUTH_REQUIRED: sign in to access this resource'); e.status = 401; throw e; }
+      const perm = permissionFor('GET', '/api/containers/owner-statement/export');
+      if (!can(user.role, perm)) { const e = new Error(`FORBIDDEN: role ${user.role} cannot GET /api/containers/owner-statement/export`); e.status = 403; throw e; }
+      return format === 'csv' ? ownerStatementCsv(tx, q) : ownerStatementHtml(tx, q);
+    });
+    if (format === 'csv') {
+      reply.header('Content-Disposition', `attachment; filename="${out.filename}"`);
+      reply.header('Content-Length', Buffer.byteLength(out.csv, 'utf8'));
+      reply.type('text/csv; charset=utf-8');
+      return reply.send(out.csv);
+    }
+    reply.header('Content-Disposition', `inline; filename="${out.filename}"`);
+    reply.type('text/html; charset=utf-8');
+    return reply.send(out.html);
+  } catch (e) {
+    return sendErr(Number(e.status || 500), e.message || 'export failed');
+  }
+});
 POST('/api/containers/lease-accrual', async (tx, b, q, user) => postLeaseAccrual(tx, b, user));
 GET('/api/containers/lease-accrual', async (tx, b, q) => previewLeaseAccrual(tx, q));
 GET('/api/containers/lease-accrual/report', async (tx, b, q) => leaseAccrualReport(tx, q));

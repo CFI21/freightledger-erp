@@ -41,14 +41,14 @@
 - [x] Container journey starting from acquisition: purchase, exchange, lease or one-way lease (`POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal) — shipped in `14bf61d`
 - [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
 
-## Phase 3 — NVOCC billing depth — IN PROGRESS (4 of 8 done)
+## Phase 3 — NVOCC billing depth — IN PROGRESS (5 of 8 done)
 
 - [x] **Customer-side DEM/DET billing** — shipped in `b84879a`.
 - [x] **Customer DEM/DET FX conversion** — shipped in this commit.
 - [x] **Lease accrual automation** — shipped in `dac5632`.
 - [x] **Free-time expiry alerts / dashboard** — shipped in this commit. `GET /api/containers/det-exposure` lists containers whose `free_until` is within N days or overdue, with estimated exposure using applicable slabs; Dashboard metric + `#detExposureCard`, DEM/DET tab `#detExposureTabCard`, filter modal, apply-tariff shortcut, copilot `nvocc_det_exposure`, anomalies `DET_EXPOSURE_OVERDUE`/`DUE_SOON`.
   - Acceptance: sorted exposure, dashboard count, verified numbers 1450/935/820/2010, port resolution via UN/LOCODE hints only.
-- [ ] **Owner container statement PDF/CSV export** — printable owner statement (charges, settlements, stock movements) and CSV download of container registers.
+- [x] **Owner container statement PDF/CSV export** — printable owner statement (charges, settlements, stock movements) and CSV download of container registers.
 - [ ] **Acquisition cost posting & one-way drop-off settlement** — capitalise `PURCHASE` cost (asset vs expense) and charge one-way lease fees / exchange differences to the lessor owner (owner charge) and optionally a Job ID; flag containers that passed their one-way `return_office_id` drop-off branch.
   - Acceptance: purchase creates an asset/expense entry; one-way lease fee posts an owner charge; overdue drop-off appears in alerts.
 - [ ] **Demurrage waiver / approval workflow** — waive or reduce a DEM/DET application with manager approval (maker-checker), audit trail.

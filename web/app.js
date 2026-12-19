@@ -45,6 +45,7 @@ function toast(msg, kind = '') {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 5200);
 }
 function modal(title, content, actions = []) {
+  $('#modal-card').classList.remove('modal-wide');
   $('#modal-card').innerHTML = `<h2>${esc(title)}</h2><div>${content}</div><div class="actions" style="margin-top:16px;justify-content:flex-end">${actions.map((a, i) => `<button class="btn ${a.class || ''}" data-act="${i}">${esc(a.label)}</button>`).join('')}</div>`;
   $('#modal').classList.remove('hidden');
   $$('#modal-card [data-act]').forEach((b) => b.onclick = () => actions[Number(b.dataset.act)].run?.());
@@ -52,6 +53,76 @@ function modal(title, content, actions = []) {
 const closeModal = () => $('#modal').classList.add('hidden');
 function resultModal(title, result) {
   modal(title, `<pre>${esc(JSON.stringify(result, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]);
+}
+/** Fetch a file download (CSV) and save it through the browser; shows a toast when the server refuses. */
+async function downloadFile(url) {
+  try {
+    const res = await fetch(url, { credentials: 'same-origin' });
+    if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j?.error?.message || `HTTP ${res.status}`); }
+    const blob = await res.blob();
+    const cd = res.headers.get('Content-Disposition') || '';
+    const name = (/filename="([^"]+)"/.exec(cd) || [])[1] || 'export.csv';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.dataset.filename = name;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast(`Downloaded ${name}`, '');
+    return { filename: name, size: blob.size };
+  } catch (e) { toast(e.message, 'error'); return null; }
+}
+/** Owner statement: live printable view (print / Save as PDF from the browser), CSV and raw JSON. */
+async function ownerStatementModal(ownerId) {
+  try {
+    const [st, doc] = await Promise.all([
+      get(`/api/containers/owner-statement?owner_id=${encodeURIComponent(ownerId)}`),
+      get(`/api/containers/owner-statement.html?owner_id=${encodeURIComponent(ownerId)}`),
+    ]);
+    const base = `/api/containers/owner-statement/export?owner_id=${encodeURIComponent(ownerId)}&format=`;
+    $('#modal-card').classList.add('modal-wide');
+    $('#modal-card').innerHTML = `<h2>Owner statement — ${esc(st.owner.owner_code)}</h2>
+      <iframe id="ownerStatementFrame" class="stmt-frame" sandbox="allow-same-origin allow-modals" title="Owner statement ${esc(st.owner.owner_code)}" srcdoc="${esc(doc.html)}"></iframe>
+      <div class="actions" style="margin-top:14px;justify-content:flex-end">
+        <button class="btn quiet" id="stmtPrint">Print / Save as PDF</button>
+        <button class="btn quiet" id="stmtCsv">Download CSV</button>
+        <button class="btn quiet" id="stmtOpen">Open in new tab</button>
+        <button class="btn quiet" id="stmtJson">JSON data</button>
+        <button class="btn" id="stmtClose">Close</button>
+      </div>`;
+    // Show the dialog first (it takes focus), then bring the print frame to the front.
+    $('#modal-card').classList.remove('modal-wide');
+    $('#modal').classList.remove('hidden');
+    $('#modal-card').classList.add('modal-wide');
+    $('#modal-card').focus?.();
+    const frame = $('#ownerStatementFrame');
+    frame.contentWindow.focus();
+    $('#stmtPrint').onclick = () => { try { frame.contentWindow.focus(); frame.contentWindow.print(); } catch (e) { toast(e.message, 'error'); } };
+    $('#stmtCsv').onclick = () => downloadFile(`${base}csv`);
+    $('#stmtOpen').onclick = () => window.open(`${base}html`, '_blank', 'noopener');
+    $('#stmtJson').onclick = () => { $('#modal-card').classList.remove('modal-wide'); closeModal(); resultModal(`Owner statement — ${st.owner.owner_code}`, st); };
+    $('#stmtClose').onclick = () => { $('#modal-card').classList.remove('modal-wide'); closeModal(); };
+  } catch (e) { toast(e.message, 'error'); }
+}
+/** Container register export picker: register + optional filters -> CSV download. */
+function registerExportModal(register = 'containers') {
+  const regs = [['containers', 'Container register (all containers)'], ['owner-containers', 'Owner container register'], ['movements', 'Movement register'], ['owner-charges', 'Owner charges & refunds'], ['partner-history', 'Owner / agent change history']];
+  modal('Download container register (CSV)', `<div class="form-row">
+      <label class="field">Register<select id="f_register">${regs.map(([v, l]) => `<option value="${v}" ${v === register ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
+      <label class="field">Branch (optional)<select id="f_office_id"><option value="">— all branches —</option>${officeOpts().map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('')}</select></label>
+      <label class="field">Status (optional)<input id="f_status" placeholder="e.g. GATED_OUT"></label>
+      <label class="field">Job no (optional)<input id="f_job_no" placeholder="SHP-3001"></label>
+    </div>`, [
+    { label: 'Cancel', class: 'quiet', run: closeModal },
+    { label: 'Download CSV', run: () => {
+      const p = new URLSearchParams({ register: $('#f_register')?.value || 'containers' });
+      for (const [k, id] of [['office_id', 'f_office_id'], ['status', 'f_status'], ['job_no', 'f_job_no']]) { const v = ($(`#${id}`)?.value || '').trim(); if (v) p.set(k, v); }
+      closeModal();
+      downloadFile(`/api/containers/export?${p.toString()}`);
+    } },
+  ]);
 }
 function journeyModal(j) {
   const a = j.acquisition || {};
@@ -104,7 +175,12 @@ function formModal(title, fields, onSubmit, submitLabel = 'Submit') {
     { label: submitLabel, run: async () => {
       const body = collectFormFields(fields);
       if (!body) return;
-      try { const r = await onSubmit(body); closeModal(); await refresh(); resultModal(`${title} — result`, r); }
+      try {
+        const r = await onSubmit(body);
+        // An onSubmit that already opened its own view (e.g. the printable owner statement) returns undefined: keep that view open.
+        if (r === undefined) { if (onSubmit.length < 2) await refresh(); return; }
+        closeModal(); await refresh(); resultModal(`${title} — result`, r);
+      }
       catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
@@ -1272,8 +1348,9 @@ function renderContainers() {
       ${opCard('cntrNew', 'Register container', 'Master record with type, owner, status, branch, depot, agent and Job ID.', 'Register container')}
       ${opCard('cntrJourneyStart', 'Start container journey', 'How the container entered the fleet — purchase, exchange, lease or one-way lease — opens its journey timeline.', 'Start journey')}
       ${opCard('cntrBackfill', 'Sync from bookings', 'Scan every Job ID with a container number and auto-register missing containers, lessor owners and gate-out movements.', 'Sync now')}
+      ${opCard('cntrExport', 'Download container register', 'CSV export of the container register, owner containers, movements, owner charges or partner change history.', 'Download CSV')}
     </div>
-    <div class="card" style="margin-top:14px"><h3>Container register</h3><p style="color:#667;font-size:13px;margin:0 0 8px">Booked containers are registered automatically from the booking / BL screen together with their owner and gate-out movement. Use <b>Journey</b> to follow a container from its acquisition origin through every movement.</p><div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Owner</th><th>Acquired by</th><th>Branch</th><th>Depot</th><th>Agent</th><th>Job</th><th>Last location</th><th>Free until</th><th>Actions</th></tr></thead><tbody>
+    <div class="card" style="margin-top:14px"><h3>Container register</h3><p style="color:#667;font-size:13px;margin:0 0 8px">Booked containers are registered automatically from the booking / BL screen together with their owner and gate-out movement. Use <b>Journey</b> to follow a container from its acquisition origin through every movement.</p><div class="actions" style="margin-bottom:10px"><button class="btn quiet" id="cntrExportCsv" type="button">Download register CSV</button></div><div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Owner</th><th>Acquired by</th><th>Branch</th><th>Depot</th><th>Agent</th><th>Job</th><th>Last location</th><th>Free until</th><th>Actions</th></tr></thead><tbody>
       ${state.cntrContainers.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status.replace(/_/g, ' '))}</span></td><td>${esc(c.owner_code || '—')}</td><td>${c.acquisition_type ? `<span class="pill">${esc(String(c.acquisition_type).replace('_', '-'))}</span>` : '—'}</td><td>${esc(c.office_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.last_location || '—')}</td><td>${esc(c.free_until ? String(c.free_until).slice(0, 10) : '—')}</td><td class="actions"><button class="btn quiet cntrJourney" data-id="${c.id}">Journey</button></td></tr>`).join('') || '<tr><td colspan="12">No containers registered yet</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'movements') {
     body = `<div class="grid ops">
@@ -1326,7 +1403,7 @@ function renderContainers() {
         </tbody></table></div>`;
       })()}
     </div>
-    <div class="card" style="margin-top:14px"><h3>Owner charges & refunds</h3><div class="scroll"><table><thead><tr><th>Date</th><th>Owner</th><th>Container</th><th>Job</th><th>Type</th><th>Direction</th><th class="num">Amount</th><th>Status</th><th class="num">Settled</th><th>Reference</th></tr></thead><tbody>
+    <div class="card" style="margin-top:14px"><h3>Owner charges & refunds</h3><div class="actions" style="margin-bottom:10px"><button class="btn quiet" id="cntrOwnerStmtCsv" type="button">Owner statement (PDF / CSV)</button></div><div class="scroll"><table><thead><tr><th>Date</th><th>Owner</th><th>Container</th><th>Job</th><th>Type</th><th>Direction</th><th class="num">Amount</th><th>Status</th><th class="num">Settled</th><th>Reference</th></tr></thead><tbody>
       ${state.cntrOwnerCharges.map((c) => `<tr><td>${esc(String(c.charge_date).slice(0, 10))}</td><td>${esc(c.owner_code)}</td><td>${esc(c.container_no || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.charge_type.replace(/_/g, ' '))}</td><td><span class="pill ${esc(c.direction.toLowerCase())}">${esc(c.direction.replace(/_/g, ' '))}</span></td><td class="num">${esc(money(c.amount, c.currency))}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status)}</span></td><td class="num">${esc(money(c.settled_amount))}</td><td>${esc(c.reference_no || '—')}</td></tr>`).join('') || '<tr><td colspan="10">No owner charges yet</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'det') {
     body = `<div class="grid ops">
@@ -1469,6 +1546,8 @@ function renderContainers() {
     }, 'Run projection');
   };
 
+  if (t === 'containers') bind('cntrExportCsv', () => registerExportModal('containers'));
+  if (t === 'owners') bind('cntrOwnerStmtCsv', () => formModal('Owner statement (printable / PDF / CSV)', [{ id: 'owner_id', label: 'Owner', type: 'select', options: ownerOpts() }], (b) => ownerStatementModal(b.owner_id), 'Open statement'));
   if (t === 'containers') bind('cntrNew', () => formModal('Register container', [
     { id: 'container_no', label: 'Container no', placeholder: 'MSCU1234567' },
     { id: 'container_type', label: 'Type', type: 'select', options: [['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['45HC', '45HC'], ['20RF', '20RF'], ['40RF', '40RF'], ['LCL', 'LCL'], ['OTHER', 'OTHER']] },
@@ -1595,7 +1674,8 @@ function renderContainers() {
 
     bind('cntrOwnerStatement', () => formModal('Owner statement', [
       { id: 'owner_id', label: 'Owner', type: 'select', options: ownerOpts() },
-    ], (b) => get(`/api/containers/owner-statement?owner_id=${encodeURIComponent(b.owner_id)}`), 'View statement'));
+    ], (b) => ownerStatementModal(b.owner_id), 'Print / save PDF'));
+
 
     bind('cntrLeaseAccrue', () => formModal('Accrue lease rent for a period', [
       { id: 'period', label: 'Period (YYYY-MM, blank = this month)', placeholder: '2026-02' },

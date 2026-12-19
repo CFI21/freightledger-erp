@@ -136,3 +136,5 @@ input[type=checkbox] { accent-color:var(--brand-2); }
 .pwd-warn { background:#fff7e6; border:1px solid #f1d28a; color:#7a5200; border-radius:10px; padding:10px 14px; font-size:12px; display:flex; align-items:center; gap:10px; justify-content:space-between; }
 
 body.pre-auth .topbar, body.pre-auth .shell { display:none; }
+.modal-card.modal-wide { width: min(1080px, 96vw); }
+.stmt-frame { width: 100%; height: 62vh; border: 1px solid #cfdae4; border-radius: 10px; background: #fff; }

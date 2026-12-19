@@ -151,7 +151,7 @@ Trial Balance, P\&L, Balance Sheet, Cash Flow, Shipment Profitability, AR/AP Agi
 ## Tests
 
 ```bash
-npm test           # 22 ledger/API/browser acceptance checks (incl. authentication & RBAC, FX reciprocal, zero-cost edition, lease accrual, admin claim, free-time det-exposure)
+npm test           # 23 ledger/API/browser acceptance checks (incl. authentication & RBAC, FX reciprocal, zero-cost edition, lease accrual, admin claim, free-time det-exposure, owner statement PDF/CSV export)
 npm run smoke:ops  # browser smoke test of login + forced password change, every form, trade documents, container management, owner refunds, DEM/DET tariffs, free-time expiry alerts, damage/repair, copilot skills and reports
 ```
 

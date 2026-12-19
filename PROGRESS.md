@@ -1,7 +1,7 @@
 # PROGRESS.md — FreightLedger ERP
 
-> Status snapshot: **2026-12-18** · branch `main` · latest commit *(this commit)* (pushed to `CFI21/freightledger-erp`)
-> Verification: `npm test` **22/22 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_live`)
+> Status snapshot: **2026-12-19** · branch `main` · latest commit *(this commit)* (pushed to `CFI21/freightledger-erp`)
+> Verification: `npm test` **23/23 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_live`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
 ## 1. Milestones shipped
@@ -31,8 +31,10 @@
 
 | 21 | **Free-only Render Blueprint**: `plan: free`, paid disk removed, docs re-aligned with "need only free version" | `8351687` | `render.yaml`; README / ROADMAP / PROGRESS |
 | 22 | **First-run login fix**: self-service admin password claim from the sign-in screen (`POST /api/auth/claim-admin`, `#claimAdminBtn`), server-side 428 gate for the forced first-login password change, env-password lockout unlock, claim/unlock audit rows that do not flip `first_run` | `eac68c9` | `src/core/security.mjs`, `src/server.mjs`, `web/index.html` + `web/app.js` + `web/app.css`, test #21 + smoke |
-| 23 | **Free-time expiry alerts / dashboard** (Phase 3, item 4): estimated DEM/DET exposure for containers whose `free_until` is within N days or overdue, dashboard metric + `#detExposureCard`, DEM/DET tab `#detExposureTabCard` with window/filter modal and apply-tariff shortcut, `nvocc_det_exposure` copilot skill, `DET_EXPOSURE_OVERDUE`/`DUE_SOON` anomalies | *(this commit)* | `src/services/detention_demurrage.mjs` (`freeTimeExposure`), `src/services/copilot.mjs`, `src/services/ops.mjs`, `src/server.mjs` (`/api/containers/det-exposure`), `web/app.js`, test #22 + smoke |
-## 2. Feature status (latest round — free-time expiry alerts / DEM/DET exposure)
+| 23 | **Free-time expiry alerts / dashboard** (Phase 3, item 4): estimated DEM/DET exposure for containers whose `free_until` is within N days or overdue, dashboard metric + `#detExposureCard`, DEM/D
+| 24 | **Owner container statement PDF/CSV export** (Phase 3, item 5): printable owner statement (stock, open balances, lease accrued-vs-charged, charges, settlements, containers) + CSV download, plus CSV exports of container registers | *(this commit)* | `src/services/container_exports.mjs`, owner-statement HTML/CSV endpoints, `GET /api/containers/export` register CSV download, printable statement modal in UI, check #23, smoke assertions + `preview/owner-statement-print.png` |
+ET tab `#detExposureTabCard` with window/filter modal and apply-tariff shortcut, `nvocc_det_exposure` copilot skill, `DET_EXPOSURE_OVERDUE`/`DUE_SOON` anomalies | *(this commit)* | `src/services/detention_demurrage.mjs` (`freeTimeExposure`), `src/services/copilot.mjs`, `src/services/ops.mjs`, `src/server.mjs` (`/api/containers/det-exposure`), `web/app.js`, test #22 + smoke |
+## 2. Feature status (latest round — owner statement PDF/CSV export)
 
 ### 2.12 Production authentication, RBAC, user management & security hardening — DONE
 
@@ -135,6 +137,27 @@
   - Dashboard metric card **Free-time alerts** + detail card `#detExposureCard` (pill HIGH if overdue, else MEDIUM; table top 15; CTA button opens Container Management on the DEM/DET tab).
   - Container Management → DEM/DET slabs tab now includes `#detExposureTabCard` with summary, filter modal (`#detExposureEdit`), reset (`#detExposureReset`) and per-overdue-row **Apply tariff** shortcut (`.detApplyFromExposure`).
 - **Verified:** new 22nd check in `test/run-tests.mjs` (**Free-time expiry alerts / dashboard**): with `as_of: '2026-12-18'`, containers `EXP-OV-0008` (1450.0000), `EXP-OV-0004` (560.0000), `EXP-SO-0003` (DUE_SOON), `EXP-UP-0030` (UPCOMING with `include_all`), `EXP-EX-EMPT` (EMPTY_RETURNED excluded); asserts count 3, overdue_count 2, due_soon_count 1, total 2010.0000, overdue 2010.0000, DEMURRAGE chargeable_days 8; `{ within_days:0, charge_type:'DETENTION' }` returns only OVERDUE and top `EXP-OV-0008` 630.0000; `include_all:true, within_days:5` count ≥4; rejects `within_days:-1` and `charge_type:'INVALID'`. `npm run smoke:ops` registers live containers, opens the DEM/DET tab, clicks **Refresh** to load the alert card, narrows with the filter modal, asserts DETENTION-only row math, resets filters, uses the apply-tariff shortcut, and checks the dashboard card + CTA. `npm test` **22/22**, `npm run smoke:ops` **PASS**.
+
+### 2.18 Owner container statement PDF/CSV export (Phase 3, item 5) — DONE
+
+- **Goal (ROADMAP Phase 3):** printable owner statement (charges, settlements, stock movements) and CSV download of container registers.
+- **Service** `src/services/container_exports.mjs`:
+  - `csvCell(v)` RFC 4180 field escaping + formula-injection guard for leading `= + - @`.
+  - `toCsv(rows)` UTF-8 BOM CSV for Excel.
+  - `ownerStatementCsv(tx, p)` returns `{ filename, csv }`: summary, stock by status, open balances, lease accrued-vs-charged, charges, settlements, container register.
+  - `ownerStatementHtml(tx, p)` returns `{ filename, html }`: A4 print stylesheet, summary cards, tables, no inline scripts, `window.print()` toolbar.
+  - `containerRegisterCsv(tx, p)` supports `containers`, `owner-containers`, `movements`, `owner-charges`, `partner-history` with optional filters (`office_id`, `status`, `job_no`, `owner_partner_id`, `container_id`, `role`).
+- **API** in `src/server.mjs`:
+  - `GET /api/containers/owner-statement.csv` and `GET /api/containers/owner-statement.html` (JSON wrappers for the UI fetch).
+  - `GET /api/containers/owner-statement/export?owner_id=&format=(html|csv)` returns `Content-Disposition: inline/attachment`.
+  - `GET /api/containers/export?register=...` returns `text/csv; charset=utf-8` with `Content-Disposition: attachment; filename="..."`.
+- **RBAC:** export routes use the same `permissionFor('GET', ...)` path as the container register (currently `read`), authenticated via cookie or Bearer in raw Fastify routes.
+- **UI** (`web/app.js`, `web/app.css`):
+  - Containers tab: **Download register CSV** button.
+  - Owners tab: **Owner statement (PDF / CSV)** button.
+  - `ownerStatementModal()` opens a printable HTML iframe, plus **Print / Save as PDF**, **Download CSV**, **Open in new tab**, **JSON data** and **Close**.
+  - `registerExportModal()` filter picker for all five register CSVs.
+- **Verified:** new 23rd check in `test/run-tests.mjs`: CSV escaping, statement CSV/HTML content, register CSVs, 401/422/404/200/RBAC. Smoke test asserts printable modal, CSV downloads, API headers and owner-containers register.
 
 ### 2.1 Container partner history & owner container register — DONE
 - Migration `src/db/container_partner_history.sql`: `cntr_partner_history` (container, movement, role OWNER/AGENT, from/to partner, notes) + view `v_owner_containers` (owner code via `cntr_owners`, holding agent, current status, job).
