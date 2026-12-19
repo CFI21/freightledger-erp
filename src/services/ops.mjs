@@ -522,6 +522,22 @@ export async function anomalies(tx) {
       }
     }
   } catch { /* drop-off alerts are advisory; never block the anomaly feed */ }
+  // 7. DEM/DET waiver requests waiting for a manager decision (maker-checker)
+  try {
+    const { listPendingWaivers } = await import('./detention_demurrage.mjs');
+    const wv = await listPendingWaivers(tx);
+    for (const w of wv) {
+      out.push({ severity: w.waiver_mode === 'FULL' ? 'HIGH' : 'MEDIUM', code: 'DET_WAIVER_PENDING', message: `Waiver ${w.waiver_mode} of ${w.waiver_requested_amount} ${w.currency} on ${w.applied_no} (${w.container_no}, ${w.charge_type}) requested by ${w.requested_by_name || 'user'} is awaiting manager approval: ${w.waiver_reason || ''}`.trim(), application_id: w.id, applied_no: w.applied_no, container_id: w.container_id });
+    }
+  } catch { /* waiver queue is advisory; never block the anomaly feed */ }
+  // 8. damage / repair records waiting for manager approval before posting
+  try {
+    const { listPendingDamageApprovals } = await import('./container_damage.mjs');
+    const da = await listPendingDamageApprovals(tx);
+    for (const d of da) {
+      out.push({ severity: 'MEDIUM', code: 'DAMAGE_APPROVAL_PENDING', message: `${d.record_no} on ${d.container_no} (${String(d.damage_type).replace(/_/g, ' ')}): repair cost ${d.cost_amount} ${d.currency} (≈${d.approval_amount_usd} USD) is awaiting manager approval before posting`, record_id: d.id, record_no: d.record_no, container_id: d.container_id, approval_amount_usd: d.approval_amount_usd });
+    }
+  } catch { /* pending approvals are advisory; never block the anomaly feed */ }
   return out;
 }
 

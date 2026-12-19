@@ -1,10 +1,10 @@
 // Demurrage & detention: tiered free-time slabs by country/port, quoted against a container
 // and applied as a tariff: the container owner can be billed (cost), the customer can be
 // billed on the Job ID (SELL), or both legs can be posted from one application.
-import { dec, fmt, fmtRate, mulRate, divRate, rate } from '../core/dec.mjs';
+import { dec, fmt, fmtRate, mulRate, divRate, rate, divRound, RATE_SCALE } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
 import { getShipment } from '../core/masters.mjs';
-import { fxRate } from '../core/gl.mjs';
+import { fxRate, createPostedVoucher } from '../core/gl.mjs';
 import { addShipmentCharge } from './ops.mjs';
 import { createOwnerCharge } from './container_owners.mjs';
 import { invoiceShipment } from './events.mjs';
@@ -416,6 +416,245 @@ export async function listApplications(tx, q = {}) {
         AND ($2::text IS NULL OR a.status=$2)
       ORDER BY a.id DESC LIMIT $3`,
     [intOrNull(q.container_id), nullIf(q.status), Number(q.limit) || 100]
+  );
+}
+
+// ---------------------------------------------------------------- WAIVER / REDUCTION WORKFLOW (maker-checker)
+// An applied tariff (cntr_det_applications) can be waived in full or reduced by a manager decision.
+// Requesting records the ask (waiver_status=REQUESTED) without touching the posted charges.
+// Approving (a different user, roles ADMIN/MANAGER — enforced by the route permission) applies the
+// reduction: the owner charge's collectible amount is cut, the open customer SELL line is cut too,
+// and a JOURNAL voucher records the write-off (best-effort; the reduction still stands without it).
+const WAIVER_ACTIONS = ['REQUEST', 'APPROVE', 'REJECT'];
+const waiverAudit = (tx, app, action, userId, before, after, note) => tx.run(
+  `INSERT INTO voucher_audit_log(voucher_id, action, user_id, before_json, after_json, note)
+   VALUES (NULL, $1, $2, $3, $4, $5)`,
+  [`DET_WAIVER_${action}`, userId || null, JSON.stringify(before || {}), JSON.stringify(after || {}), note || `${app.applied_no}${action === 'REQUEST' ? ' waiver requested' : action === 'APPROVE' ? ' waiver approved' : ' waiver rejected'}`]
+);
+const openBalance = (amount, settled) => dec(amount) - dec(settled || 0);
+
+/** Request waiving (full) or reducing (partial) an applied DEM/DET tariff. route: POST /api/containers/det-applications/:id/waive. */
+export async function requestDetentionWaiver(tx, id, p, user) {
+  const app = await tx.one(`SELECT * FROM cntr_det_applications WHERE id=$1`, [Number(id)]);
+  if (!app) fail(404, 'tariff application not found');
+  if (app.status !== 'POSTED') fail(422, `application ${app.applied_no} is ${app.status}; only POSTED applications can be waived`);
+  if (!app.charge_id) fail(422, `application ${app.applied_no} has no owner charge to waive`);
+  if (app.waiver_status === 'REQUESTED') fail(409, `a waiver for ${app.applied_no} is already awaiting approval`);
+  if (app.waiver_status === 'APPROVED') fail(409, `application ${app.applied_no} was already waived (${app.waiver_mode || 'FULL'})`);
+
+  const mode = upperOr(p.mode || (p.amount === undefined || p.amount === '' || p.amount === null ? 'FULL' : 'PARTIAL'), 'FULL');
+  if (!['FULL', 'PARTIAL'].includes(mode)) fail(422, 'mode must be FULL or PARTIAL');
+  const reason = String(p.reason || '').trim();
+  if (!reason) fail(422, 'reason is required for a waiver request');
+
+  const charge = await tx.one(`SELECT * FROM cntr_owner_charges WHERE id=$1`, [app.charge_id]);
+  if (!charge) fail(404, 'owner charge on the application not found');
+  if (charge.status === 'CANCELLED') fail(409, `owner charge on ${app.applied_no} is CANCELLED`);
+  const original = fmt(dec(charge.amount));
+  const balance = openBalance(charge.amount, charge.settled_amount);
+  if (balance <= 0n) fail(409, `owner charge on ${app.applied_no} is already fully settled`);
+
+  let requested = balance;
+  if (mode === 'PARTIAL') {
+    requested = dec(p.amount || 0);
+    if (requested <= 0n) fail(422, 'partial waiver amount must be > 0');
+    if (requested > balance) fail(422, `waiver amount ${fmt(requested)} exceeds the open owner charge balance ${fmt(balance)}`);
+  }
+
+  const row = await tx.one(
+    `UPDATE cntr_det_applications
+        SET waiver_status='REQUESTED', waiver_mode=$2, waiver_requested_amount=$3, waiver_approved_amount=NULL,
+            waiver_original_amount=$4, waiver_reason=$5, waiver_requested_by=$6, waiver_requested_at=now(),
+            waiver_decided_by=NULL, waiver_decided_at=NULL, waiver_note=NULL, waiver_voucher_id=NULL
+      WHERE id=$1 RETURNING *`,
+    [app.id, mode, fmt(requested), original, reason, user?.id || null]
+  );
+  await waiverAudit(tx, app, 'REQUEST', user?.id, { waiver_status: app.waiver_status || 'NONE' }, { waiver_status: 'REQUESTED', mode, requested_amount: fmt(requested), original_amount: original, reason }, `${app.applied_no} ${mode} waiver of ${fmt(requested)} ${app.currency} requested: ${reason}`);
+  return { application: row, requested_amount: fmt(requested), original_amount: original, mode, currency: app.currency, status: 'REQUESTED' };
+}
+
+/**
+ * Manager decision: approve (apply the reduction) or reject the waiver request.
+ * Maker-checker: the user who requested the waiver cannot approve or reject it (even an ADMIN).
+ */
+export async function decideDetentionWaiver(tx, id, p, user, approve = true) {
+  const app = await tx.one(`SELECT * FROM cntr_det_applications WHERE id=$1`, [Number(id)]);
+  if (!app) fail(404, 'tariff application not found');
+  if (app.waiver_status !== 'REQUESTED') fail(409, `application ${app.applied_no} has no waiver request awaiting approval (status ${app.waiver_status || 'NONE'})`);
+  if (app.waiver_requested_by && user?.id && app.waiver_requested_by === user.id) fail(403, 'Maker-checker: the user who requested the waiver cannot decide on it');
+  const note = nullIf(p?.note ?? p?.reason);
+
+  if (!approve) {
+    const row = await tx.one(
+      `UPDATE cntr_det_applications SET waiver_status='REJECTED', waiver_decided_by=$2, waiver_decided_at=now(), waiver_note=$3 WHERE id=$1 RETURNING *`,
+      [app.id, user?.id || null, note || 'Rejected']
+    );
+    await waiverAudit(tx, app, 'REJECT', user?.id, { waiver_status: 'REQUESTED' }, { waiver_status: 'REJECTED', note: note || 'Rejected' }, `${app.applied_no} waiver request rejected`);
+    return { application: row, status: 'REJECTED', waiver_note: row.waiver_note };
+  }
+
+  if (!app.charge_id) fail(422, `application ${app.applied_no} has no owner charge to waive`);
+  const charge = await tx.one(`SELECT * FROM cntr_owner_charges WHERE id=$1`, [app.charge_id]);
+  if (!charge) fail(404, 'owner charge on the application not found');
+  if (charge.status === 'CANCELLED') fail(409, `owner charge on ${app.applied_no} is CANCELLED`);
+  const balance = openBalance(charge.amount, charge.settled_amount);
+  if (balance <= 0n) fail(409, `owner charge on ${app.applied_no} is already fully settled`);
+  const mode = app.waiver_mode || 'FULL';
+  const approved = mode === 'FULL' ? balance : dec(app.waiver_requested_amount || 0);
+  if (approved <= 0n) fail(422, 'approved waiver amount must be > 0');
+  if (approved > balance) fail(422, `approved waiver ${fmt(approved)} exceeds the open owner charge balance ${fmt(balance)}`);
+
+  const isFull = approved === balance;
+  const chargeAmountBefore = dec(charge.amount);
+  const wvChargeCode = app.charge_type === 'DEMURRAGE' ? 'DEM' : 'DET';
+  const before = { charge_amount: fmt(chargeAmountBefore), settled_amount: fmt(dec(charge.settled_amount)), status: charge.status, waiver_status: 'REQUESTED' };
+  let voucher = null;
+  let journalNote = null;
+  try {
+    const vDate = todayStr();
+    const fx = app.currency === 'USD' ? '1' : fmtRate(await fxRate(tx, app.currency, 'USD', vDate));
+    const chargeCode = wvChargeCode;
+    const cc = await tx.one(`SELECT rev_account, cost_account FROM charge_codes WHERE code=$1`, [chargeCode]);
+    // A waiver reduces what we owe the owner: TO_OWNER (cost) -> Dr 2100 Trade payables / Cr cost account.
+    // A FROM_OWNER (refund) charge is mirrored: Dr cost account / Cr 2100.
+    const toOwner = charge.direction !== 'FROM_OWNER';
+    const costAcctOnCredit = toOwner;
+    const lines = [
+      { account_code: '2100', debit: toOwner ? fmt(approved) : '0', credit: toOwner ? '0' : fmt(approved), description: `${chargeCode} waiver ${app.applied_no} — owner settlement reduced`, partner_id: charge.party_id || null, fx_rate: fx },
+      { account_code: cc?.cost_account || '5110', debit: costAcctOnCredit ? '0' : fmt(approved), credit: costAcctOnCredit ? fmt(approved) : '0', description: `${chargeCode} waiver ${app.applied_no} — reversal of estimated cost`, shipment_id: app.shipment_id || null, fx_rate: fx },
+    ];
+    const v = await createPostedVoucher(tx, {
+      voucher_type: 'JOURNAL', voucher_date: vDate, office_id: app.office_id || 1, currency: app.currency, fx_rate: fx,
+      description: `${mode === 'FULL' ? 'Full' : 'Partial'} ${chargeCode} waiver ${app.applied_no} · ${app.container_no || ''}`.trim(),
+      source_module: 'DET_WAIVER', source_ref: app.applied_no, shipment_id: app.shipment_id || null, partner_id: charge.party_id || null,
+      created_by: user?.id, idempotency_key: `detwv:${app.id}`,
+      metadata: { application_id: app.id, applied_no: app.applied_no, mode, approved_amount: fmt(approved), currency: app.currency },
+    }, lines, user);
+    voucher = v;
+    journalNote = v.status === 'POSTED' ? `voucher ${v.voucher_no}` : `voucher ${v.voucher_no} (${v.status})`;
+  } catch (e) {
+    if (process.env.ERP_DEBUG) console.error('waiver voucher failed:', e);
+    journalNote = `waiver voucher not posted: ${e.message}`;
+  }
+
+  const newAmount = dec(charge.amount) - approved;
+  const newStatus = newAmount === 0n ? 'CANCELLED' : (dec(charge.settled_amount) > 0n ? 'PARTIAL' : 'OPEN');
+  await tx.run(`UPDATE cntr_owner_charges SET amount=$2, status=$3 WHERE id=$1`, [charge.id, fmt(newAmount), newStatus]);
+  // keep the owner charge's Job COST line in step (if the charge was pushed to a Job)
+  if (charge.charge_id) await tx.run(`UPDATE shipment_charges SET amount=CASE WHEN amount > $2 THEN amount - $2 ELSE 0 END, unit_rate=CASE WHEN amount > $2 THEN amount - $2 ELSE 0 END WHERE id=$1 AND status NOT IN ('INVOICED','PAID','CANCELLED')`, [charge.charge_id, fmt(approved)]).catch(() => {});
+
+  // customer leg: reduce the SELL line with the same ratio so the next invoice bills the reduced amount.
+  // If the customer leg was already invoiced (INVOICED/PAID), the excess is credited back with a
+  // CREDIT_NOTE voucher (Dr revenue + VAT / Cr AR) and the SELL line is cut to the remaining amount.
+  let customer_charge = null;
+  if (app.customer_charge_id) {
+    const sc = await tx.one(`SELECT * FROM shipment_charges WHERE id=$1`, [app.customer_charge_id]);
+    if (sc) {
+      const scBefore = dec(sc.amount);
+      const newCust = chargeAmountBefore > 0n ? divRound((scBefore * (chargeAmountBefore - approved) * 10000n) / chargeAmountBefore, 10000n) : scBefore;
+      const excess = scBefore - newCust;
+      const isOpen = sc.status === 'WIP' || sc.status === 'DISPUTED';
+      if (excess <= 0n) {
+        customer_charge = { id: sc.id, amount_before: fmt(scBefore), amount_after: fmt(scBefore), status: sc.status, credit_note: null };
+      } else if (isOpen) {
+        // open (WIP) line: just reduce it in place
+        if (newCust <= 0n) {
+          await tx.run(`UPDATE shipment_charges SET amount='0', unit_rate='0', status='CANCELLED', description = COALESCE(description,'') || $2 WHERE id=$1`, [sc.id, ` · waiver ${fmt(approved)} ${app.currency} (${app.applied_no})`]);
+        } else {
+          await tx.run(`UPDATE shipment_charges SET amount=$2, unit_rate=$2, description = COALESCE(description,'') || $3 WHERE id=$1`, [sc.id, fmt(newCust), ` · waiver ${fmt(approved)} ${app.currency} (${app.applied_no})`]);
+        }
+        await tx.run(`UPDATE cntr_det_applications SET customer_amount=$2 WHERE id=$1`, [app.id, fmt(newCust)]);
+        customer_charge = { id: sc.id, amount_before: fmt(scBefore), amount_after: fmt(newCust), status: newCust <= 0n ? 'CANCELLED' : sc.status, credit_note: null };
+      } else if (sc.status === 'INVOICED' || sc.status === 'PAID') {
+        // already billed: credit the customer for the waived excess and cut the line to the remaining amount
+        let creditNote = null;
+        try {
+          const s = await tx.one(`SELECT * FROM shipments WHERE id=$1`, [sc.shipment_id]);
+          if (s) {
+            const office = await tx.one(`SELECT * FROM offices WHERE id=$1`, [s.office_id]);
+            const vatRate = dec(office?.vat_rate || 0);
+            const cc = await tx.one(`SELECT * FROM charge_codes WHERE code=$1`, [sc.charge_code]);
+            const revAcct = cc?.rev_account || '4130';
+            const vat = cc?.is_taxable === false ? 0n : mulRate(excess, fmt(vatRate));
+            const fx = fmtRate(s.exchange_rate_cust);
+            const vDate = todayStr();
+            const cnLines = [
+              { account_code: revAcct, debit: fmt(excess), credit: '0', partner_id: s.customer_id, shipment_id: s.id, description: `DEM/DET waiver ${app.applied_no} — revenue credit ${sc.charge_code}` },
+              { account_code: '1100', debit: '0', credit: fmt(excess + vat), partner_id: s.customer_id, shipment_id: s.id, description: `DEM/DET waiver ${app.applied_no} — customer credit` },
+            ];
+            if (vat > 0n) cnLines.push({ account_code: '2310', debit: fmt(vat), credit: '0', partner_id: s.customer_id, shipment_id: s.id, description: `Output VAT reversal ${wvChargeCode} waiver ${app.applied_no}`, tax_code: 'OUTPUT_VAT' });
+            const cnVoucher = await createPostedVoucher(tx, {
+              voucher_type: 'CREDIT_NOTE', voucher_date: vDate, office_id: s.office_id, currency: s.currency, fx_rate: fx,
+              description: `Credit note — ${wvChargeCode} waiver ${app.applied_no} ${fmt(approved)} ${app.currency} on ${s.job_no}`,
+              source_module: 'DET_WAIVER', source_ref: app.applied_no, shipment_id: s.id, partner_id: s.customer_id, created_by: user?.id,
+              idempotency_key: `detwvcn:${app.id}`, metadata: { application_id: app.id, applied_no: app.applied_no, excess: fmt(excess), vat: fmt(vat) },
+            }, cnLines, user);
+            // negative SELL line tracking the credit note (already invoiced) so job costing stays in step
+            if (cnVoucher.status === 'POSTED') {
+              const sFx = dec(s.exchange_rate_cust || 1);
+              await tx.run(
+                `INSERT INTO shipment_charges(shipment_id, charge_code, description, layer, charge_type, source_type, source_ref, account_code, qty, unit_rate, amount, amount_ccy, doc_currency, doc_fx_rate, amount_base, base_fx_rate, status, jv_id, created_by)
+                 VALUES ($1,$2,$3,'SELL','ACTUAL','ADJUSTMENT',$4,$5,1,$6,$6,$6,$7,1,$8,$9,'INVOICED',$10,$11)`,
+                [s.id, sc.charge_code, `Credit note — ${wvChargeCode} waiver ${app.applied_no} on ${sc.charge_code} (${fmt(excess)} ${s.currency})`, cnVoucher.voucher_no, revAcct, fmt(-excess), s.currency, fmt(mulRate(-excess, fmt(sFx))), fmtRate(sFx), cnVoucher.id, user?.id || null]
+              );
+            }
+            creditNote = { id: cnVoucher.id, voucher_no: cnVoucher.voucher_no, status: cnVoucher.status, amount: fmt(excess), vat: fmt(vat), currency: s.currency, total_credit: fmt(excess + vat) };
+          }
+        } catch (e) {
+          if (process.env.ERP_DEBUG) console.error('waiver credit note failed:', e);
+          creditNote = { error: `credit note not posted: ${e.message}` };
+        }
+        if (newCust <= 0n) {
+          await tx.run(`UPDATE shipment_charges SET amount='0', unit_rate='0', status='CANCELLED', description = COALESCE(description,'') || $2 WHERE id=$1`, [sc.id, ` · waiver ${fmt(approved)} ${app.currency} (${app.applied_no})`]);
+        } else {
+          await tx.run(`UPDATE shipment_charges SET amount=$2, unit_rate=$2, description = COALESCE(description,'') || $3 WHERE id=$1`, [sc.id, fmt(newCust), ` · waiver ${fmt(approved)} ${app.currency} (${app.applied_no})`]);
+        }
+        await tx.run(`UPDATE cntr_det_applications SET customer_amount=$2 WHERE id=$1`, [app.id, fmt(newCust)]);
+        customer_charge = { id: sc.id, amount_before: fmt(scBefore), amount_after: fmt(newCust), status: newCust <= 0n ? 'CANCELLED' : sc.status, credit_note: creditNote };
+      } else {
+        customer_charge = { id: sc.id, amount_before: fmt(scBefore), amount_after: fmt(scBefore), status: sc.status, credit_note: null, note: `customer charge is ${sc.status}; not changed` };
+      }
+    }
+  }
+
+  const journal = { charge_amount_before: before.charge_amount, charge_amount_after: fmt(newAmount), charge_status: newStatus, voucher_id: voucher?.id || null, voucher_no: voucher?.voucher_no || null, voucher_status: voucher?.status || null, note: journalNote, customer_charge };
+  const row = await tx.one(
+    `UPDATE cntr_det_applications
+        SET waiver_status='APPROVED', waiver_approved_amount=$2, waiver_decided_by=$3, waiver_decided_at=now(), waiver_note=$4,
+            waiver_voucher_id=$5, waiver_journal=$6::jsonb
+      WHERE id=$1 RETURNING *`,
+    [app.id, fmt(approved), user?.id || null, note || 'Approved', voucher?.id || null, JSON.stringify(journal)]
+  );
+  await waiverAudit(tx, app, 'APPROVE', user?.id, before, { waiver_status: 'APPROVED', approved_amount: fmt(approved), ...journal }, `${app.applied_no} ${mode} waiver of ${fmt(approved)} ${app.currency} approved${note ? `: ${note}` : ''}`);
+  return { application: row, status: 'APPROVED', mode, approved_amount: fmt(approved), currency: app.currency, owner_charge: { id: charge.id, amount_before: before.charge_amount, amount_after: fmt(newAmount), status: newStatus }, customer_charge, voucher: voucher ? { id: voucher.id, voucher_no: voucher.voucher_no, status: voucher.status } : null, journal_note: journalNote };
+}
+export const approveDetentionWaiver = (tx, id, p, user) => decideDetentionWaiver(tx, id, p, user, true);
+export const rejectDetentionWaiver = (tx, id, p, user) => decideDetentionWaiver(tx, id, p, user, false);
+
+/** Waiver audit trail for one application (or the latest requests when no id is given). */
+export async function listWaiverAudit(tx, q = {}) {
+  return tx.q(
+    `SELECT l.id, l.voucher_id, l.action, l.user_id, u.username, l.before_json, l.after_json, l.note, l.at
+       FROM voucher_audit_log l LEFT JOIN users u ON u.id=l.user_id
+      WHERE l.voucher_id IS NULL AND l.action LIKE 'DET_WAIVER_%'
+        AND ($1::text IS NULL OR l.note LIKE $1)
+      ORDER BY l.id DESC LIMIT $2`,
+    [q.applied_no ? `${q.applied_no} %` : null, Number(q.limit) || 100]
+  );
+}
+
+/** Pending waiver requests (manager queue) with container + amount context. */
+export async function listPendingWaivers(tx) {
+  return tx.q(
+    `SELECT a.*, c.container_no, o.owner_code, s.job_no, fo.code office_code, ur.username requested_by_name
+       FROM cntr_det_applications a
+       JOIN cntr_containers c ON c.id=a.container_id
+       LEFT JOIN cntr_owners o ON o.id=a.owner_id
+       LEFT JOIN shipments s ON s.id=a.shipment_id
+       LEFT JOIN offices fo ON fo.id=a.office_id
+       LEFT JOIN users ur ON ur.id=a.waiver_requested_by
+      WHERE a.waiver_status='REQUESTED'
+      ORDER BY a.waiver_requested_at DESC NULLS LAST, a.id DESC`
   );
 }
 

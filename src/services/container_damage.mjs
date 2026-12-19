@@ -2,9 +2,10 @@
 // Each record names who PAYS the repair cost (payer_role) and who COLLECTS the recharge
 // (collector_role): OWNER, AGENT or COMPANY (us). Posting pushes the cost / revenue to the
 // owner ledger, the agent recovery track and the Job ID (REP charge code, SELL + COST layers).
-import { dec, fmt } from '../core/dec.mjs';
+import { dec, fmt, divRound, mulRate, today } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
 import { getOffice, getShipment } from '../core/masters.mjs';
+import { fxRate } from '../core/gl.mjs';
 import { addShipmentCharge } from './ops.mjs';
 import { createOwnerCharge } from './container_owners.mjs';
 
@@ -15,6 +16,26 @@ const ROLES = ['OWNER', 'AGENT', 'COMPANY'];
 const nullIf = (v) => (v === '' || v === undefined || v === null ? null : v);
 const intOrNull = (v) => (v === '' || v === undefined || v === null ? null : Number(v));
 const upperOr = (v, fallback) => (v ? String(v).toUpperCase() : fallback);
+
+// ---------------------------------------------------------------- approval threshold (maker-checker)
+const THRESHOLD_KEY = 'damage_approval_threshold_usd';
+const DEFAULT_THRESHOLD_USD = '1000';
+/** Current gate: USD-equivalent amount at/above which a damage record needs manager approval (0 = gate off). */
+export async function damageApprovalThreshold(tx) {
+  const row = await tx.one(`SELECT value FROM app_settings WHERE key=$1`, [THRESHOLD_KEY]).catch(() => null);
+  const raw = row?.value ?? process.env.DAMAGE_APPROVAL_THRESHOLD_USD ?? DEFAULT_THRESHOLD_USD;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return dec(DEFAULT_THRESHOLD_USD);
+  return dec(String(Math.round(n * 10000) / 10000));
+}
+/** USD-equivalent of the larger of repair cost / recharge (what the approval threshold is checked against). */
+async function damageUsdBase(tx, cost, revenue, currency, dateStr) {
+  const big = cost > revenue ? cost : revenue;
+  if (big <= 0n) return 0n;
+  const fx = await fxRate(tx, upperOr(currency, 'USD'), 'USD', dateStr || today());
+  return dec(mulRate(big, fx));
+}
+const needsApproval = (usdBase, threshold) => dec(threshold) > 0n && usdBase >= dec(threshold);
 
 async function findContainer(tx, p) {
   const c = p.container_id
@@ -30,7 +51,8 @@ export async function listDamageRepairs(tx, q = {}) {
             o.owner_code, op.code owner_partner_code, op.name owner_name,
             ap.code agent_code, ap.name agent_name,
             pp.code payer_partner_code, cp.code collector_partner_code,
-            s.job_no, fo.code office_code
+            s.job_no, fo.code office_code,
+            ub.username approval_requested_by_name, ud.username approval_decided_by_name
        FROM cntr_damage_repairs d
        JOIN cntr_containers c ON c.id=d.container_id
        LEFT JOIN cntr_owners o ON o.id=d.owner_id
@@ -40,12 +62,15 @@ export async function listDamageRepairs(tx, q = {}) {
        LEFT JOIN partners cp ON cp.id=d.collector_partner_id
        LEFT JOIN shipments s ON s.id=d.shipment_id
        LEFT JOIN offices fo ON fo.id=d.office_id
+       LEFT JOIN users ub ON ub.id=d.approval_requested_by
+       LEFT JOIN users ud ON ud.id=d.approval_decided_by
       WHERE ($1::bigint IS NULL OR d.container_id=$1)
         AND ($2::text IS NULL OR d.status=$2)
         AND ($3::text IS NULL OR d.payer_role=$3)
         AND ($4::text IS NULL OR d.collector_role=$4)
+        AND ($6::text IS NULL OR d.approval_status=$6)
       ORDER BY d.id DESC LIMIT $5`,
-    [intOrNull(q.container_id), nullIf(q.status), nullIf(q.payer_role), nullIf(q.collector_role), Number(q.limit) || 100]
+    [intOrNull(q.container_id), nullIf(q.status), nullIf(q.payer_role), nullIf(q.collector_role), Number(q.limit) || 100, nullIf(q.approval_status)]
   );
 }
 
@@ -88,24 +113,59 @@ export async function createDamageRepair(tx, p, user) {
   const partnerFor = (role) => (role === 'OWNER' ? owner.partner_id : role === 'AGENT' ? agent.id : null);
   const n = await tx.val(`SELECT COUNT(*)::int FROM cntr_damage_repairs`);
   const recordNo = `DR-${new Date().getFullYear()}-${String(Number(n) + 1).padStart(5, '0')}`;
+  const currency = upperOr(p.currency, owner?.currency || 'USD');
+  const reportDate = nullIf(p.report_date) || today();
+  // Approval gate: records whose cost/recharge reaches the USD threshold start as PENDING (maker-checker).
+  const threshold = await damageApprovalThreshold(tx);
+  const usdBase = await damageUsdBase(tx, cost, revenue, currency, reportDate);
+  const approvalStatus = needsApproval(usdBase, threshold) ? 'PENDING' : 'NOT_REQUIRED';
 
   const record = await tx.one(
     `INSERT INTO cntr_damage_repairs(
        record_no, container_id, owner_id, agent_partner_id, shipment_id, office_id,
        report_date, damage_type, severity, description, location, status, repair_vendor, repaired_at,
        currency, cost_amount, revenue_amount, payer_role, collector_role,
-       payer_partner_id, collector_partner_id, notes, created_by
-     ) VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7::date, CURRENT_DATE),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+       payer_partner_id, collector_partner_id, notes, created_by,
+       approval_status, approval_amount_usd, approval_threshold, approval_requested_by, approval_requested_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7::date, CURRENT_DATE),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,
+       $24,$25,$26,$27,$28)
      RETURNING *`,
     [
       recordNo, c.id, owner?.id || null, agent?.id || null, shipment?.id || c.shipment_id || null, office?.id || c.current_office_id || null,
       nullIf(p.report_date), damageType, severity, description, nullIf(p.location), status, nullIf(p.repair_vendor), nullIf(p.repaired_at),
-      upperOr(p.currency, owner?.currency || 'USD'), fmt(cost), fmt(revenue), payerRole, collectorRole,
+      currency, fmt(cost), fmt(revenue), payerRole, collectorRole,
       partnerFor(payerRole), partnerFor(collectorRole), nullIf(p.notes), user?.id || null,
+      approvalStatus, fmt(usdBase), fmt(threshold), approvalStatus === 'PENDING' ? user?.id || null : null, approvalStatus === 'PENDING' ? new Date().toISOString() : null,
     ]
   );
   return record;
 }
+
+/**
+ * Manager decision on a damage record: approve (posting allowed) or reject (posting blocked).
+ * Maker-checker: the user who recorded / requested the approval cannot decide on it (even an ADMIN).
+ */
+export async function decideDamageApproval(tx, id, p, user, approve = true) {
+  const d = await tx.one(`SELECT * FROM cntr_damage_repairs WHERE id=$1`, [Number(id)]);
+  if (!d) fail(404, 'damage record not found');
+  if (d.approval_status === 'NOT_REQUIRED') fail(409, `damage record ${d.record_no} does not need approval`);
+  if (d.approval_status !== 'PENDING') fail(409, `damage record ${d.record_no} approval is already ${d.approval_status}`);
+  if (d.status === 'SETTLED' || d.status === 'WAIVED') fail(409, `damage record ${d.record_no} is already ${d.status}`);
+  const requester = d.approval_requested_by || d.created_by;
+  if (requester && user?.id && requester === user.id) {
+    fail(403, 'Maker-checker: the user who requested the approval cannot decide on it');
+  }
+  const note = nullIf(p?.note ?? p?.reason);
+  const row = await tx.one(
+    `UPDATE cntr_damage_repairs
+        SET approval_status=$2, approval_decided_by=$3, approval_decided_at=now(), approval_note=$4, updated_at=now()
+      WHERE id=$1 RETURNING *`,
+    [d.id, approve ? 'APPROVED' : 'REJECTED', user?.id || null, note || (approve ? 'Approved' : 'Rejected')]
+  );
+  return row;
+}
+export const approveDamageRepair = (tx, id, p, user) => decideDamageApproval(tx, id, p, user, true);
+export const rejectDamageRepair = (tx, id, p, user) => decideDamageApproval(tx, id, p, user, false);
 
 /** Post the cost and revenue sides of a damage/repair record to owner, agent and Job ID. */
 export async function postDamageRepair(tx, id, p, user) {
@@ -113,9 +173,26 @@ export async function postDamageRepair(tx, id, p, user) {
   if (!d) fail(404, 'damage record not found');
   if (d.status === 'SETTLED') fail(409, `damage record ${d.record_no} is already posted`);
   if (d.status === 'WAIVED') fail(409, `damage record ${d.record_no} is waived`);
+  if (d.approval_status === 'PENDING') fail(409, `damage record ${d.record_no} is awaiting manager approval before posting`);
+  if (d.approval_status === 'REJECTED') fail(409, `damage record ${d.record_no} was rejected by the approver; it cannot be posted`);
   const cost = dec(d.cost_amount);
   const revenue = dec(d.revenue_amount);
   if (cost <= 0n && revenue <= 0n) fail(422, 'cost_amount or revenue_amount must be > 0 before posting');
+  // Threshold raised after the record was saved: re-check against the current threshold and park it
+  // for approval instead of posting (returns { approval_required: true } rather than throwing, so
+  // the caller can show the parked state without losing the response).
+  const thresholdNow = await damageApprovalThreshold(tx);
+  const usdNow = await damageUsdBase(tx, cost, revenue, d.currency, d.report_date);
+  if (d.approval_status === 'NOT_REQUIRED' && needsApproval(usdNow, thresholdNow)) {
+    const parked = await tx.one(
+      `UPDATE cntr_damage_repairs
+          SET approval_status='PENDING', approval_amount_usd=$2, approval_threshold=$3,
+              approval_requested_by=$4, approval_requested_at=now(), updated_at=now()
+        WHERE id=$1 RETURNING *`,
+      [d.id, fmt(usdNow), fmt(thresholdNow), user?.id || null]
+    );
+    return { record: parked, postings: null, warnings: [], approval_required: true, approval_threshold_usd: fmt(thresholdNow), approval_amount_usd: fmt(usdNow) };
+  }
 
   const c = await tx.one(`SELECT * FROM cntr_containers WHERE id=$1`, [d.container_id]);
   const owner = d.owner_id ? await tx.one(`SELECT * FROM cntr_owners WHERE id=$1`, [d.owner_id]) : null;
@@ -195,6 +272,25 @@ export async function postDamageRepair(tx, id, p, user) {
     [d.id, nullIf(p?.notes)]
   );
   return { record, postings, warnings };
+}
+
+/** Pending damage approvals (the manager approval queue) with record + container context. */
+export async function listPendingDamageApprovals(tx) {
+  return tx.q(
+    `SELECT d.*, c.container_no, c.container_type, o.owner_code, op.code owner_partner_code, op.name owner_name,
+            ap.code agent_code, s.job_no, fo.code office_code,
+            ub.username approval_requested_by_name
+       FROM cntr_damage_repairs d
+       JOIN cntr_containers c ON c.id=d.container_id
+       LEFT JOIN cntr_owners o ON o.id=d.owner_id
+       LEFT JOIN partners op ON op.id=o.partner_id
+       LEFT JOIN partners ap ON ap.id=d.agent_partner_id
+       LEFT JOIN shipments s ON s.id=d.shipment_id
+       LEFT JOIN offices fo ON fo.id=d.office_id
+       LEFT JOIN users ub ON ub.id=d.approval_requested_by
+      WHERE d.approval_status='PENDING'
+      ORDER BY d.id DESC`
+  );
 }
 
 /** Cost & revenue split per owner and per agent across all damage/repair records. */

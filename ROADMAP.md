@@ -1,6 +1,6 @@
 # ROADMAP.md — FreightLedger ERP
 
-> Last updated: **2026-12-18** (commit `77e4ea3` plus production auth/RBAC commit). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
+> Last updated: **2026-12-19** (Phase 3 complete — 8 of 8). Items marked `[x]` are shipped and verified (see `PROGRESS.md`). Items marked `[ ]` are **not implemented yet** — they are proposals, not commitments.
 > Working rules and conventions: `AGENTS.md`. Status snapshot: `PROGRESS.md`.
 
 ## Phase 0 — Foundation & accounting core — SHIPPED
@@ -41,7 +41,7 @@
 - [x] Container journey starting from acquisition: purchase, exchange, lease or one-way lease (`POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal) — shipped in `14bf61d`
 - [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
 
-## Phase 3 — NVOCC billing depth — IN PROGRESS (6 of 8 done)
+## Phase 3 — NVOCC billing depth — DONE (8 of 8 done)
 
 - [x] **Customer-side DEM/DET billing** — shipped in `b84879a`.
 - [x] **Customer DEM/DET FX conversion** — shipped in this commit.
@@ -51,8 +51,10 @@
 - [x] **Owner container statement PDF/CSV export** — printable owner statement (charges, settlements, stock movements) and CSV download of container registers.
 - [x] **Acquisition cost posting & one-way drop-off settlement** — `POST /api/containers/acquisition-cost` capitalises `PURCHASE`/`EXCHANGE` cost to **1400 Container Fleet (asset)** against 1220 Bank (cash) or 2100 AP (credit) — maker-checker parks vouchers ≥ USD 2,500 as `PENDING_APPROVAL`; `ONE_WAY` lease fees become a `LEASE_RENT` TO_OWNER owner charge to the lessor (charge code `OWF` → cost 5175, optional Job COST line); `GET /api/containers/one-way-dropoff` flags one-way containers past their `return_office_id` drop-off deadline (`OVERDUE`/`DUE_SOON`/`AT_DROP_OFF`) and `anomalies()` raises `ONE_WAY_DROPOFF_OVERDUE`/`DUE_SOON`; cards `#acqCostCard` + `#oneWayDropOffCard`, dashboard card `#oneWayDropoffCard`, Governance pending-approval card. *(this commit)*
   - Acceptance: purchase creates an asset entry (Dr 1400 / Cr 1220|2100); one-way lease fee posts an owner charge; overdue drop-off appears in alerts. Verified by test #24 + smoke (`preview/container-acquisition.png`, `preview/container-dropoff.png`).
-- [ ] **Demurrage waiver / approval workflow** — waive or reduce a DEM/DET application with manager approval (maker-checker), audit trail.
-- [ ] **Damage repair approval** — optional manager approval before posting damage costs above a threshold.
+- [x] **Demurrage waiver / approval workflow** — `POST /api/containers/det-applications/:id/waive` (maker) requests a `FULL` or `PARTIAL` waiver of the open owner charge with a mandatory reason; `POST …/:id/waive/approve` and `…/:id/waive/reject` are manager decisions (maker-checker, **403** for the requester) that reduce/cancel the owner charge (`cntr_owner_charges`), the Job COST line and the customer SELL line proportionally, best-effort journal voucher `DET_WAIVER` (Dr 2100 / Cr 5110), and write `DET_WAIVER_REQUEST|APPROVE|REJECT` rows to `voucher_audit_log`. `GET /api/containers/det-waivers` returns `{pending, audit}`. Anomaly `DET_WAIVER_PENDING`. UI: DEM/DET tab **Waiver** column + `#detWaiverPendingCard`, Governance card. *(this commit)*
+  - Acceptance: request → approve/reject reduces the owner charge and customer charge, posts a balanced voucher, audit trail ordered; verified by test #25 + smoke (`preview/container-det-waiver.png`).
+- [x] **Damage repair approval** — threshold `app_settings.damage_approval_threshold_usd` (default **1000**, `0` disables); repairs whose USD base (max of cost/revenue × FX) reaches the threshold are created `PENDING` (`approval_status`), cannot be posted (`409`), and need a manager decision via `POST /api/containers/damage-repairs/:id/approve|reject` (maker-checker, 403 for requester; rejected records cannot be posted). `GET /api/containers/damage-approvals` → `{pending, threshold_usd}`. Anomaly `DAMAGE_APPROVAL_PENDING`. UI: Damage tab **Approval** column + `#dmgApprovalPendingCard`, Governance card. *(this commit)*
+  - Acceptance: a 1500 USD repair parks as PENDING, post blocked, self-approve 403, manager approve → post settles; verified by test #25 + smoke (`preview/container-damage-approval.png`).
 
 ## Phase 4 — NVOCC product model — PLANNED
 

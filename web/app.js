@@ -14,7 +14,7 @@ const state = {
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
-  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrAcqRegister: null, cntrDropOff: null, cntrDropOffParams: {}, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
+  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrAcqRegister: null, cntrDropOff: null, cntrDropOffParams: {}, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, cntrDetWaivers: { pending: [], audit: [] }, cntrDamageApprovals: { pending: [], threshold_usd: '1000' }, containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
@@ -391,6 +391,8 @@ async function refresh() {
     get('/api/containers/damage-summary').then((d) => state.cntrDamageSummary = d).catch(() => { state.cntrDamageSummary = { by_owner: [], by_agent: [] }; }),
     get('/api/containers/acquisition-cost?limit=200').then((d) => state.cntrAcqRegister = d).catch(() => { state.cntrAcqRegister = { containers: [], counts: {}, total: 0 }; }),
     get('/api/containers/one-way-dropoff' + dropOffQuery()).then((d) => state.cntrDropOff = d).catch(() => { state.cntrDropOff = { containers: [], count: 0, overdue_count: 0 }; }),
+    get('/api/containers/det-waivers?limit=100').then((d) => state.cntrDetWaivers = d).catch(() => { state.cntrDetWaivers = { pending: [], audit: [] }; }),
+    get('/api/containers/damage-approvals').then((d) => state.cntrDamageApprovals = d).catch(() => { state.cntrDamageApprovals = { pending: [], threshold_usd: '1000' }; }),
   ];
   if (state.view === 'governance') jobs.push(get('/api/auth/users').then((d) => state.authUsers = d.users).catch(() => { state.authUsers = []; }));
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
@@ -833,9 +835,19 @@ function renderGovernance() {
   const acqNote = acqPending.length
     ? `<div class="card" style="margin-bottom:14px" id="acqPendingCard"><h2>Acquisition vouchers awaiting approval <span class="pill MEDIUM">${acqPending.length}</span></h2><p class="delta" style="margin:0 0 8px">Purchase / exchange acquisition postings of USD 2,500 or more park here (maker-checker). Approve the voucher in the queue below to post it — the container's posting register flips to POSTED automatically.</p><div class="scroll"><table><thead><tr><th>Container</th><th>Acquired by</th><th class="num">Cost</th><th>Voucher</th><th>Posting</th></tr></thead><tbody>${acqPending.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(String(c.acquisition_type || '').replace('_', '-'))}</td><td class="num">${esc(money(c.acquisition_cost, c.acquisition_currency || ''))}</td><td>${c.voucher_no ? `<b>${esc(c.voucher_no)}</b>` : '—'}</td><td><span class="pill ${esc(String(c.posting_status).toLowerCase())}">${esc(String(c.posting_status).replace(/_/g, ' '))}</span></td></tr>`).join('')}</tbody></table></div></div>`
     : '';
+  const wvPending = state.cntrDetWaivers?.pending || [];
+  const dmgPending = state.cntrDamageApprovals?.pending || [];
+  const wvNote = wvPending.length
+    ? `<div class="card" style="margin-bottom:14px" id="govWaiverCard"><h2>DEM/DET waivers awaiting approval <span class="pill MEDIUM">${wvPending.length}</span></h2><p class="delta" style="margin:0 0 8px">Requested in the Containers → DEM/DET tab. Open that tab to approve or reject (a different manager / admin).</p><div class="scroll"><table><thead><tr><th>Applied no</th><th>Container</th><th>Type</th><th>Mode</th><th class="num">Requested</th><th>Reason</th><th>Requested by</th></tr></thead><tbody>${wvPending.map((w) => `<tr><td><b>${esc(w.applied_no)}</b></td><td>${esc(w.container_no)}</td><td>${esc(w.charge_type)}</td><td>${esc(w.waiver_mode || '')}</td><td class="num">${esc(money(w.waiver_requested_amount, w.currency))}</td><td>${esc(w.waiver_reason || '—')}</td><td>${esc(w.requested_by_name || '—')}</td></tr>`).join('')}</tbody></table></div></div>`
+    : '';
+  const dmgNote = dmgPending.length
+    ? `<div class="card" style="margin-bottom:14px" id="govDamageCard"><h2>Damage repairs awaiting approval <span class="pill MEDIUM">${dmgPending.length}</span></h2><p class="delta" style="margin:0 0 8px">Repair cost / recharge at or above USD ${esc(state.cntrDamageApprovals?.threshold_usd || '1000')} (USD-equivalent) needs a manager decision before posting. Open Containers → Damage &amp; repair to approve or reject.</p><div class="scroll"><table><thead><tr><th>Record</th><th>Container</th><th>Damage</th><th class="num">Cost</th><th class="num">≈ USD</th><th>Requested by</th></tr></thead><tbody>${dmgPending.map((d) => `<tr><td><b>${esc(d.record_no)}</b></td><td>${esc(d.container_no)}</td><td>${esc(String(d.damage_type).replace(/_/g, ' '))}</td><td class="num">${esc(money(d.cost_amount, d.currency))}</td><td class="num">${esc(money(d.approval_amount_usd))}</td><td>${esc(d.approval_requested_by_name || '—')}</td></tr>`).join('')}</tbody></table></div></div>`
+    : '';
   $('#view-governance').innerHTML = `
     <div class="page-head"><div><h1>Governance & Audit</h1><p>Maker-checker · immutable posted vouchers · period locks · full before/after diff</p></div></div>
     ${acqNote}
+    ${wvNote}
+    ${dmgNote}
     <div class="grid two">
       <div class="card"><h2>Voucher queue</h2><div class="scroll"><table><thead><tr><th>No</th><th>Type</th><th>Status</th><th class="num">Debit</th><th></th></tr></thead><tbody>${state.vouchers.slice(0, 60).map((v) => `<tr><td><a href="#" class="vlink" data-id="${v.id}">${esc(v.voucher_no)}</a></td><td>${esc(v.voucher_type)}</td><td><span class="pill ${esc(v.status)}">${esc(v.status)}</span></td><td class="num">${esc(money(v.total_debit))}</td><td class="actions">${v.status === 'PENDING_APPROVAL' ? `<button class="btn approve" data-id="${v.id}">Approve</button>` : ''}${v.status === 'POSTED' ? `<button class="btn quiet reverse" data-id="${v.id}">Reverse</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>
       <div class="card"><h2>Period control</h2><div class="form-row"><label class="field">Period<select id="period">${state.meta.fiscal_periods.map((p) => `<option value="${esc(p.period)}">${esc(p.period)} — ${esc(p.status)}</option>`).join('')}</select></label><button class="btn quiet" id="lockPeriod">Lock</button><button class="btn quiet" id="unlockPeriod">Reopen</button></div>
@@ -1367,6 +1379,50 @@ const detSlabFields = (extra = []) => [
   ...extra,
 ];
 
+// ---------------------------------------------------------------- DEM/DET waiver (maker-checker) + damage approval helpers
+function waiverCell(a) {
+  const st = a.waiver_status || 'NONE';
+  if (st === 'NONE') return '<span class="delta">—</span>';
+  const amt = st === 'APPROVED' ? a.waiver_approved_amount : a.waiver_requested_amount;
+  const mode = (a.waiver_mode || '').toLowerCase();
+  const pill = st === 'REQUESTED' ? 'MEDIUM' : (st === 'APPROVED' ? 'LOW' : 'HIGH');
+  return `<span class="pill ${pill}">${esc(st)}</span>${amt ? ` ${esc(money(amt, a.currency))}` : ''}${mode ? ` <small>${esc(mode)}</small>` : ''}${a.waiver_reason ? `<br><small class="delta">${esc(String(a.waiver_reason).slice(0, 80))}</small>` : ''}`;
+}
+function waiverActions(a) {
+  const st = a.waiver_status || 'NONE';
+  if (a.status !== 'POSTED' || !a.charge_id) return '';
+  if (st === 'REQUESTED') return `<button class="btn detWaiveApprove" data-id="${a.id}">Approve waiver</button><button class="btn quiet detWaiveReject" data-id="${a.id}">Reject</button>`;
+  if (st === 'APPROVED') return '';
+  return `<button class="btn quiet detWaive" data-id="${a.id}">${st === 'REJECTED' ? 'Re-request waiver' : 'Request waiver'}</button>`;
+}
+function renderPendingWaiversCard() {
+  const pend = state.cntrDetWaivers?.pending || [];
+  if (!pend.length) return '';
+  return `<div class="card" style="margin-top:14px" id="detWaiverPendingCard"><h3>Waiver requests awaiting approval <span class="pill MEDIUM">${pend.length}</span></h3>
+    <p class="delta" style="margin:0 0 8px">Maker-checker: a different MANAGER / ADMIN must approve or reject each request. Approving reduces the owner charge, the open customer SELL line and posts a write-off voucher.</p>
+    <div class="scroll"><table><thead><tr><th>Applied no</th><th>Container</th><th>Type</th><th>Mode</th><th class="num">Requested</th><th>Reason</th><th>Requested by</th><th></th></tr></thead><tbody>
+      ${pend.map((w) => `<tr><td><b>${esc(w.applied_no)}</b></td><td>${esc(w.container_no)}</td><td>${esc(w.charge_type)}</td><td>${esc(w.waiver_mode || '')}</td><td class="num">${esc(money(w.waiver_requested_amount, w.currency))}</td><td>${esc(w.waiver_reason || '—')}</td><td>${esc(w.requested_by_name || '—')}</td><td class="actions"><button class="btn detWaiveApprove" data-id="${w.id}">Approve waiver</button><button class="btn quiet detWaiveReject" data-id="${w.id}">Reject</button></td></tr>`).join('')}
+    </tbody></table></div></div>`;
+}
+
+function damageApprovalCell(d) {
+  const st = d.approval_status || 'NOT_REQUIRED';
+  if (st === 'NOT_REQUIRED') return '<span class="delta">—</span>';
+  const pill = st === 'PENDING' ? 'MEDIUM' : (st === 'APPROVED' ? 'LOW' : 'HIGH');
+  const who = st === 'PENDING' ? (d.approval_requested_by_name || '') : (d.approval_decided_by_name || '');
+  return `<span class="pill ${pill}">${esc(st)}</span>${who ? ` <small>${esc(who)}</small>` : ''}${d.approval_note ? `<br><small class="delta">${esc(String(d.approval_note).slice(0, 60))}</small>` : ''}`;
+}
+function renderPendingDamageCard() {
+  const pend = state.cntrDamageApprovals?.pending || [];
+  const thr = state.cntrDamageApprovals?.threshold_usd || '1000';
+  if (!pend.length) return '';
+  return `<div class="card" style="margin-top:14px" id="dmgApprovalPendingCard"><h3>Damage repairs awaiting manager approval <span class="pill MEDIUM">${pend.length}</span></h3>
+    <p class="delta" style="margin:0 0 8px">Repair cost / recharge at or above USD ${esc(thr)} (USD-equivalent) needs a manager decision before posting (maker-checker: the requester cannot approve).</p>
+    <div class="scroll"><table><thead><tr><th>Record</th><th>Container</th><th>Damage</th><th class="num">Cost</th><th class="num">Revenue</th><th class="num">≈ USD</th><th>Requested by</th><th></th></tr></thead><tbody>
+      ${pend.map((d) => `<tr><td><b>${esc(d.record_no)}</b></td><td>${esc(d.container_no)}</td><td>${esc(String(d.damage_type).replace(/_/g, ' '))}</td><td class="num">${esc(money(d.cost_amount, d.currency))}</td><td class="num">${esc(money(d.revenue_amount, d.currency))}</td><td class="num">${esc(money(d.approval_amount_usd))}</td><td>${esc(d.approval_requested_by_name || '—')}</td><td class="actions"><button class="btn dmgApprove" data-id="${d.id}">Approve</button><button class="btn quiet dmgReject" data-id="${d.id}">Reject</button></td></tr>`).join('')}
+    </tbody></table></div></div>`;
+}
+
 function renderContainers() {
   const tabs = [
     ['containers', 'Containers'], ['movements', 'Movements'], ['depots', 'Depots'],
@@ -1476,20 +1532,23 @@ function renderContainers() {
         </tbody></table></div>`;
       })()}
     </div>
-    <div class="card" style="margin-top:14px"><h3>Applied tariff register</h3><div class="scroll"><table><thead><tr><th>Applied no</th><th>Container</th><th>Owner</th><th>Type</th><th>Country / port</th><th>Period</th><th class="num">Free days</th><th class="num">Chargeable</th><th class="num">Total</th><th>Bill to</th><th>Customer charge (Job ccy)</th><th>Tariff / FX</th><th>Slabs applied</th><th>Status</th><th>Job</th><th>Actions</th></tr></thead><tbody>
-      ${state.cntrDetApplications.map((a) => `<tr><td style="white-space:nowrap"><b>${esc(a.applied_no)}</b></td><td>${esc(a.container_no)}</td><td>${esc(a.owner_code || '—')}</td><td>${esc(a.charge_type)}</td><td><b>${esc(a.country_code)}</b> / ${esc(a.port_code)}</td><td>${esc(String(a.start_date).slice(0, 10))} → ${esc(String(a.end_date).slice(0, 10))}</td><td class="num">${a.free_days}</td><td class="num">${a.chargeable_days}</td><td class="num">${esc(money(a.total, a.currency))}</td><td><span class="pill">${esc(a.bill_to || 'OWNER')}</span></td><td>${a.customer_charge_id ? `<b>${esc(a.customer_charge_code || '')}</b> ${esc(money(a.customer_charge_amount, a.customer_currency))} <span class="pill ${esc(String(a.customer_charge_status || '').toLowerCase())}">${esc(a.customer_charge_status || '')}</span>` : '—'}</td><td>${a.customer_charge_id && a.customer_tariff_currency ? `${esc(money(a.customer_tariff_amount, a.customer_tariff_currency))}${Number(a.customer_fx_rate) !== 1 ? ` × ${esc(String(Number(a.customer_fx_rate)))}` : ''}` : '—'}</td><td>${esc((Array.isArray(a.slabs_used) ? a.slabs_used : []).map((s) => `${s.days}d × ${money(s.daily_rate)}`).join(' + ') || '—')}</td><td><span class="pill ${esc(String(a.status).toLowerCase())}">${esc(a.status)}${a.charge_status ? ` · ${esc(a.charge_status)}` : ''}</span></td><td>${esc(a.job_no || '—')}</td><td class="actions">${a.customer_charge_id && !['INVOICED', 'CANCELLED'].includes(a.customer_charge_status) ? `<button class="btn quiet detInvoice" data-id="${a.id}">Invoice customer</button>` : (a.customer_charge_status === 'INVOICED' ? '✓ invoiced' : '—')}</td></tr>`).join('') || '<tr><td colspan="16">No tariffs applied to containers yet</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>Applied tariff register</h3><div class="scroll"><table><thead><tr><th>Applied no</th><th>Container</th><th>Owner</th><th>Type</th><th>Country / port</th><th>Period</th><th class="num">Free days</th><th class="num">Chargeable</th><th class="num">Total</th><th>Bill to</th><th>Customer charge (Job ccy)</th><th>Tariff / FX</th><th>Slabs applied</th><th>Status</th><th>Waiver</th><th>Job</th><th>Actions</th></tr></thead><tbody>
+      ${state.cntrDetApplications.map((a) => `<tr><td style="white-space:nowrap"><b>${esc(a.applied_no)}</b></td><td>${esc(a.container_no)}</td><td>${esc(a.owner_code || '—')}</td><td>${esc(a.charge_type)}</td><td><b>${esc(a.country_code)}</b> / ${esc(a.port_code)}</td><td>${esc(String(a.start_date).slice(0, 10))} → ${esc(String(a.end_date).slice(0, 10))}</td><td class="num">${a.free_days}</td><td class="num">${a.chargeable_days}</td><td class="num">${esc(money(a.total, a.currency))}</td><td><span class="pill">${esc(a.bill_to || 'OWNER')}</span></td><td>${a.customer_charge_id ? `<b>${esc(a.customer_charge_code || '')}</b> ${esc(money(a.customer_charge_amount, a.customer_currency))} <span class="pill ${esc(String(a.customer_charge_status || '').toLowerCase())}">${esc(a.customer_charge_status || '')}</span>` : '—'}</td><td>${a.customer_charge_id && a.customer_tariff_currency ? `${esc(money(a.customer_tariff_amount, a.customer_tariff_currency))}${Number(a.customer_fx_rate) !== 1 ? ` × ${esc(String(Number(a.customer_fx_rate)))}` : ''}` : '—'}</td><td>${esc((Array.isArray(a.slabs_used) ? a.slabs_used : []).map((s) => `${s.days}d × ${money(s.daily_rate)}`).join(' + ') || '—')}</td><td><span class="pill ${esc(String(a.status).toLowerCase())}">${esc(a.status)}${a.charge_status ? ` · ${esc(a.charge_status)}` : ''}</span></td><td>${waiverCell(a)}</td><td class="actions">${a.customer_charge_id && !['INVOICED', 'CANCELLED'].includes(a.customer_charge_status) ? `<button class="btn quiet detInvoice" data-id="${a.id}">Invoice customer</button>` : (a.customer_charge_status === 'INVOICED' ? '✓ invoiced' : '—')}${waiverActions(a)}</td></tr>`).join('') || '<tr><td colspan="17">No tariffs applied to containers yet</td></tr>'}</tbody></table></div></div>
     <div class="card" style="margin-top:14px"><h3>DEM/DET slab register</h3><div class="scroll"><table><thead><tr><th>Country</th><th>Port</th><th>UN/LOCODE</th><th>Applies to</th><th>Container type</th><th class="num">From day</th><th class="num">To day</th><th class="num">Daily rate</th><th>Currency</th><th>Active</th></tr></thead><tbody>
-      ${state.cntrDetSlabs.map((s) => `<tr><td><b>${esc(s.country_code)}</b> ${esc(s.country_name)}</td><td><b>${esc(s.port_code)}</b> ${esc(s.port_name)}</td><td>${esc(s.unlocode || '—')}</td><td>${esc(s.applies_to)}</td><td>${esc(s.container_type)}</td><td class="num">${s.from_day}</td><td class="num">${s.to_day ?? '∞'}</td><td class="num">${esc(money(s.daily_rate))}</td><td>${esc(s.currency)}</td><td>${s.active ? '✓' : '—'}</td></tr>`).join('') || '<tr><td colspan="10">No slabs configured</td></tr>'}</tbody></table></div></div>`;
+      ${state.cntrDetSlabs.map((s) => `<tr><td><b>${esc(s.country_code)}</b> ${esc(s.country_name)}</td><td><b>${esc(s.port_code)}</b> ${esc(s.port_name)}</td><td>${esc(s.unlocode || '—')}</td><td>${esc(s.applies_to)}</td><td>${esc(s.container_type)}</td><td class="num">${s.from_day}</td><td class="num">${s.to_day ?? '∞'}</td><td class="num">${esc(money(s.daily_rate))}</td><td>${esc(s.currency)}</td><td>${s.active ? '✓' : '—'}</td></tr>`).join('') || '<tr><td colspan="10">No slabs configured</td></tr>'}</tbody></table></div></div>
+    ${renderPendingWaiversCard()}`;
   } else if (t === 'damage') {
     body = `<div class="grid ops">
       ${opCard('cntrDamageNew', 'Record damage / repair', 'Log the damage, repair cost and recharge, and define who pays and who collects.', 'Record damage')}
     </div>
-    <div class="card" style="margin-top:14px"><h3>Damage & repair register</h3><div class="scroll"><table><thead><tr><th>Record</th><th>Date</th><th>Container</th><th>Owner</th><th>Agent</th><th>Damage</th><th>Severity</th><th>Status</th><th class="num">Cost</th><th class="num">Revenue</th><th>Payer</th><th>Collector</th><th>Job</th><th>Actions</th></tr></thead><tbody>
+    <div class="card" style="margin-top:14px"><h3>Damage & repair register</h3><div class="scroll"><table><thead><tr><th>Record</th><th>Date</th><th>Container</th><th>Owner</th><th>Agent</th><th>Damage</th><th>Severity</th><th>Status</th><th class="num">Cost</th><th class="num">Revenue</th><th>Payer</th><th>Collector</th><th>Approval</th><th>Job</th><th>Actions</th></tr></thead><tbody>
       ${state.cntrDamage.map((d) => `<tr>
         <td style="white-space:nowrap"><b>${esc(d.record_no)}</b></td><td>${esc(String(d.report_date).slice(0, 10))}</td><td>${esc(d.container_no)}</td><td>${esc(d.owner_code || '—')}</td><td>${esc(d.agent_code || '—')}</td><td>${esc(d.damage_type.replace(/_/g, ' '))}</td><td>${esc(d.severity.replace(/_/g, ' '))}</td>
         <td><span class="pill ${esc(d.status.toLowerCase())}">${esc(d.status)}</span></td><td class="num">${esc(money(d.cost_amount, d.currency))}</td><td class="num">${esc(money(d.revenue_amount, d.currency))}</td>
-        <td><span class="pill">${esc(d.payer_role)}</span></td><td><span class="pill">${esc(d.collector_role)}</span></td><td>${esc(d.job_no || '—')}</td>
-        <td class="actions">${d.status === 'SETTLED' || d.status === 'WAIVED' ? '—' : `<button class="btn dmgPost" data-id="${d.id}">Post cost & revenue</button>`}</td></tr>`).join('') || '<tr><td colspan="14">No damage or repair records yet</td></tr>'}</tbody></table></div></div>
+        <td><span class="pill">${esc(d.payer_role)}</span></td><td><span class="pill">${esc(d.collector_role)}</span></td>
+        <td>${damageApprovalCell(d)}</td><td>${esc(d.job_no || '—')}</td>
+        <td class="actions">${d.status === 'SETTLED' || d.status === 'WAIVED' ? '—' : `${d.approval_status === 'PENDING' ? `<button class="btn dmgApprove" data-id="${d.id}">Approve</button><button class="btn quiet dmgReject" data-id="${d.id}">Reject</button>` : (d.approval_status === 'REJECTED' ? '<span class="pill HIGH">rejected — cannot post</span>' : `<button class="btn dmgPost" data-id="${d.id}">Post cost & revenue</button>`)}`}</td></tr>`).join('') || '<tr><td colspan="15">No damage or repair records yet</td></tr>'}</tbody></table></div></div>
+    ${renderPendingDamageCard()}
     <div class="card" style="margin-top:14px"><h3>Cost & revenue by owner</h3><div class="scroll"><table><thead><tr><th>Owner</th><th>Partner</th><th class="num">Records</th><th class="num">Cost total</th><th class="num">Revenue total</th><th class="num">Cost borne by owner</th><th class="num">Revenue collected by owner</th></tr></thead><tbody>
       ${state.cntrDamageSummary.by_owner.map((o) => `<tr><td><b>${esc(o.owner_code)}</b></td><td>${esc(o.partner_code || '—')} ${esc(o.owner_name || '')}</td><td class="num">${o.records}</td><td class="num">${esc(money(o.cost_total))}</td><td class="num">${esc(money(o.revenue_total))}</td><td class="num">${esc(money(o.cost_paid_by_owner))}</td><td class="num">${esc(money(o.revenue_collected_by_owner))}</td></tr>`).join('') || '<tr><td colspan="7">No owner damage totals yet</td></tr>'}</tbody></table></div></div>
     <div class="card" style="margin-top:14px"><h3>Cost & revenue by agent</h3><div class="scroll"><table><thead><tr><th>Agent</th><th class="num">Records</th><th class="num">Cost total</th><th class="num">Revenue total</th><th class="num">Recovered from agent</th><th class="num">Payable to agent</th></tr></thead><tbody>
@@ -1886,6 +1945,31 @@ function renderContainers() {
         { id: 'notes', label: 'Notes', type: 'textarea' },
       ], (body) => post('/api/containers/det-apply', { ...body, container_id: containerId, charge_type: body.charge_type }), 'Apply tariff');
     });
+
+    // ---- waiver / reduction workflow (maker-checker)
+    $$('.detWaive').forEach((b) => b.onclick = () => {
+      const id = b.dataset.id;
+      const app = state.cntrDetApplications.find((x) => x.id === Number(id)) || {};
+      formModal(`Request DEM/DET waiver — ${app.applied_no || ''}`, [
+        { id: 'mode', label: 'Waive', type: 'select', options: [['FULL', 'Full waiver — waive the whole open owner charge'], ['PARTIAL', 'Partial reduction — waive a specific amount']], value: 'FULL' },
+        { id: 'amount', label: 'Reduction amount (PARTIAL only)', type: 'number', value: '' },
+        { id: 'reason', label: 'Reason (required)', type: 'textarea' },
+      ], (body) => post(`/api/containers/det-applications/${id}/waive`, body), 'Request waiver');
+    });
+    $$('.detWaiveApprove').forEach((b) => b.onclick = () => {
+      const id = b.dataset.id;
+      const app = state.cntrDetApplications.find((x) => x.id === Number(id)) || (state.cntrDetWaivers?.pending || []).find((x) => x.id === Number(id)) || {};
+      formModal(`Approve waiver — ${app.applied_no || ''}`, [
+        { id: 'note', label: 'Manager note', type: 'textarea' },
+      ], (body) => post(`/api/containers/det-applications/${id}/waive/approve`, body), 'Approve waiver');
+    });
+    $$('.detWaiveReject').forEach((b) => b.onclick = () => {
+      const id = b.dataset.id;
+      const app = state.cntrDetApplications.find((x) => x.id === Number(id)) || (state.cntrDetWaivers?.pending || []).find((x) => x.id === Number(id)) || {};
+      formModal(`Reject waiver — ${app.applied_no || ''}`, [
+        { id: 'note', label: 'Rejection reason', type: 'textarea' },
+      ], (body) => post(`/api/containers/det-applications/${id}/waive/reject`, body), 'Reject waiver');
+    });
   }
 
   if (t === 'damage') {
@@ -1916,6 +2000,22 @@ function renderContainers() {
       formModal(`Post cost & revenue — ${rec.record_no || ''}`, [
         { id: 'notes', label: 'Posting notes', type: 'textarea', value: rec.notes || '' },
       ], (body) => post(`/api/containers/damage-repairs/${id}/post`, body), 'Post cost & revenue');
+    });
+
+    // ---- manager approval for damage / repair records above the USD threshold (maker-checker)
+    $$('.dmgApprove').forEach((b) => b.onclick = () => {
+      const id = b.dataset.id;
+      const rec = state.cntrDamage.find((x) => x.id === Number(id)) || (state.cntrDamageApprovals?.pending || []).find((x) => x.id === Number(id)) || {};
+      formModal(`Approve damage repair — ${rec.record_no || ''}`, [
+        { id: 'note', label: 'Manager note', type: 'textarea' },
+      ], (body) => post(`/api/containers/damage-repairs/${id}/approve`, body), 'Approve damage repair');
+    });
+    $$('.dmgReject').forEach((b) => b.onclick = () => {
+      const id = b.dataset.id;
+      const rec = state.cntrDamage.find((x) => x.id === Number(id)) || (state.cntrDamageApprovals?.pending || []).find((x) => x.id === Number(id)) || {};
+      formModal(`Reject damage repair — ${rec.record_no || ''}`, [
+        { id: 'note', label: 'Rejection reason', type: 'textarea' },
+      ], (body) => post(`/api/containers/damage-repairs/${id}/reject`, body), 'Reject damage repair');
     });
   }
 

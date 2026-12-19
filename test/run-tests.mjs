@@ -928,6 +928,188 @@ await check('Acquisition cost posting & one-way drop-off settlement: PURCHASE ca
   assert.equal(regByNo.already_posted, true);
 });
 
+await check('Phase 3.7: DEM/DET waiver maker-checker (request -> approve/reject, owner + customer + voucher + audit) and damage repair approval threshold', async () => {
+  const { registerContainer, startContainerJourney } = await import('../src/services/containers.mjs');
+  const { applyDetentionDemurrageTariff, requestDetentionWaiver, approveDetentionWaiver, rejectDetentionWaiver, listPendingWaivers, listWaiverAudit, listApplications } = await import('../src/services/detention_demurrage.mjs');
+  const { createDamageRepair, postDamageRepair, approveDamageRepair, rejectDamageRepair, listDamageRepairs, listPendingDamageApprovals, damageApprovalThreshold } = await import('../src/services/container_damage.mjs');
+  const { createFreightBooking, anomalies } = await import('../src/services/ops.mjs');
+  const { permissionFor, can } = await import('../src/core/security.mjs');
+  const { getVoucher } = await import('../src/core/gl.mjs');
+  const manager = { id: 2, username: 'ops.manager', role: 'MANAGER' };
+  const admin2 = { id: 4, username: 'admin2', role: 'ADMIN' };
+  assert.equal(permissionFor('POST', '/api/containers/det-applications/5/waive'), 'write');
+  assert.equal(permissionFor('POST', '/api/containers/det-applications/5/waive/approve'), 'approve');
+  assert.equal(permissionFor('POST', '/api/containers/det-applications/5/waive/reject'), 'approve');
+  assert.equal(permissionFor('POST', '/api/containers/damage-repairs/5/approve'), 'approve');
+  assert.equal(permissionFor('POST', '/api/containers/damage-repairs/5/reject'), 'approve');
+  assert.equal(can('ACCOUNTANT', 'approve'), false); assert.equal(can('MANAGER', 'approve'), true); assert.equal(can('ACCOUNTANT', 'write'), true);
+
+  // =====================================================================  A) DEM/DET WAIVER (maker-checker)
+  // Job with ample margin so the DEM/DET COST push is not blocked by the margin guard.
+  const bk = await db.tx((tx) => createFreightBooking(tx, { mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, container_no: 'WVJOB000001', booking_date: '2026-01-05', est_sell_freight: 30000, est_buy_freight: 900, currency: 'USD' }, admin));
+  const wvJobId = bk.shipment.id;
+  const ct = await db.tx((tx) => registerContainer(tx, { container_no: 'WV-CT-0001', container_type: '40GP', status: 'GATED_OUT', owner_type: 'LEASED', owner_partner_id: 6, current_office_id: 1, shipment_id: wvJobId, free_until: '2026-03-01' }, admin));
+  // JEA DETENTION: days 1-5 × 60 + day 6+ × 110. 6 chargeable days (2026-03-02..2026-03-07) = 5*60 + 110 = 410 USD, billed to BOTH (owner cost + customer SELL on the job)
+  const applied = await db.tx((tx) => applyDetentionDemurrageTariff(tx, { container_id: ct.id, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-07', free_days: 0, country_code: 'AE', port_code: 'JEA', containers: 1, bill_to: 'BOTH', direction: 'TO_OWNER', shipment_id: wvJobId, push_to_job: true, notes: 'waiver test' }, admin));
+  assert.equal(applied.posted, true);
+  assert.equal(applied.quote.total, '410.0000');
+  const appId = applied.application.id;
+  const ownerChargeId = applied.charge.charge.id;
+  const custChargeId = applied.application.customer_charge_id;
+  assert.ok(custChargeId, 'customer SELL charge expected for BOTH');
+
+  // request: maker = admin (the operator role in the test harness). No charge is touched yet.
+  await assert.rejects(() => db.tx((tx) => requestDetentionWaiver(tx, appId, { mode: 'PARTIAL', amount: 100, reason: '' }, admin)), (e) => e.status === 422 && /reason/.test(e.message));
+  await assert.rejects(() => db.tx((tx) => requestDetentionWaiver(tx, appId, { mode: 'PARTIAL', amount: 9999, reason: 'too much' }, admin)), (e) => e.status === 422 && /exceeds/.test(e.message));
+  const req = await db.tx((tx) => requestDetentionWaiver(tx, appId, { mode: 'PARTIAL', amount: 110, reason: 'Carrier goodwill' }, admin));
+  assert.equal(req.status, 'REQUESTED'); assert.equal(req.requested_amount, '110.0000'); assert.equal(req.original_amount, '410.0000');
+  // owner charge untouched while REQUESTED
+  const oc1 = await db.tx((tx) => tx.one(`SELECT amount, status FROM cntr_owner_charges WHERE id=$1`, [ownerChargeId]));
+  assert.equal(oc1.amount, '410.0000'); assert.equal(oc1.status, 'OPEN');
+  // pending queue + anomaly
+  const pend = await db.tx((tx) => listPendingWaivers(tx));
+  assert.ok(pend.some((w) => w.id === appId && w.waiver_status === 'REQUESTED'), 'pending waiver queue missing the request');
+  const an1 = await db.tx((tx) => anomalies(tx));
+  assert.ok(an1.some((a) => a.code === 'DET_WAIVER_PENDING' && a.application_id === appId), 'DET_WAIVER_PENDING anomaly expected');
+  // duplicate request -> 409
+  await assert.rejects(() => db.tx((tx) => requestDetentionWaiver(tx, appId, { mode: 'FULL', reason: 'again' }, admin)), (e) => e.status === 409 && /awaiting approval/.test(e.message));
+  // maker-checker: the requester (admin, even ADMIN) cannot approve their own request
+  await assert.rejects(() => db.tx((tx) => approveDetentionWaiver(tx, appId, { note: 'self' }, admin)), (e) => e.status === 403 && /Maker-checker/.test(e.message));
+  // a different ADMIN also cannot decide on an ADMIN-requested waiver? No: maker-checker only blocks the same user id.
+  // approve as manager -> reduction applied to owner charge, customer SELL line, voucher posted, audit written
+  const decd = await db.tx((tx) => approveDetentionWaiver(tx, appId, { note: 'Approved — goodwill' }, manager));
+  assert.equal(decd.status, 'APPROVED'); assert.equal(decd.mode, 'PARTIAL'); assert.equal(decd.approved_amount, '110.0000');
+  assert.equal(decd.owner_charge.amount_before, '410.0000'); assert.equal(decd.owner_charge.amount_after, '300.0000'); assert.equal(decd.owner_charge.status, 'OPEN');
+  const oc2 = await db.tx((tx) => tx.one(`SELECT amount, status FROM cntr_owner_charges WHERE id=$1`, [ownerChargeId]));
+  assert.equal(oc2.amount, '300.0000'); assert.equal(oc2.status, 'OPEN');
+  // customer SELL line cut proportionally: 410 -> 300 means 300/410 of 410 = 300 (same ratio since both 410)
+  const sc2 = await db.tx((tx) => tx.one(`SELECT amount, status, description FROM shipment_charges WHERE id=$1`, [custChargeId]));
+  assert.equal(sc2.amount, '300.0000'); assert.equal(sc2.status, 'WIP'); assert.match(sc2.description, /waiver 110\.0000 USD/);
+  const appAfter = await db.tx((tx) => tx.one(`SELECT waiver_status, waiver_approved_amount, waiver_mode, waiver_decided_by, waiver_voucher_id, customer_amount FROM cntr_det_applications WHERE id=$1`, [appId]));
+  assert.equal(appAfter.waiver_status, 'APPROVED'); assert.equal(appAfter.waiver_approved_amount, '110.0000'); assert.equal(appAfter.waiver_mode, 'PARTIAL'); assert.equal(appAfter.waiver_decided_by, manager.id); assert.equal(appAfter.customer_amount, '300.0000');
+  assert.ok(appAfter.waiver_voucher_id, 'waiver voucher expected');
+  const v = await db.tx((tx) => getVoucher(tx, appAfter.waiver_voucher_id));
+  assert.equal(v.voucher_type, 'JOURNAL'); assert.equal(v.source_module, 'DET_WAIVER'); assert.equal(v.source_ref, applied.application.applied_no); assert.equal(v.status, 'POSTED');
+  assert.equal(v.lines.length, 2, `expected 2 waiver voucher lines (Dr 2100 payables / Cr 5110 cost), got ${v.lines.length}`);
+  const vDr = v.lines.reduce((a, l) => a + Number(l.debit), 0), vCr = v.lines.reduce((a, l) => a + Number(l.credit), 0);
+  assert.ok(Math.abs(vDr - vCr) < 0.00001, `waiver voucher unbalanced Dr ${vDr} vs Cr ${vCr}`);
+  assert.equal(Number(v.lines.find((l) => l.account_code === '2100').debit), 110);
+  assert.equal(Number(v.lines.find((l) => l.account_code === '5110').credit), 110);
+  // audit trail: REQUEST (admin) + APPROVE (manager)
+  const aud = await db.tx((tx) => listWaiverAudit(tx, { applied_no: applied.application.applied_no }));
+  assert.deepEqual(aud.map((a) => a.action), ['DET_WAIVER_APPROVE', 'DET_WAIVER_REQUEST']);
+  assert.equal(aud[0].user_id, manager.id); assert.equal(aud[1].user_id, admin.id); assert.match(aud[0].note, /110\.0000/);
+  assert.equal(aud[1].before_json.waiver_status, 'NONE'); assert.equal(aud[1].after_json.waiver_status, 'REQUESTED');
+  // cannot request again on an already-approved application
+  await assert.rejects(() => db.tx((tx) => requestDetentionWaiver(tx, appId, { mode: 'FULL', reason: 'twice' }, admin)), (e) => e.status === 409 && /already waived/.test(e.message));
+  // listApplications exposes the waiver state
+  const apps = await db.tx((tx) => listApplications(tx, { container_id: ct.id }));
+  assert.equal(apps[0].waiver_status, 'APPROVED'); assert.equal(apps[0].waiver_approved_amount, '110.0000');
+
+  // ---- reject path on a second application (FULL request, rejected by manager -> nothing changes)
+  const ct2 = await db.tx((tx) => registerContainer(tx, { container_no: 'WV-CT-0002', container_type: '40GP', status: 'GATED_OUT', owner_type: 'LEASED', owner_partner_id: 6, current_office_id: 1, free_until: '2026-03-01' }, admin));
+  const ap2 = await db.tx((tx) => applyDetentionDemurrageTariff(tx, { container_id: ct2.id, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-04', free_days: 0, country_code: 'AE', port_code: 'JEA', containers: 1, bill_to: 'OWNER', direction: 'TO_OWNER', push_to_job: false }, admin));
+  assert.equal(ap2.quote.total, '180.0000');
+  await db.tx((tx) => requestDetentionWaiver(tx, ap2.application.id, { mode: 'FULL', reason: 'please waive' }, admin));
+  // accountant can't reach the route (permission check is at the HTTP layer) — service-level: reject by the same requester is blocked
+  await assert.rejects(() => db.tx((tx) => rejectDetentionWaiver(tx, ap2.application.id, { note: 'nope' }, admin)), (e) => e.status === 403 && /Maker-checker/.test(e.message));
+  const rej = await db.tx((tx) => rejectDetentionWaiver(tx, ap2.application.id, { note: 'Not justified' }, manager));
+  assert.equal(rej.status, 'REJECTED'); assert.equal(rej.waiver_note, 'Not justified');
+  const ocRej = await db.tx((tx) => tx.one(`SELECT amount, status FROM cntr_owner_charges WHERE id=$1`, [ap2.charge.charge.id]));
+  assert.equal(ocRej.amount, '180.0000'); assert.equal(ocRej.status, 'OPEN');
+  const rejAudit = await db.tx((tx) => listWaiverAudit(tx, { applied_no: ap2.application.applied_no }));
+  assert.deepEqual(rejAudit.map((a) => a.action), ['DET_WAIVER_REJECT', 'DET_WAIVER_REQUEST']);
+  // a rejected request can be re-requested (status back to REQUESTED)
+  const again = await db.tx((tx) => requestDetentionWaiver(tx, ap2.application.id, { mode: 'FULL', reason: 'second attempt with invoice copy' }, admin));
+  assert.equal(again.status, 'REQUESTED');
+  // approve the FULL second request with a different admin -> owner charge fully waived (amount 0, CANCELLED); journal note fallback tolerant
+  const full = await db.tx((tx) => approveDetentionWaiver(tx, ap2.application.id, { note: 'OK this time' }, admin2));
+  assert.equal(full.status, 'APPROVED'); assert.equal(full.approved_amount, '180.0000');
+  const ocFull = await db.tx((tx) => tx.one(`SELECT amount, status FROM cntr_owner_charges WHERE id=$1`, [ap2.charge.charge.id]));
+  assert.equal(ocFull.amount, '0.0000'); assert.equal(ocFull.status, 'CANCELLED');
+
+  // ---- invoiced customer leg: when the customer SELL line is already INVOICED, approving a waiver posts a CREDIT_NOTE
+  const { invoiceDetentionApplication } = await import('../src/services/detention_demurrage.mjs');
+  const ct3 = await db.tx((tx) => registerContainer(tx, { container_no: 'WV-CT-0003', container_type: '40GP', status: 'GATED_OUT', owner_type: 'LEASED', owner_partner_id: 6, current_office_id: 1, shipment_id: wvJobId, free_until: '2026-03-01' }, admin));
+  const ap3 = await db.tx((tx) => applyDetentionDemurrageTariff(tx, { container_id: ct3.id, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-04', free_days: 0, country_code: 'AE', port_code: 'JEA', containers: 1, bill_to: 'BOTH', direction: 'TO_OWNER', shipment_id: wvJobId, push_to_job: true }, admin));
+  assert.equal(ap3.quote.total, '180.0000');
+  assert.ok(ap3.application.customer_charge_id, 'BOTH should create a customer SELL line');
+  const inv3 = await db.tx((tx) => invoiceDetentionApplication(tx, ap3.application.id, {}, admin));
+  assert.match(inv3.invoice.voucher_no, /^INV-/, 'customer DET invoice expected');
+  const sc3Before = await db.tx((tx) => tx.one(`SELECT amount, status FROM shipment_charges WHERE id=$1`, [ap3.application.customer_charge_id]));
+  assert.equal(sc3Before.status, 'INVOICED');
+  await db.tx((tx) => requestDetentionWaiver(tx, ap3.application.id, { mode: 'PARTIAL', amount: 60, reason: 'Goodwill after invoice' }, admin));
+  const wv3 = await db.tx((tx) => approveDetentionWaiver(tx, ap3.application.id, { note: 'ok' }, manager));
+  assert.equal(wv3.status, 'APPROVED');
+  assert.equal(wv3.owner_charge.amount_after, '120.0000');
+  assert.ok(wv3.customer_charge && wv3.customer_charge.credit_note, 'credit note expected for an invoiced customer leg');
+  assert.equal(wv3.customer_charge.credit_note.status, 'POSTED', `credit note status: ${JSON.stringify(wv3.customer_charge)}`); assert.match(wv3.customer_charge.credit_note.voucher_no, /^CRN-/);
+  assert.equal(wv3.customer_charge.credit_note.amount, '60.0000');
+  assert.equal(wv3.customer_charge.amount_after, '120.0000');
+  const sc3After = await db.tx((tx) => tx.one(`SELECT amount, status, description FROM shipment_charges WHERE id=$1`, [ap3.application.customer_charge_id]));
+  assert.equal(sc3After.amount, '120.0000'); assert.match(sc3After.description, /waiver 60\.0000 USD/);
+  const cnV = await db.tx((tx) => tx.one(`SELECT * FROM journal_vouchers WHERE voucher_no=$1`, [wv3.customer_charge.credit_note.voucher_no]));
+  assert.equal(cnV.voucher_type, 'CREDIT_NOTE'); assert.equal(cnV.source_module, 'DET_WAIVER'); assert.equal(cnV.status, 'POSTED');
+  const cnLines = await db.tx((tx) => tx.q(`SELECT account_code, debit, credit FROM journal_lines WHERE voucher_id=$1 ORDER BY line_no`, [cnV.id]));
+  assert.equal(cnLines.find((l) => l.account_code === '4130').debit, '60.0000');
+  // office 1 charges 5% VAT on DET -> credit note reverses 60 + 3 VAT = 63 AR credit
+  assert.equal(cnLines.find((l) => l.account_code === '2310').debit, '3.0000');
+  assert.equal(cnLines.find((l) => l.account_code === '1100').credit, '63.0000');
+
+  // =====================================================================  B) DAMAGE REPAIR APPROVAL THRESHOLD
+  assert.equal(fmt(await db.tx((tx) => damageApprovalThreshold(tx))), '1000.0000', 'default damage approval threshold is USD 1000');
+  const dmBase = { container_id: ct.id, agent_partner_id: 11, shipment_id: wvJobId, office_id: 1, report_date: '2026-03-09', damage_type: 'DENT', severity: 'MINOR', description: 'small dent', currency: 'USD', payer_role: 'COMPANY', collector_role: 'COMPANY', revenue_amount: 0 };
+  // below threshold: NOT_REQUIRED, posts immediately
+  const dSmall = await db.tx((tx) => createDamageRepair(tx, { ...dmBase, cost_amount: 200 }, admin));
+  assert.equal(dSmall.approval_status, 'NOT_REQUIRED'); assert.equal(dSmall.approval_amount_usd, '200.0000'); assert.equal(dSmall.approval_threshold, '1000.0000');
+  const pSmall = await db.tx((tx) => postDamageRepair(tx, dSmall.id, {}, admin));
+  assert.equal(pSmall.record.status, 'SETTLED'); assert.ok(pSmall.postings.job_cost_charge);
+  // at threshold: PENDING; posting is refused with 409 until approved
+  const dBig = await db.tx((tx) => createDamageRepair(tx, { ...dmBase, cost_amount: 1000, revenue_amount: 1200, description: 'major repair' }, admin));
+  assert.equal(dBig.approval_status, 'PENDING'); assert.equal(dBig.approval_requested_by, admin.id);
+  await assert.rejects(() => db.tx((tx) => postDamageRepair(tx, dBig.id, {}, admin)), (e) => e.status === 409 && /awaiting manager approval/.test(e.message));
+  const pendD = await db.tx((tx) => listPendingDamageApprovals(tx));
+  assert.ok(pendD.some((r) => r.id === dBig.id && r.record_no === dBig.record_no), 'pending damage approval queue missing record');
+  const an2 = await db.tx((tx) => anomalies(tx));
+  assert.ok(an2.some((a) => a.code === 'DAMAGE_APPROVAL_PENDING' && a.record_id === dBig.id), 'DAMAGE_APPROVAL_PENDING anomaly expected');
+  // maker-checker: the requester (admin) cannot approve their own record — even as ADMIN
+  await assert.rejects(() => db.tx((tx) => approveDamageRepair(tx, dBig.id, { note: 'self' }, admin)), (e) => e.status === 403 && /Maker-checker/.test(e.message));
+  // manager approves -> posting allowed
+  const appD = await db.tx((tx) => approveDamageRepair(tx, dBig.id, { note: 'Quoted, OK' }, manager));
+  assert.equal(appD.approval_status, 'APPROVED'); assert.equal(appD.approval_decided_by, manager.id); assert.equal(appD.approval_note, 'Quoted, OK');
+  const pBig = await db.tx((tx) => postDamageRepair(tx, dBig.id, { notes: 'posted after approval' }, admin));
+  assert.equal(pBig.record.status, 'SETTLED'); assert.equal(pBig.approval_required, undefined);
+  assert.ok(pBig.postings.job_cost_charge && pBig.postings.job_revenue_charge);
+  // list filter by approval_status
+  const approvedList = await db.tx((tx) => listDamageRepairs(tx, { approval_status: 'APPROVED', limit: 500 }));
+  assert.ok(approvedList.some((r) => r.id === dBig.id));
+  // EUR record: 950 EUR converts to >= 1000 USD and still needs approval (USD-equivalent gate)
+  const dEur = await db.tx((tx) => createDamageRepair(tx, { ...dmBase, currency: 'EUR', cost_amount: 950, description: 'EUR repair' }, admin));
+  assert.equal(dEur.approval_status, 'PENDING'); assert.ok(Number(dEur.approval_amount_usd) >= 1000, `EUR 950 should be >= 1000 USD equivalent, got ${dEur.approval_amount_usd}`);
+  // reject -> posting permanently blocked (409)
+  const rejD = await db.tx((tx) => rejectDamageRepair(tx, dEur.id, { note: 'Not covered' }, manager));
+  assert.equal(rejD.approval_status, 'REJECTED');
+  await assert.rejects(() => db.tx((tx) => postDamageRepair(tx, dEur.id, {}, admin)), (e) => e.status === 409 && /rejected by the approver/.test(e.message));
+  // deciding again on a decided record -> 409
+  await assert.rejects(() => db.tx((tx) => approveDamageRepair(tx, dEur.id, {}, admin2)), (e) => e.status === 409 && /already REJECTED/.test(e.message));
+  // threshold change: raised to 5000 -> a 3000 record is NOT_REQUIRED at create; lowering the threshold back to 1000
+  // makes the post-time re-check park it for approval instead of posting
+  await db.tx((tx) => tx.run(`UPDATE app_settings SET value='5000' WHERE key='damage_approval_threshold_usd'`));
+  const dMid = await db.tx((tx) => createDamageRepair(tx, { ...dmBase, cost_amount: 3000, description: 'mid repair' }, admin));
+  assert.equal(dMid.approval_status, 'NOT_REQUIRED');
+  await db.tx((tx) => tx.run(`UPDATE app_settings SET value='1000' WHERE key='damage_approval_threshold_usd'`));
+  const parked = await db.tx((tx) => postDamageRepair(tx, dMid.id, {}, admin));
+  assert.equal(parked.approval_required, true); assert.equal(parked.record.approval_status, 'PENDING'); assert.equal(parked.postings, null);
+  assert.equal(parked.record.status, 'REPORTED', 'parked record stays unposted');
+  // threshold 0 disables the gate entirely
+  await db.tx((tx) => tx.run(`UPDATE app_settings SET value='0' WHERE key='damage_approval_threshold_usd'`));
+  const dBig2 = await db.tx((tx) => createDamageRepair(tx, { ...dmBase, cost_amount: 9000, description: 'no gate' }, admin));
+  assert.equal(dBig2.approval_status, 'NOT_REQUIRED');
+  const pBig2 = await db.tx((tx) => postDamageRepair(tx, dBig2.id, {}, admin));
+  assert.equal(pBig2.record.status, 'SETTLED');
+  await db.tx((tx) => tx.run(`UPDATE app_settings SET value='1000' WHERE key='damage_approval_threshold_usd'`));
+});
+
 await client.close();
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n${results.length - failed.length}/${results.length} checks passed.`);

@@ -48,10 +48,11 @@ import { ownerStatementCsv, ownerStatementHtml, containerRegisterCsv, CONTAINER_
 import {
   listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
   previewContainerTariff, applyDetentionDemurrageTariff, listApplications, invoiceDetentionApplication,
-  freeTimeExposure,
+  freeTimeExposure, requestDetentionWaiver, approveDetentionWaiver, rejectDetentionWaiver, listWaiverAudit, listPendingWaivers,
 } from './services/detention_demurrage.mjs';
 import {
   listDamageRepairs, createDamageRepair, postDamageRepair, damageSummaryReport,
+  approveDamageRepair, rejectDamageRepair, listPendingDamageApprovals, damageApprovalThreshold,
 } from './services/container_damage.mjs';
 import { emitEvent, invoiceShipment, getJobCosting } from './services/events.mjs';
 import { previewSettlement, postSettlement, applyAdvance } from './services/settlement.mjs';
@@ -634,6 +635,9 @@ POST('/api/containers/one-way-dropoff', async (tx, b, q) => oneWayDropOffAlerts(
 GET('/api/containers/damage-repairs', async (tx, b, q) => ({ records: await listDamageRepairs(tx, q) }));
 POST('/api/containers/damage-repairs', async (tx, b, q, user) => createDamageRepair(tx, b, user));
 POST('/api/containers/damage-repairs/:id/post', async (tx, b, q, user) => postDamageRepair(tx, q.id, b, user));
+POST('/api/containers/damage-repairs/:id/approve', async (tx, b, q, user) => approveDamageRepair(tx, q.id, b, user));
+POST('/api/containers/damage-repairs/:id/reject', async (tx, b, q, user) => rejectDamageRepair(tx, q.id, b, user));
+GET('/api/containers/damage-approvals', async (tx) => ({ pending: await listPendingDamageApprovals(tx), threshold_usd: fmt(await damageApprovalThreshold(tx)) }));
 GET('/api/containers/damage-summary', async (tx) => damageSummaryReport(tx));
 
 // ---------------------------------------------------------------- DEMURRAGE / DETENTION SLABS
@@ -649,6 +653,10 @@ GET('/api/containers/det-applications', async (tx, b, q) => ({ applications: awa
 POST('/api/containers/det-exposure', async (tx, b, q) => freeTimeExposure(tx, { ...q, ...b }));
 GET('/api/containers/det-exposure', async (tx, b, q) => freeTimeExposure(tx, q));
 POST('/api/containers/det-applications/:id/invoice', async (tx, b, q, user) => invoiceDetentionApplication(tx, q.id, b, user));
+POST('/api/containers/det-applications/:id/waive', async (tx, b, q, user) => requestDetentionWaiver(tx, q.id, b, user));
+POST('/api/containers/det-applications/:id/waive/approve', async (tx, b, q, user) => approveDetentionWaiver(tx, q.id, b, user));
+POST('/api/containers/det-applications/:id/waive/reject', async (tx, b, q, user) => rejectDetentionWaiver(tx, q.id, b, user));
+GET('/api/containers/det-waivers', async (tx, b, q) => ({ pending: await listPendingWaivers(tx), audit: await listWaiverAudit(tx, q) }));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS
 POST('/api/wms/receipts', async (tx, b, q, user) => wmsReceipt(tx, b, user));

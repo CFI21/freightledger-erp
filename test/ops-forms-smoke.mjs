@@ -999,6 +999,89 @@ try {
   log('free-time expiry alerts: det-exposure API, dashboard card + metric, DEM/DET tab card, window/filter modal, apply-tariff shortcut');
   log('DEM/DET: slab quote, owner charge, container tariff application and new port slab');
 
+  // ---------------------------------------------------------------- DEM/DET waiver workflow (maker-checker)
+  // A second operator (manager role) is created through the admin user API so the waiver request (made by the
+  // signed-in admin in the UI) can be approved by SOMEONE ELSE, and the self-approval guard can be exercised too.
+  const wvManagerUser = `wvapprover.${stamp}`;
+  const wvManagerPw = `WvApprove${stamp}!9`;
+  const wvMkRes = await apiFetch(`/api/auth/users`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: wvManagerUser, full_name: 'Smoke Waiver Approver', role: 'MANAGER', office_id: 1, password: wvManagerPw }),
+  });
+  const wvMk = await wvMkRes.json();
+  assert.equal(wvMkRes.status, 200, `create waiver approver failed: ${JSON.stringify(wvMk)}`);
+  const wvLoginRes = await apiFetch(`/api/auth/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: wvManagerUser, password: wvManagerPw }),
+  });
+  const wvLogin = await wvLoginRes.json();
+  assert.equal(wvLoginRes.ok, true, `waiver approver login failed: ${JSON.stringify(wvLogin)}`);
+  const wvChgRes = await fetch(`${base}/api/auth/change-password`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${wvLogin.token}` },
+    body: JSON.stringify({ current_password: wvManagerPw, new_password: `WvChanged${stamp}#7` }),
+  });
+  assert.equal(wvChgRes.status, 200, `waiver approver forced password change failed: ${await wvChgRes.text()}`);
+  const wvManagerToken = wvLogin.token;
+  const wvManagerHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${wvManagerToken}` };
+
+  // the applied BOTH application is still WIP on the customer leg -> request a PARTIAL waiver of its open owner charge
+  const wvAppRow = (await (await apiFetch(`/api/containers/det-applications`)).json()).applications.find((a) => a.id === applied.id);
+  assert.ok(wvAppRow && wvAppRow.charge_id, 'applied tariff has no owner charge to waive');
+  const wvChargeBefore = wvAppRow.charge_amount;
+  const wvBtn = page.locator(`.detWaive[data-id="${applied.id}"]`);
+  await wvBtn.waitFor({ state: 'visible' });
+  await wvBtn.click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  await fill({ mode: 'PARTIAL', amount: 30, reason: `Smoke waiver ${stamp}` });
+  const wvReqResult = await submitForm('request waiver');
+  assert.match(wvReqResult, /"status"\s*:\s*"REQUESTED"/);
+  assert.match(wvReqResult, /"mode"\s*:\s*"PARTIAL"/);
+  assert.match(wvReqResult, /"requested_amount"\s*:\s*"30\.0000"/);
+  await page.waitForSelector('#detWaiverPendingCard', { timeout: 10000 });
+  const wvPending = await (await apiFetch(`/api/containers/det-waivers`)).json();
+  assert.ok(wvPending.pending.some((p) => p.id === applied.id), 'waiver request missing from the pending queue');
+  const wvAnom = (await (await apiFetch(`/api/anomalies`)).json()).anomalies.find((a) => a.code === 'DET_WAIVER_PENDING' && a.application_id === applied.id);
+  assert.ok(wvAnom, 'DET_WAIVER_PENDING anomaly missing for the requested waiver');
+  // the admin (same user who requested it) is refused by maker-checker on approval
+  const wvSelfRes = await apiFetch(`/api/containers/det-applications/${applied.id}/waive/approve`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: 'self' }),
+  });
+  assert.equal(wvSelfRes.status, 403, 'self-approval of a waiver must be refused with 403');
+  // a different manager approves via the API (the UI request already proved the request leg)
+  const wvAppRes = await fetch(`${base}/api/containers/det-applications/${applied.id}/waive/approve`, {
+    method: 'POST', headers: wvManagerHeaders, body: JSON.stringify({ note: 'Approved in smoke' }),
+  });
+  const wvApp = await wvAppRes.json();
+  assert.equal(wvAppRes.status, 200, `waiver approval failed: ${JSON.stringify(wvApp)}`);
+  assert.equal(wvApp.status, 'APPROVED');
+  assert.equal(wvApp.approved_amount, '30.0000');
+  assert.equal(wvApp.owner_charge.amount_after, (Number(wvChargeBefore) - 30).toFixed(4), 'owner charge not reduced by the approved waiver');
+  assert.ok(wvApp.voucher && wvApp.voucher.status === 'POSTED', 'waiver write-off voucher not posted');
+  // this application was invoiced earlier (customer SELL is INVOICED) -> the waiver must credit the customer
+  assert.ok(wvApp.customer_charge, 'waiver approval returned no customer_charge breakdown');
+  assert.ok(Number(wvApp.customer_charge.amount_after) < Number(wvApp.customer_charge.amount_before), 'invoiced customer SELL line was not reduced by the waiver');
+  assert.ok(wvApp.customer_charge.credit_note && wvApp.customer_charge.credit_note.status === 'POSTED', `credit note for the invoiced customer leg not posted: ${JSON.stringify(wvApp.customer_charge)}`);
+  const wvCnNo = wvApp.customer_charge.credit_note.voucher_no;
+  assert.match(wvCnNo, /^CRN-/, 'waiver credit note number expected');
+  // UI: register shows APPROVED + the pending queue is empty again; audit trail captured
+  // The approval was made out-of-band (API by a manager), so pull the fresh data into the SPA: click Refresh (R)
+  // and re-open the DEM/DET tab; wait until the applied row itself shows the APPROVED waiver pill.
+  await page.locator('#refreshBtn').click();
+  await page.locator('[data-cntrtab="det"]').click();
+  // textContent (not innerText): the register is very long and innerText clips to the rendered viewport.
+  // Wait until the applied row itself shows the APPROVED waiver pill with the USD 30.00 reduction.
+  await page.waitForFunction(() => /APPROVED[\s\S]{0,40}30\.00 USD/i.test(document.querySelector('#view-containers')?.textContent || ''), null, { timeout: 15000 });
+  const wvTabText = await page.locator('#view-containers').textContent();
+  assert.match(wvTabText, /APPROVED/, 'register does not show the APPROVED waiver status');
+  const wvAfterList = await (await apiFetch(`/api/containers/det-waivers?applied_no=${encodeURIComponent(appliedNo)}`)).json();
+  const wvAuditActions = wvAfterList.audit.map((a) => a.action).sort();
+  assert.deepEqual(wvAuditActions, ['DET_WAIVER_APPROVE', 'DET_WAIVER_REQUEST'], 'waiver audit trail incomplete');
+  assert.equal(wvAfterList.pending.filter((p) => p.id === applied.id).length, 0, 'approved waiver still in the pending queue');
+  // textContent (not innerText): the register is very long and innerText clips to the rendered viewport
+  assert.match(wvTabText, /APPROVED[\s\S]{0,40}30\.00 USD/i, 'register does not show the approved waiver amount');
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-det-waiver.png') });
+  log('DEM/DET waiver: PARTIAL request in the UI -> maker-checker queue + anomaly -> self-approval 403 -> manager approval reduces owner charge, scales customer SELL line, posts write-off voucher + audit trail');
+
   // ---------------------------------------------------------------- damage & repair
   await page.locator('[data-cntrtab="damage"]').click();
   await openForm('cntrDamageNew');
@@ -1047,6 +1130,61 @@ try {
   assert.match(damageTabText, /Cost & revenue by agent/i);
   await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-damage.png') });
   log('damage & repair: company cost/revenue posted to Job ID, agent-paid damage charged to owner');
+
+  // ---------------------------------------------------------------- damage repair approval threshold (maker-checker)
+  // A repair at/above the USD threshold (default 1000) starts PENDING: no post button, queue card + anomaly,
+  // the requester cannot approve, a different manager approves via the API, then it posts to SETTLED.
+  const bigDmgRes = await apiFetch(`/api/containers/damage-repairs`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      container_id: containerId, owner_id: '', agent_partner_id: 11, shipment_id: sid, office_id: 2,
+      report_date: '2026-02-24', damage_type: 'CORROSION', severity: 'MAJOR', description: `Heavy corrosion ${stamp}`,
+      location: 'Jebel Ali CY', status: 'REPORTED', repair_vendor: 'Smoke Workshop', currency: 'USD',
+      cost_amount: 1500, revenue_amount: 1500, payer_role: 'OWNER', collector_role: 'OWNER', notes: `Big repair ${stamp}`,
+    }),
+  });
+  const bigDmg = await bigDmgRes.json();
+  assert.equal(bigDmgRes.status, 200, `big damage record failed: ${JSON.stringify(bigDmg)}`);
+  assert.equal(bigDmg.approval_status, 'PENDING', 'repair above the USD threshold must start PENDING');
+  assert.equal(bigDmg.approval_amount_usd, '1500.0000');
+  assert.equal(bigDmg.approval_threshold, '1000.0000');
+  // the UI must not offer Post on a PENDING record; the approval queue card + anomaly must show it
+  // (the record was created through the API, so ask the SPA to reload its data first)
+  await page.locator('#refreshBtn').click();
+  await page.locator('[data-cntrtab="damage"]').click();
+  await page.waitForFunction((no) => (document.querySelector('#view-containers')?.textContent || '').includes(no), bigDmg.record_no, { timeout: 10000 });
+  assert.equal(await page.locator(`.dmgPost[data-id="${bigDmg.id}"]`).count(), 0, 'PENDING damage record must not expose a Post button');
+  assert.ok(await page.locator(`.dmgApprove[data-id="${bigDmg.id}"]`).count() >= 1, 'PENDING damage record has no Approve button');
+  await page.waitForSelector('#dmgApprovalPendingCard', { timeout: 10000 });
+  const bigDmgAnom = (await (await apiFetch(`/api/anomalies`)).json()).anomalies.find((a) => a.code === 'DAMAGE_APPROVAL_PENDING' && a.record_id === bigDmg.id);
+  assert.ok(bigDmgAnom, 'DAMAGE_APPROVAL_PENDING anomaly missing for the big damage record');
+  const bigDmgList = await (await apiFetch(`/api/containers/damage-approvals`)).json();
+  assert.ok(bigDmgList.pending.some((d) => d.id === bigDmg.id), 'big damage record missing from the approval queue');
+  assert.equal(bigDmgList.threshold_usd, '1000.0000');
+  // posting while PENDING is refused (409), self-approval is refused (403)
+  const bigDmgPostEarly = await apiFetch(`/api/containers/damage-repairs/${bigDmg.id}/post`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+  assert.equal(bigDmgPostEarly.status, 409, 'posting a PENDING damage record must be refused');
+  const bigDmgSelfRes = await apiFetch(`/api/containers/damage-repairs/${bigDmg.id}/approve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ note: 'self' }) });
+  assert.equal(bigDmgSelfRes.status, 403, 'self-approval of a damage repair must be refused with 403');
+  // a different manager approves via the API, then the record posts through the UI
+  const bigDmgAppRes = await fetch(`${base}/api/containers/damage-repairs/${bigDmg.id}/approve`, { method: 'POST', headers: wvManagerHeaders, body: JSON.stringify({ note: 'Approved in smoke' }) });
+  const bigDmgApp = await bigDmgAppRes.json();
+  assert.equal(bigDmgAppRes.status, 200, `damage approval failed: ${JSON.stringify(bigDmgApp)}`);
+  assert.equal(bigDmgApp.approval_status, 'APPROVED');
+  // approval was out-of-band (API): pull the approved state into the SPA (Refresh) before the Post button appears
+  await page.locator('#refreshBtn').click();
+  await page.locator(`.dmgPost[data-id="${bigDmg.id}"]`).waitFor({ state: 'visible', timeout: 10000 });
+  await page.locator(`.dmgPost[data-id="${bigDmg.id}"]`).click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  const bigDmgPostResult = await submitForm('post approved damage cost and revenue');
+  assert.match(bigDmgPostResult, /"status"\s*:\s*"SETTLED"/);
+  const bigDmgDone = (await (await apiFetch(`/api/containers/damage-repairs?limit=200`)).json()).records.find((d) => d.id === bigDmg.id);
+  assert.equal(bigDmgDone.status, 'SETTLED');
+  assert.equal(bigDmgDone.approval_status, 'APPROVED');
+  const bigDmgQueue = await (await apiFetch(`/api/containers/damage-approvals`)).json();
+  assert.equal(bigDmgQueue.pending.filter((d) => d.id === bigDmg.id).length, 0, 'approved damage record still in the approval queue');
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-damage-approval.png') });
+  log('damage repair approval: 1500 USD repair starts PENDING (no post button, queue card + anomaly), self-approval 403, manager approves -> posts SETTLED');
 
   // ---------------------------------------------------------------- AI copilot NVOCC skills
   const skill = async (text) => {
@@ -1222,7 +1360,7 @@ try {
   await openForm('opTradeDoc');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/trade-document-form.png') });
   await closeModal();
-  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-movements.png, container-form.png, container-acquisition.png, container-dropoff.png, container-owners.png, container-reports.png, container-det.png, container-det-exposure.png, container-damage.png, dashboard-free-time.png and dashboard.png');
+  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-movements.png, container-form.png, container-acquisition.png, container-dropoff.png, container-owners.png, container-reports.png, container-det.png, container-det-exposure.png, container-det-waiver.png, container-damage.png, container-damage-approval.png, dashboard-free-time.png and dashboard.png');
 
   const health = await (await apiFetch(`/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);
