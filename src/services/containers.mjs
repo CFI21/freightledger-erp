@@ -770,6 +770,7 @@ export async function containerJourney(tx, ref) {
             own.owner_code owner_code, s.job_no,
             ap.code acquisition_partner_code, ap.name acquisition_partner_name,
             ro.code return_office_code, ro.name return_office_name,
+            jv.voucher_no acquisition_voucher_no, oc.reference_no acquisition_owner_charge_ref,
             g.country_code, g.country_name, g.region_code, g.region_name, g.continent_code, g.continent_name
        FROM cntr_containers c
        LEFT JOIN offices o ON o.id=c.current_office_id
@@ -780,11 +781,18 @@ export async function containerJourney(tx, ref) {
        LEFT JOIN shipments s ON s.id=c.shipment_id
        LEFT JOIN partners ap ON ap.id=c.acquired_from_partner_id
        LEFT JOIN offices ro ON ro.id=c.return_office_id
+       LEFT JOIN journal_vouchers jv ON jv.id=c.acquisition_voucher_id
+       LEFT JOIN cntr_owner_charges oc ON oc.id=c.acquisition_owner_charge_id
        LEFT JOIN geo_country_map g ON g.country_code = NULLIF(UPPER(TRIM(o.country)), '')`;
   const c = /^\d+$/.test(key)
     ? await tx.one(`${baseSql} WHERE c.id=$1`, [Number(key)])
     : await tx.one(`${baseSql} WHERE c.container_no=$1`, [key.toUpperCase()]);
   if (!c) fail(404, `container ${key} not found`);
+
+  const postStatus = c.acquisition_posting_status || 'UNPOSTED';
+  const postingNote = postStatus === 'POSTED'
+    ? `Posted${c.acquisition_voucher_no ? ` · voucher ${c.acquisition_voucher_no}` : ''}${c.acquisition_owner_charge_ref ? ` · owner charge ${c.acquisition_owner_charge_ref}` : ''}`
+    : postStatus === 'PENDING_APPROVAL' ? `Waiting for approval${c.acquisition_voucher_no ? ` · voucher ${c.acquisition_voucher_no}` : ''}` : null;
 
   const events = [];
   const acqNote = c.acquisition_type ? journeyAcqNote(c) : null;
@@ -797,6 +805,7 @@ export async function containerJourney(tx, ref) {
         c.acquisition_partner_code ? `${c.acquisition_partner_code} — ${c.acquisition_partner_name}` : null,
         c.acquisition_location, c.acquisition_ref,
         c.return_office_code ? `one-way drop-off ${c.return_office_code} — ${c.return_office_name}` : null,
+        postingNote,
       ].filter(Boolean).join(' · ') || null,
       office_code: null, partner_code: c.acquisition_partner_code || null,
       amount: c.acquisition_cost, currency: c.acquisition_currency || null, reference: c.acquisition_ref || null, source: 'ACQUISITION',
@@ -927,6 +936,9 @@ export async function containerJourney(tx, ref) {
       owner_type: c.owner_type,
       owner_code: c.owner_code || null,
       journey_started_at: c.journey_started_at || null,
+      posting_status: c.acquisition_posting_status || 'UNPOSTED',
+      voucher_no: c.acquisition_voucher_no || null,
+      owner_charge_ref: c.acquisition_owner_charge_ref || null,
     },
     current: {
       status: c.status,

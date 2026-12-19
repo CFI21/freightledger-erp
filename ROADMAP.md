@@ -41,7 +41,7 @@
 - [x] Container journey starting from acquisition: purchase, exchange, lease or one-way lease (`POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal) — shipped in `14bf61d`
 - [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
 
-## Phase 3 — NVOCC billing depth — IN PROGRESS (5 of 8 done)
+## Phase 3 — NVOCC billing depth — IN PROGRESS (6 of 8 done)
 
 - [x] **Customer-side DEM/DET billing** — shipped in `b84879a`.
 - [x] **Customer DEM/DET FX conversion** — shipped in this commit.
@@ -49,8 +49,8 @@
 - [x] **Free-time expiry alerts / dashboard** — shipped in this commit. `GET /api/containers/det-exposure` lists containers whose `free_until` is within N days or overdue, with estimated exposure using applicable slabs; Dashboard metric + `#detExposureCard`, DEM/DET tab `#detExposureTabCard`, filter modal, apply-tariff shortcut, copilot `nvocc_det_exposure`, anomalies `DET_EXPOSURE_OVERDUE`/`DUE_SOON`.
   - Acceptance: sorted exposure, dashboard count, verified numbers 1450/935/820/2010, port resolution via UN/LOCODE hints only.
 - [x] **Owner container statement PDF/CSV export** — printable owner statement (charges, settlements, stock movements) and CSV download of container registers.
-- [ ] **Acquisition cost posting & one-way drop-off settlement** — capitalise `PURCHASE` cost (asset vs expense) and charge one-way lease fees / exchange differences to the lessor owner (owner charge) and optionally a Job ID; flag containers that passed their one-way `return_office_id` drop-off branch.
-  - Acceptance: purchase creates an asset/expense entry; one-way lease fee posts an owner charge; overdue drop-off appears in alerts.
+- [x] **Acquisition cost posting & one-way drop-off settlement** — `POST /api/containers/acquisition-cost` capitalises `PURCHASE`/`EXCHANGE` cost to **1400 Container Fleet (asset)** against 1220 Bank (cash) or 2100 AP (credit) — maker-checker parks vouchers ≥ USD 2,500 as `PENDING_APPROVAL`; `ONE_WAY` lease fees become a `LEASE_RENT` TO_OWNER owner charge to the lessor (charge code `OWF` → cost 5175, optional Job COST line); `GET /api/containers/one-way-dropoff` flags one-way containers past their `return_office_id` drop-off deadline (`OVERDUE`/`DUE_SOON`/`AT_DROP_OFF`) and `anomalies()` raises `ONE_WAY_DROPOFF_OVERDUE`/`DUE_SOON`; cards `#acqCostCard` + `#oneWayDropOffCard`, dashboard card `#oneWayDropoffCard`, Governance pending-approval card. *(this commit)*
+  - Acceptance: purchase creates an asset entry (Dr 1400 / Cr 1220|2100); one-way lease fee posts an owner charge; overdue drop-off appears in alerts. Verified by test #24 + smoke (`preview/container-acquisition.png`, `preview/container-dropoff.png`).
 - [ ] **Demurrage waiver / approval workflow** — waive or reduce a DEM/DET application with manager approval (maker-checker), audit trail.
 - [ ] **Damage repair approval** — optional manager approval before posting damage costs above a threshold.
 

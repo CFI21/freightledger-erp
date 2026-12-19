@@ -1,4 +1,6 @@
 node_modules/
+preview/dashboard-wide.png
+preview/owner-statement-print.pdf
 data/
 *.log
 .DS_Store

@@ -41,6 +41,9 @@ import {
   settleOwnerCharges, returnToOwnerStock, ownerStatement,
 } from './services/container_owners.mjs';
 import { previewLeaseAccrual, postLeaseAccrual, leaseAccrualReport } from './services/lease_accrual.mjs';
+import {
+  postContainerAcquisitionCost, previewAcquisitionCost, oneWayDropOffAlerts, acquisitionCostRegister, syncAcquisitionPosting,
+} from './services/container_acquisition.mjs';
 import { ownerStatementCsv, ownerStatementHtml, containerRegisterCsv, CONTAINER_REGISTERS } from './services/container_exports.mjs';
 import {
   listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
@@ -460,8 +463,16 @@ POST('/api/vouchers', async (tx, b, q, user) => {
   return b.post === true ? postVoucher(tx, draft.id, user) : draft;
 });
 POST('/api/vouchers/:id/submit', async (tx, b, q, user) => submitVoucher(tx, num(q.id), user, b));
-POST('/api/vouchers/:id/approve', async (tx, b, q, user) => approveVoucher(tx, num(q.id), user, b.approve !== false, b.note));
-POST('/api/vouchers/:id/post', async (tx, b, q, user) => postVoucher(tx, num(q.id), user));
+POST('/api/vouchers/:id/approve', async (tx, b, q, user) => {
+  const r = await approveVoucher(tx, num(q.id), user, b.approve !== false, b.note);
+  await syncAcquisitionPosting(tx, num(q.id));
+  return r;
+});
+POST('/api/vouchers/:id/post', async (tx, b, q, user) => {
+  const r = await postVoucher(tx, num(q.id), user);
+  await syncAcquisitionPosting(tx, num(q.id));
+  return r;
+});
 POST('/api/vouchers/:id/reverse', async (tx, b, q, user) => reverseVoucher(tx, num(q.id), user, b));
 POST('/api/periods/:period/lock', async (tx, b, q, user) => lockPeriod(tx, q.period, user, b.lock !== false));
 GET('/api/audit', async (tx, b, q) => ({
@@ -611,6 +622,13 @@ POST('/api/containers/attach', async (tx, b, q, user) => attachContainerToJob(tx
 POST('/api/containers/backfill', async (tx, b, q, user) => ({ registered: await backfillContainerRegisters(tx, user) }));
 POST('/api/containers/journey/start', async (tx, b, q, user) => startContainerJourney(tx, b, user));
 GET('/api/containers/journey/:id', async (tx, b, q) => containerJourney(tx, q.id));
+
+// ---------------------------------------------------------------- ACQUISITION COST POSTING / ONE-WAY DROP-OFF
+GET('/api/containers/acquisition-cost', async (tx, b, q) => acquisitionCostRegister(tx, q));
+POST('/api/containers/acquisition-cost/preview', async (tx, b, q) => previewAcquisitionCost(tx, b));
+POST('/api/containers/acquisition-cost', async (tx, b, q, user) => postContainerAcquisitionCost(tx, b, user));
+GET('/api/containers/one-way-dropoff', async (tx, b, q) => oneWayDropOffAlerts(tx, { ...q, flag: false }));
+POST('/api/containers/one-way-dropoff', async (tx, b, q) => oneWayDropOffAlerts(tx, { ...q, ...b }));
 
 // ---------------------------------------------------------------- DAMAGE & REPAIR
 GET('/api/containers/damage-repairs', async (tx, b, q) => ({ records: await listDamageRepairs(tx, q) }));

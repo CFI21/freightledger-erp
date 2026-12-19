@@ -14,7 +14,7 @@ const state = {
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
-  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
+  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrAcqRegister: null, cntrDropOff: null, cntrDropOffParams: {}, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
@@ -129,7 +129,7 @@ function journeyModal(j) {
   const cur = j.current || {};
   const chip = (label, val) => `<div class="card"><div class="metric-label">${esc(label)}</div><div class="metric small">${esc(String(val ?? '—'))}</div></div>`;
   const acqLine = a.type
-    ? `<b>${esc(a.label)}</b>${a.partner_code ? ` from ${esc(a.partner_code)} — ${esc(a.partner_name || '')}` : ''} on ${esc(a.date || '—')}${a.location ? ` at ${esc(a.location)}` : ''}${a.reference ? ` · ref ${esc(a.reference)}` : ''}${a.cost && Number(a.cost) ? ` · cost ${esc(money(a.cost, a.currency || ''))}` : ''}${a.return_office_code ? ` · one-way drop-off ${esc(a.return_office_code)}` : ''}`
+    ? `<b>${esc(a.label)}</b>${a.partner_code ? ` from ${esc(a.partner_code)} — ${esc(a.partner_name || '')}` : ''} on ${esc(a.date || '—')}${a.location ? ` at ${esc(a.location)}` : ''}${a.reference ? ` · ref ${esc(a.reference)}` : ''}${a.cost && Number(a.cost) ? ` · cost ${esc(money(a.cost, a.currency || ''))}` : ''}${a.return_office_code ? ` · one-way drop-off ${esc(a.return_office_code)}` : ''}${a.posting_status && a.posting_status !== 'UNPOSTED' ? ` · <span class="pill ${esc(String(a.posting_status).toLowerCase())}">${esc(String(a.posting_status).replace(/_/g, ' '))}</span>${a.voucher_no ? ` voucher ${esc(a.voucher_no)}` : ''}${a.owner_charge_ref ? ` owner charge ${esc(a.owner_charge_ref)}` : ''}` : ''}`
     : 'Acquisition origin not recorded';
   modal(`Container journey — ${j.container.container_no}`, `
     <div class="grid cards">
@@ -348,6 +348,16 @@ function detExposureQuery() {
   const s = q.toString();
   return s ? `?${s}` : '';
 }
+function dropOffQuery() {
+  const p = state.cntrDropOffParams || {};
+  const q = new URLSearchParams();
+  if (p.within_days !== undefined && p.within_days !== '') q.set('within_days', p.within_days);
+  if (p.allowed_days !== undefined && p.allowed_days !== '') q.set('allowed_days', p.allowed_days);
+  if (p.as_of) q.set('as_of', p.as_of);
+  if (p.include_all) q.set('include_all', '1');
+  const s = q.toString();
+  return s ? `?${s}` : '';
+}
 async function refresh() {
   const jobs = [
     get('/api/dashboard' + filterQuery()).then((d) => state.dashboard = d),
@@ -379,6 +389,8 @@ async function refresh() {
     get('/api/containers/owner-containers?limit=200').then((d) => state.cntrOwnerContainers = d.containers).catch(() => { state.cntrOwnerContainers = []; }),
     get('/api/containers/damage-repairs?limit=100').then((d) => state.cntrDamage = d.records).catch(() => { state.cntrDamage = []; }),
     get('/api/containers/damage-summary').then((d) => state.cntrDamageSummary = d).catch(() => { state.cntrDamageSummary = { by_owner: [], by_agent: [] }; }),
+    get('/api/containers/acquisition-cost?limit=200').then((d) => state.cntrAcqRegister = d).catch(() => { state.cntrAcqRegister = { containers: [], counts: {}, total: 0 }; }),
+    get('/api/containers/one-way-dropoff' + dropOffQuery()).then((d) => state.cntrDropOff = d).catch(() => { state.cntrDropOff = { containers: [], count: 0, overdue_count: 0 }; }),
   ];
   if (state.view === 'governance') jobs.push(get('/api/auth/users').then((d) => state.authUsers = d.users).catch(() => { state.authUsers = []; }));
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
@@ -448,8 +460,23 @@ function renderDashboard() {
       <div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Free until</th><th class="num">Days left</th><th class="num">Overdue days</th><th>Alert</th><th>Job</th><th>Branch</th><th>Country / port</th><th class="num">Est. exposure (USD)</th><th>Pricing</th></tr></thead><tbody>
         ${(exp.containers || []).slice(0, 15).map((x) => `<tr><td><b>${esc(x.container_no)}</b></td><td>${esc(x.container_type)}</td><td>${esc(String(x.status).replace(/_/g, ' '))}</td><td>${esc(x.free_until)}</td><td class="num">${x.days_left < 0 ? '—' : x.days_left}</td><td class="num">${x.overdue_days || 0}</td><td><span class="pill ${x.overdue ? 'HIGH' : 'MEDIUM'}">${esc(x.bucket.replace('_', ' '))}</span></td><td>${esc(x.job_no || '—')}</td><td>${esc(x.office_code || '—')}</td><td>${esc((x.legs || []).map((l) => `${l.country_code}/${l.port_code}`).filter((v, i, a) => a.indexOf(v) === i).join(' ') || '—')}</td><td class="num"><b>${esc(money(x.estimated_exposure_usd))}</b></td><td class="delta">${esc(x.pricing_note || (x.legs || []).map((l) => `${l.charge_type.slice(0, 3)} ${esc(l.chargeable_days)}d × tier = ${esc(money(l.amount))} ${esc(l.currency)}`).join(' · ') || '—')}</td></tr>`).join('') || '<tr><td colspan="12">No containers are overdue or approaching free-time expiry.</td></tr>'}
       </tbody></table></div>
-      <p class="delta" style="margin-top:8px"><button class="btn quiet" data-go="containers">Open Containers → DEM/DET</button></p></div>`;
-  $$('[data-go]').forEach((b) => b.onclick = () => { if (b.dataset.go === 'containers') state.containerTab = 'det'; setView(b.dataset.go); });
+      <p class="delta" style="margin-top:8px"><button class="btn quiet" data-go="containers">Open Containers → DEM/DET</button></p></div>
+    <div class="card" id="oneWayDropoffCard" style="margin-top:14px"><h2>One-way container drop-off alerts <span class="pill ${state.cntrDropOff?.overdue_count ? 'HIGH' : (state.cntrDropOff?.count ? 'MEDIUM' : '')}">${state.cntrDropOff?.count ?? 0} container(s)</span></h2>
+      <p class="delta">${(() => {
+        const ow = state.cntrDropOff;
+        if (!ow) return 'Drop-off data not loaded yet.';
+        return `As of ${esc(ow.as_of || '')} · one-way lease containers past or approaching the ${ow.allowed_days ?? 14}-day drop-off allowance to their return branch · <b>${ow.overdue_count ?? 0}</b> overdue · <b>${ow.due_soon_count ?? 0}</b> due soon${ow.at_dropoff_count ? ` · <b>${ow.at_dropoff_count}</b> at drop-off branch` : ''} — flagged in the anomaly feed as ONE_WAY_DROPOFF_OVERDUE.`;
+      })()}</p>
+      <div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Acquired</th><th>Drop-off due</th><th class="num">Days left</th><th class="num">Overdue days</th><th>Alert</th><th>Return branch</th><th>Current branch</th><th>Owner</th><th>Job</th></tr></thead><tbody>
+        ${((state.cntrDropOff?.containers) || []).slice(0, 15).map((x) => `<tr><td><b>${esc(x.container_no)}</b></td><td>${esc(x.container_type)}</td><td>${esc(String(x.status).replace(/_/g, ' '))}</td><td>${esc(x.acquisition_date)}</td><td>${esc(x.dropoff_due_date)}</td><td class="num">${x.days_left < 0 ? '—' : x.days_left}</td><td class="num">${x.overdue_days || 0}</td><td><span class="pill ${x.bucket === 'OVERDUE' ? 'HIGH' : (x.bucket === 'DUE_SOON' ? 'MEDIUM' : '')}">${esc(String(x.bucket).replace('_', ' '))}</span></td><td>${esc(x.return_office_code || '—')}</td><td>${esc(x.current_office_code || '—')}${x.arrived_at_dropoff ? ' ✓' : ''}</td><td>${esc(x.owner_code || x.owner_partner_code || '—')}</td><td>${esc(x.job_no || '—')}</td></tr>`).join('') || '<tr><td colspan="12">No one-way containers are overdue or approaching their drop-off branch.</td></tr>'}
+      </tbody></table></div>
+      <p class="delta" style="margin-top:8px"><button class="btn quiet" data-go="oneway">Open Containers → one-way drop-off</button></p></div>`;
+  $$('[data-go]').forEach((b) => b.onclick = () => {
+    const go = b.dataset.go;
+    if (go === 'containers') state.containerTab = 'det';
+    if (go === 'oneway') state.containerTab = 'containers';
+    setView(go === 'oneway' ? 'containers' : go);
+  });
   $$('[data-job]').forEach((tr) => tr.onclick = () => { state.selectedShipment = tr.dataset.job; setView('shipments'); });
 }
 
@@ -802,8 +829,13 @@ function reportTable(data) {
 
 // ---------------------------------------------------------------- GOVERNANCE
 function renderGovernance() {
+  const acqPending = (state.cntrAcqRegister?.containers || []).filter((c) => c.posting_status === 'PENDING_APPROVAL' || c.posting_status === 'REJECTED');
+  const acqNote = acqPending.length
+    ? `<div class="card" style="margin-bottom:14px" id="acqPendingCard"><h2>Acquisition vouchers awaiting approval <span class="pill MEDIUM">${acqPending.length}</span></h2><p class="delta" style="margin:0 0 8px">Purchase / exchange acquisition postings of USD 2,500 or more park here (maker-checker). Approve the voucher in the queue below to post it — the container's posting register flips to POSTED automatically.</p><div class="scroll"><table><thead><tr><th>Container</th><th>Acquired by</th><th class="num">Cost</th><th>Voucher</th><th>Posting</th></tr></thead><tbody>${acqPending.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(String(c.acquisition_type || '').replace('_', '-'))}</td><td class="num">${esc(money(c.acquisition_cost, c.acquisition_currency || ''))}</td><td>${c.voucher_no ? `<b>${esc(c.voucher_no)}</b>` : '—'}</td><td><span class="pill ${esc(String(c.posting_status).toLowerCase())}">${esc(String(c.posting_status).replace(/_/g, ' '))}</span></td></tr>`).join('')}</tbody></table></div></div>`
+    : '';
   $('#view-governance').innerHTML = `
     <div class="page-head"><div><h1>Governance & Audit</h1><p>Maker-checker · immutable posted vouchers · period locks · full before/after diff</p></div></div>
+    ${acqNote}
     <div class="grid two">
       <div class="card"><h2>Voucher queue</h2><div class="scroll"><table><thead><tr><th>No</th><th>Type</th><th>Status</th><th class="num">Debit</th><th></th></tr></thead><tbody>${state.vouchers.slice(0, 60).map((v) => `<tr><td><a href="#" class="vlink" data-id="${v.id}">${esc(v.voucher_no)}</a></td><td>${esc(v.voucher_type)}</td><td><span class="pill ${esc(v.status)}">${esc(v.status)}</span></td><td class="num">${esc(money(v.total_debit))}</td><td class="actions">${v.status === 'PENDING_APPROVAL' ? `<button class="btn approve" data-id="${v.id}">Approve</button>` : ''}${v.status === 'POSTED' ? `<button class="btn quiet reverse" data-id="${v.id}">Reverse</button>` : ''}</td></tr>`).join('')}</tbody></table></div></div>
       <div class="card"><h2>Period control</h2><div class="form-row"><label class="field">Period<select id="period">${state.meta.fiscal_periods.map((p) => `<option value="${esc(p.period)}">${esc(p.period)} — ${esc(p.status)}</option>`).join('')}</select></label><button class="btn quiet" id="lockPeriod">Lock</button><button class="btn quiet" id="unlockPeriod">Reopen</button></div>
@@ -1349,7 +1381,26 @@ function renderContainers() {
       ${opCard('cntrJourneyStart', 'Start container journey', 'How the container entered the fleet — purchase, exchange, lease or one-way lease — opens its journey timeline.', 'Start journey')}
       ${opCard('cntrBackfill', 'Sync from bookings', 'Scan every Job ID with a container number and auto-register missing containers, lessor owners and gate-out movements.', 'Sync now')}
       ${opCard('cntrExport', 'Download container register', 'CSV export of the container register, owner containers, movements, owner charges or partner change history.', 'Download CSV')}
+      ${opCard('cntrAcqPost', 'Post acquisition cost', 'Capitalise a purchase / exchange cost to Container Fleet (asset 1400) or charge a one-way lease fee to the lessor owner (TO_OWNER, optional Job COST).', 'Post acquisition')}
+      ${opCard('cntrAcqPreview', 'Preview acquisition cost', 'See the posting plan (capitalise or one-way lease fee), amount, currency and GL accounts before posting.', 'Preview plan')}
     </div>
+    ${(() => {
+      const reg = state.cntrAcqRegister || { containers: [], counts: {}, total: 0 };
+      const ow = state.cntrDropOff || { containers: [], count: 0, overdue_count: 0, due_soon_count: 0 };
+      const countTxt = Object.entries(reg.counts || {}).map(([k, n]) => `${String(k).replace(/_/g, ' ').toLowerCase()} ${n}`).join(' · ') || 'none';
+      const prm = state.cntrDropOffParams || {};
+      return `<div class="card" style="margin-top:14px" id="acqCostCard"><h3>Acquisition cost posting register</h3>
+      <p style="color:#667;font-size:13px;margin:0 0 8px">Purchase / exchange costs are capitalised — Dr <b>1400 Container Fleet (asset)</b>, Cr <b>1220 Bank</b> (cash) or <b>2100 Trade Accounts Payable</b> (credit). One-way lease fees are charged to the lessor owner (<b>LEASE_RENT</b>, TO_OWNER, charge code <b>OWF</b>) and optionally pushed to the Job ID as COST. Postings of USD 2,500 or more park in the approval matrix until a second approver posts them. <b>${reg.total ?? 0}</b> container(s) with an acquisition journey — ${esc(countTxt)}.</p>
+      <div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Acquired by</th><th>Acquired</th><th class="num">Acquisition cost</th><th>Posting</th><th>Voucher</th><th>Owner charge</th><th>Drop-off branch</th><th>Owner</th><th>Job</th></tr></thead><tbody>
+        ${(reg.containers || []).map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(c.container_type)}</td><td>${esc(String(c.status).replace(/_/g, ' '))}</td><td><span class="pill">${esc(String(c.acquisition_type || '').replace('_', '-'))}</span></td><td>${esc(c.acquisition_date || '—')}</td><td class="num">${esc(money(c.acquisition_cost, c.acquisition_currency || ''))}</td><td><span class="pill ${esc(String(c.posting_status || 'UNPOSTED').toLowerCase())}">${esc(String(c.posting_status || 'UNPOSTED').replace(/_/g, ' '))}</span></td><td>${c.voucher_no ? `<b>${esc(c.voucher_no)}</b>` : '—'}</td><td>${c.owner_charge_id ? `${esc(money(c.owner_charge_amount, c.owner_charge_currency || ''))} <span class="pill ${esc(String(c.owner_charge_status || '').toLowerCase())}">${esc(c.owner_charge_status || '')}</span>` : '—'}</td><td>${esc(c.return_office_code || '—')}${c.one_way_dropoff_flagged_at ? ' <span class="pill HIGH">FLAGGED</span>' : ''}</td><td>${esc(c.owner_code || c.owner_partner_code || '—')}</td><td>${esc(c.job_no || '—')}</td></tr>`).join('') || '<tr><td colspan="12">No containers with an acquisition journey yet — use Start container journey to record a purchase, exchange, lease or one-way lease.</td></tr>'}
+      </tbody></table></div></div>
+    <div class="card" style="margin-top:14px" id="oneWayDropOffCard"><h3>One-way drop-off alerts</h3>
+      <p style="color:#667;font-size:13px;margin:0 0 8px">One-way lease containers must be dropped off at their <b>return branch</b> within the allowed days of acquisition (default ${ow.allowed_days ?? 14} days). Overdue containers are flagged and raised in the anomaly feed (ONE_WAY_DROPOFF_OVERDUE). As of <b>${esc(ow.as_of || '')}</b> · <b>${ow.count ?? 0}</b> container(s): ${ow.overdue_count ?? 0} overdue, ${ow.due_soon_count ?? 0} due soon${ow.at_dropoff_count ? `, ${ow.at_dropoff_count} at drop-off branch` : ''}${prm.include_all ? ' · including containers still within the allowance' : ''}.</p>
+      <div class="actions" style="margin:6px 0 10px"><button class="btn quiet" id="cntrDropOffEdit">Change window / filters</button>${prm.within_days !== undefined || prm.allowed_days !== undefined || prm.include_all || prm.as_of ? '<button class="btn quiet" id="cntrDropOffReset">Reset filters</button>' : ''}</div>
+      <div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Acquired</th><th>Drop-off due</th><th class="num">Days left</th><th class="num">Overdue days</th><th>Alert</th><th>Return branch</th><th>Current branch</th><th>Owner</th><th>Job</th></tr></thead><tbody>
+        ${(ow.containers || []).map((x) => `<tr><td><b>${esc(x.container_no)}</b></td><td>${esc(x.container_type)}</td><td>${esc(String(x.status).replace(/_/g, ' '))}</td><td>${esc(x.acquisition_date)}</td><td>${esc(x.dropoff_due_date)}</td><td class="num">${x.days_left < 0 ? '—' : x.days_left}</td><td class="num">${x.overdue_days || 0}</td><td><span class="pill ${x.bucket === 'OVERDUE' ? 'HIGH' : (x.bucket === 'DUE_SOON' ? 'MEDIUM' : '')}">${esc(String(x.bucket).replace('_', ' '))}</span></td><td>${esc(x.return_office_code || '—')}</td><td>${esc(x.current_office_code || '—')}${x.arrived_at_dropoff ? ' ✓' : ''}</td><td>${esc(x.owner_code || x.owner_partner_code || '—')}</td><td>${esc(x.job_no || '—')}</td></tr>`).join('') || '<tr><td colspan="12">No one-way containers are overdue or approaching their drop-off branch.</td></tr>'}
+      </tbody></table></div></div>`;
+    })()}
     <div class="card" style="margin-top:14px"><h3>Container register</h3><p style="color:#667;font-size:13px;margin:0 0 8px">Booked containers are registered automatically from the booking / BL screen together with their owner and gate-out movement. Use <b>Journey</b> to follow a container from its acquisition origin through every movement.</p><div class="actions" style="margin-bottom:10px"><button class="btn quiet" id="cntrExportCsv" type="button">Download register CSV</button></div><div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Owner</th><th>Acquired by</th><th>Branch</th><th>Depot</th><th>Agent</th><th>Job</th><th>Last location</th><th>Free until</th><th>Actions</th></tr></thead><tbody>
       ${state.cntrContainers.map((c) => `<tr><td><b>${esc(c.container_no)}</b></td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(c.status.toLowerCase())}">${esc(c.status.replace(/_/g, ' '))}</span></td><td>${esc(c.owner_code || '—')}</td><td>${c.acquisition_type ? `<span class="pill">${esc(String(c.acquisition_type).replace('_', '-'))}</span>` : '—'}</td><td>${esc(c.office_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.job_no || '—')}</td><td>${esc(c.last_location || '—')}</td><td>${esc(c.free_until ? String(c.free_until).slice(0, 10) : '—')}</td><td class="actions"><button class="btn quiet cntrJourney" data-id="${c.id}">Journey</button></td></tr>`).join('') || '<tr><td colspan="12">No containers registered yet</td></tr>'}</tbody></table></div></div>`;
   } else if (t === 'movements') {
@@ -1547,6 +1598,42 @@ function renderContainers() {
   };
 
   if (t === 'containers') bind('cntrExportCsv', () => registerExportModal('containers'));
+  if (t === 'containers') {
+    const acqForm = () => formModal('Post acquisition cost', [
+      { id: 'container_id', label: 'Container (with an acquisition journey)', type: 'select', options: cntrOpts() },
+      { id: 'method', label: 'If purchase / exchange — paid by', type: 'select', options: [['CASH', 'Cash — Cr 1220 Bank (or bank account below)'], ['CREDIT', 'Credit — Cr 2100 Trade Accounts Payable']] },
+      { id: 'bank_account_code', label: 'Bank account code (cash only, blank = 1220)', placeholder: '1220' },
+      { id: 'posting_date', label: 'Posting date (blank = acquisition date)', type: 'date' },
+      { id: 'due_date', label: 'Owner fee due date (one-way only)', type: 'date' },
+      { id: 'reference_no', label: 'Reference (blank = OWF-<container>)' },
+      { id: 'push_to_job', label: 'One-way fee: post to Job ID as COST', type: 'checkbox', value: true },
+      { id: 'notes', label: 'Notes', type: 'textarea' },
+    ], (b) => post('/api/containers/acquisition-cost', b), 'Post cost');
+    bind('cntrAcqPost', acqForm);
+    bind('cntrAcqPreview', () => formModal('Preview acquisition cost posting', [
+      { id: 'container_id', label: 'Container', type: 'select', options: cntrOpts() },
+      { id: 'method', label: 'If purchase / exchange — paid by', type: 'select', options: [['CASH', 'Cash — Cr 1220 Bank'], ['CREDIT', 'Credit — Cr 2100 AP']] },
+      { id: 'posting_date', label: 'Posting date (blank = acquisition date)', type: 'date' },
+    ], (b) => post('/api/containers/acquisition-cost/preview', b), 'Preview'));
+    // One-way drop-off alerts: change the look-ahead window / allowance, or include containers still within the allowance.
+    const dropOffModal = () => {
+      const cur = state.cntrDropOffParams || {};
+      formModal('One-way drop-off window', [
+        { id: 'within_days', label: 'Drop-off due within (days)', type: 'number', value: cur.within_days === undefined ? 7 : cur.within_days },
+        { id: 'allowed_days', label: 'Allowed days from acquisition to drop-off', type: 'number', value: cur.allowed_days === undefined ? 14 : cur.allowed_days },
+        { id: 'as_of', label: 'As of date (blank = today)', type: 'date', value: cur.as_of || '' },
+        { id: 'include_all', label: 'Also list containers still within the allowance', type: 'checkbox', value: !!cur.include_all },
+      ], async (body) => {
+        const numOr = (v, d) => { const n = v === '' || v === undefined || v === null ? d : Number(v); return Number.isFinite(n) ? n : d; };
+        state.cntrDropOffParams = { within_days: numOr(body.within_days, 7), allowed_days: numOr(body.allowed_days, 14), as_of: body.as_of || '', include_all: !!body.include_all };
+        await refresh();
+        const ow = state.cntrDropOff || {};
+        return { within_days: ow.within_days, allowed_days: ow.allowed_days, as_of: ow.as_of || null, count: ow.count ?? null, overdue_count: ow.overdue_count ?? null, due_soon_count: ow.due_soon_count ?? null, at_dropoff_count: ow.at_dropoff_count ?? null, containers: (ow.containers || []).map((x) => ({ container_no: x.container_no, bucket: x.bucket, dropoff_due_date: x.dropoff_due_date, days_left: x.days_left, overdue_days: x.overdue_days, return_office_code: x.return_office_code })) };
+      }, 'Apply filters');
+    };
+    bind('cntrDropOffEdit', dropOffModal);
+    bind('cntrDropOffReset', async () => { state.cntrDropOffParams = {}; await refresh(); toast('Drop-off filters reset'); });
+  }
   if (t === 'owners') bind('cntrOwnerStmtCsv', () => formModal('Owner statement (printable / PDF / CSV)', [{ id: 'owner_id', label: 'Owner', type: 'select', options: ownerOpts() }], (b) => ownerStatementModal(b.owner_id), 'Open statement'));
   if (t === 'containers') bind('cntrNew', () => formModal('Register container', [
     { id: 'container_no', label: 'Container no', placeholder: 'MSCU1234567' },

@@ -316,6 +316,105 @@ try {
   await closeModal();
   log('container journey: one-way lease and purchase acquisition, timeline and journey modal');
 
+  // Acquisition cost posting & one-way drop-off settlement: one-way lease fee -> lessor owner charge + Job COST line;
+  // purchase cost -> capitalised to 1400 Container Fleet (3200 USD >= 2500 parks in the approval matrix); drop-off alerts.
+  await page.locator('#acqCostCard').waitFor({ state: 'attached' });
+  await page.locator('#acqCostCard').scrollIntoViewIfNeeded();
+  assert.match(await page.locator('#acqCostCard').innerText(), /Acquisition cost posting register/i);
+  assert.match(await page.locator('#acqCostCard').innerText(), new RegExp(`JRNU${stamp}`), 'acquisition posting register missing the journey container');
+  assert.match(await page.locator('#oneWayDropOffCard').innerText(), /One-way drop-off alerts/i);
+
+  await openForm('cntrAcqPreview');
+  await fill({ container_id: journeyC.id });
+  const acqPreview1 = await submitForm('preview one-way acquisition cost');
+  assert.match(acqPreview1, /"kind"\s*:\s*"LEASE_FEE"/);
+  assert.match(acqPreview1, /"charge_code"\s*:\s*"OWF"/);
+  assert.match(acqPreview1, /"owner_charge"\s*:\s*"TO_OWNER"/);
+  assert.match(acqPreview1, /"owner_code"\s*:\s*"OWN-VEN-ROTTERDAM"/);
+  assert.match(acqPreview1, /"already_posted"\s*:\s*false/);
+
+  await openForm('cntrAcqPost');
+  await fill({ container_id: journeyC.id, due_date: '2026-03-01', reference_no: `OWF-SMOKE-${stamp}`, push_to_job: false, notes: `Smoke one-way fee ${stamp}` });
+  const owPost = await submitForm('post one-way lease fee');
+  assert.match(owPost, /"status"\s*:\s*"POSTED"/);
+  assert.match(owPost, /"charge_type"\s*:\s*"LEASE_RENT"/);
+  assert.match(owPost, /"direction"\s*:\s*"TO_OWNER"/);
+  assert.match(owPost, /"owner_code"\s*:\s*"OWN-VEN-ROTTERDAM"/);
+  assert.match(owPost, /"owner_charge"\s*:\s*\{[\s\S]*"reference_no"\s*:\s*"OWF-SMOKE-/);
+  assert.match(owPost, /"amount"\s*:\s*"450/);
+  assert.match(owPost, /"owner_code"\s*:\s*"OWN-VEN-ROTTERDAM"/);
+  assert.match(owPost, /"job_charge"\s*:\s*null/);
+
+  // the journey container now shows the acquisition journey as POSTED on its timeline and in its acquisition summary
+  const journeyAfterPost = await (await apiFetch(`/api/containers/journey/${journeyC.id}`)).json();
+  assert.equal(journeyAfterPost.acquisition.posting_status, 'POSTED', 'journey acquisition summary missing POSTED posting status');
+  assert.equal(journeyAfterPost.acquisition.owner_charge_ref, `OWF-SMOKE-${stamp}`);
+  assert.ok(journeyAfterPost.timeline.some((e) => e.source === 'ACQUISITION' && /Posted · owner charge/.test(e.detail || '')), 'journey timeline missing the acquisition posted note');
+
+  // POSTED is guarded: posting the same one-way fee again is refused with a clear message
+  await openForm('cntrAcqPost');
+  await fill({ container_id: journeyC.id, push_to_job: false });
+  await clearToast();
+  await page.locator('#modal-card [data-act="1"]').click();
+  await page.locator('#toast.error:not(.hidden)').waitFor({ timeout: 15000 });
+  assert.match(await page.locator('#toast').innerText(), /already charged/i);
+  await closeModal();
+
+  // purchase 3,200 USD (>= 2,500 threshold) parks in the maker-checker approval queue
+  const purC = purchase.container;
+  assert.equal(purC.container_no, `PURU${stamp}`, 'purchase container missing from journey start response');
+  await openForm('cntrAcqPost');
+  await fill({ container_id: purC.id, method: 'CREDIT', notes: `Smoke purchase ${stamp}` });
+  const purPost = await submitForm('post purchase acquisition cost');
+  assert.match(purPost, /"status"\s*:\s*"PENDING_APPROVAL"/);
+  assert.match(purPost, /"approval_required"\s*:\s*true/);
+  assert.match(purPost, /"method"\s*:\s*"CREDIT"/);
+  const purVoucherNo = (/"voucher_no"\s*:\s*"([^"]+)"/.exec(purPost) || [])[1];
+  assert.ok(purVoucherNo, 'parked purchase voucher number missing');
+  const acqRegAfter = await (await apiFetch(`/api/containers/acquisition-cost?limit=200`)).json();
+  const purRow = acqRegAfter.containers.find((c) => c.container_no === `PURU${stamp}`);
+  assert.equal(purRow?.posting_status, 'PENDING_APPROVAL', 'purchase container not parked as PENDING_APPROVAL');
+  assert.equal(purRow?.voucher_no, purVoucherNo);
+  const owRow = acqRegAfter.containers.find((c) => c.container_no === `JRNU${stamp}`);
+  assert.equal(owRow?.posting_status, 'POSTED');
+  assert.equal(Number(owRow?.owner_charge_amount), 450);
+  assert.equal(owRow?.return_office_code, 'ROT');
+
+  // on the containers tab the cards list both containers with their posting state
+  await page.waitForFunction((no) => (document.querySelector('#acqCostCard')?.innerText || '').includes(no), purVoucherNo, { timeout: 10000 });
+  const acqCardText = await page.locator('#acqCostCard').innerText();
+  assert.match(acqCardText, new RegExp(`PURU${stamp}`));
+  assert.match(acqCardText, /PENDING APPROVAL/i);
+  assert.match(acqCardText, new RegExp(`JRNU${stamp}`));
+  assert.match(acqCardText, /OWN-VEN-ROTTERDAM/);
+  assert.match(acqCardText, /450\.00 USD OPEN/);
+  await page.locator('#acqCostCard').screenshot({ path: path.join(ROOT, 'preview/container-acquisition.png') });
+
+  // one-way drop-off window: as of 2026-03-01 the 2026-02-10 one-way container (14-day allowance, due 2026-02-24) is OVERDUE
+  const dropOffApi = await (await apiFetch(`/api/containers/one-way-dropoff?as_of=2026-03-01&flag=0`)).json();
+  const journeyDrop = dropOffApi.containers.find((x) => x.container_no === `JRNU${stamp}`);
+  assert.ok(journeyDrop, 'one-way drop-off report missing the journey container');
+  assert.equal(journeyDrop.bucket, 'OVERDUE');
+  assert.equal(journeyDrop.dropoff_due_date, '2026-02-24');
+  assert.equal(journeyDrop.overdue_days, 5);
+  assert.equal(journeyDrop.return_office_code, 'ROT');
+  assert.equal(dropOffApi.overdue_count, dropOffApi.containers.filter((x) => x.bucket === 'OVERDUE').length);
+  await openForm('cntrDropOffEdit');
+  await fill({ within_days: 7, allowed_days: 14, as_of: '2026-03-01', include_all: true });
+  const dropOffResult = await submitForm('apply one-way drop-off window');
+  assert.match(dropOffResult, /"as_of"\s*:\s*"2026-03-01"/);
+  assert.match(dropOffResult, /"bucket"\s*:\s*"OVERDUE"/);
+  await page.waitForFunction((no) => (document.querySelector('#oneWayDropOffCard')?.innerText || '').includes(no), `JRNU${stamp}`, { timeout: 10000 });
+  const dropCardText = await page.locator('#oneWayDropOffCard').innerText();
+  assert.match(dropCardText, /OVERDUE/i);
+  assert.match(dropCardText, /2026-02-24/);
+  assert.match(dropCardText, /overdue/i);
+  await page.locator('#oneWayDropOffCard').scrollIntoViewIfNeeded();
+  await page.locator('#oneWayDropOffCard').screenshot({ path: path.join(ROOT, 'preview/container-dropoff.png') });
+  await page.locator('#cntrDropOffReset').click();
+  await page.waitForFunction(() => !document.querySelector('#cntrDropOffReset'), null, { timeout: 10000 });
+  log('acquisition cost posting: one-way fee -> lessor owner charge (LEASE_RENT / TO_OWNER, OWF) + journey POSTED event, duplicate guard, purchase parked PENDING_APPROVAL, drop-off window filter -> OVERDUE alert');
+
   await page.locator('[data-cntrtab="tasks"]').click();
   await openForm('cntrTask');
   await fill({
@@ -1123,7 +1222,7 @@ try {
   await openForm('opTradeDoc');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/trade-document-form.png') });
   await closeModal();
-  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-movements.png, container-form.png, container-owners.png, container-reports.png, container-det.png, container-det-exposure.png, container-damage.png, dashboard-free-time.png and dashboard.png');
+  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-movements.png, container-form.png, container-acquisition.png, container-dropoff.png, container-owners.png, container-reports.png, container-det.png, container-det-exposure.png, container-damage.png, dashboard-free-time.png and dashboard.png');
 
   const health = await (await apiFetch(`/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);

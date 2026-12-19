@@ -510,6 +510,18 @@ export async function anomalies(tx) {
       }
     }
   } catch { /* free-time alerts are advisory; never block the anomaly feed */ }
+  // 6. one-way lease drop-off: containers that passed their return_office_id drop-off branch deadline
+  try {
+    const { oneWayDropOffAlerts } = await import('./container_acquisition.mjs');
+    const ow = await oneWayDropOffAlerts(tx, { within_days: 7 });
+    for (const c of ow.containers) {
+      if (c.bucket === 'OVERDUE') {
+        out.push({ severity: 'HIGH', code: 'ONE_WAY_DROPOFF_OVERDUE', message: `${c.container_no} (${c.container_type}) is ${c.overdue_days} day(s) past the one-way drop-off deadline ${c.dropoff_due_date} at ${c.return_office_code || 'return branch'}${c.current_office_code ? ` — still at ${c.current_office_code}` : ''}`, container_id: c.container_id, overdue_days: c.overdue_days, dropoff_due_date: c.dropoff_due_date, return_office_code: c.return_office_code });
+      } else if (c.bucket === 'DUE_SOON') {
+        out.push({ severity: 'MEDIUM', code: 'ONE_WAY_DROPOFF_DUE_SOON', message: `${c.container_no} (${c.container_type}) must be dropped off at ${c.return_office_code || 'return branch'} by ${c.dropoff_due_date} (${c.days_left} day(s) left)`, container_id: c.container_id, dropoff_due_date: c.dropoff_due_date, return_office_code: c.return_office_code });
+      }
+    }
+  } catch { /* drop-off alerts are advisory; never block the anomaly feed */ }
   return out;
 }
 

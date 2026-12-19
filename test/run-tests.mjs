@@ -753,6 +753,181 @@ await check('Owner statement PDF/CSV export: printable statement, CSV download w
   }
 });
 
+await check('Acquisition cost posting & one-way drop-off settlement: PURCHASE capitalised to asset 1400, ONE_WAY fee to lessor owner + Job COST, drop-off overdue alerts + anomalies, RBAC', async () => {
+  const { startContainerJourney } = await import('../src/services/containers.mjs');
+  const { postContainerAcquisitionCost, previewAcquisitionCost, oneWayDropOffAlerts, acquisitionCostRegister, syncAcquisitionPosting } = await import('../src/services/container_acquisition.mjs');
+  const { approveVoucher } = await import('../src/core/gl.mjs');
+  const { anomalies } = await import('../src/services/ops.mjs');
+  const { permissionFor, can } = await import('../src/core/security.mjs');
+  const manager = { id: 2, username: 'ops.manager', role: 'MANAGER' };
+  const voucherById = (id) => db.tx((tx) => getVoucher(tx, id));
+  assert.equal(permissionFor('POST', '/api/containers/acquisition-cost'), 'gl.write');
+  assert.equal(permissionFor('POST', '/api/containers/acquisition-cost/preview'), 'gl.write');
+  assert.equal(permissionFor('GET', '/api/containers/acquisition-cost'), 'read');
+  assert.equal(permissionFor('GET', '/api/containers/one-way-dropoff'), 'read');
+  assert.equal(can('ACCOUNTANT', 'gl.write'), true);
+  assert.equal(can('VIEWER', 'gl.write'), false);
+
+  // ---- 1) PURCHASE (cash) below the approval threshold posts immediately: Dr 1400 Container Fleet (asset) / Cr 1220 Bank
+  const pur = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-PUR-0001', container_type: '40HC', acquisition_type: 'PURCHASE', partner_id: 7, acquisition_date: '2026-02-11', acquisition_cost: 900, acquisition_currency: 'USD', current_office_id: 1 }, admin));
+  const tbBefore = await db.tx((tx) => trialBalance(tx));
+  const cashPost = await db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: pur.container.id, method: 'CASH', notes: 'test' }, admin));
+  assert.equal(cashPost.status, 'POSTED');
+  assert.equal(cashPost.method, 'CASH');
+  assert.equal(cashPost.amount, '900.0000');
+  assert.equal(cashPost.voucher.status, 'POSTED');
+  const vCash = await voucherById(cashPost.voucher.id);
+  assert.equal(vCash.voucher_type, 'JOURNAL');
+  assert.equal(vCash.source_module, 'CONTAINER_ACQ');
+  assert.equal(vCash.source_ref, 'ACQ-PUR-0001');
+  assert.equal(vCash.status, 'POSTED');
+  const lAsset = vCash.lines.find((l) => l.account_code === '1400');
+  const lCash = vCash.lines.find((l) => l.account_code === '1220');
+  assert.ok(lAsset && Number(lAsset.debit) === 900 && Number(lAsset.credit) === 0, 'Dr 1400 fleet asset 900 expected');
+  assert.ok(lCash && Number(lCash.debit) === 0 && Number(lCash.credit) === 900, 'Cr 1220 bank 900 expected');
+  assert.equal(lAsset.description.includes('fleet asset'), true);
+  const tbAfter = await db.tx((tx) => trialBalance(tx));
+  assert.equal(Number(tbAfter.totals.debit) - Number(tbBefore.totals.debit), 900, 'trial balance Dr increases by the capitalised cost');
+  assert.ok(tbAfter.accounts.some((a) => a.account_code === '1400' && Number(a.total_debit) >= 900), 'account 1400 Container Fleet shows the capitalised cost');
+  const purRow = await db.tx((tx) => tx.one(`SELECT acquisition_posting_status, acquisition_voucher_id, acquisition_posted_at FROM cntr_containers WHERE container_no='ACQ-PUR-0001'`));
+  assert.equal(purRow.acquisition_posting_status, 'POSTED');
+  assert.equal(purRow.acquisition_voucher_id, cashPost.voucher.id);
+  assert.ok(purRow.acquisition_posted_at);
+  // duplicate posting is refused (409) — one acquisition, one entry
+  await assert.rejects(() => db.tx((tx) => postContainerAcquisitionCost(tx, { container_no: 'ACQ-PUR-0001' }, admin)), (e) => e.status === 409 && /already posted/.test(e.message));
+  // preview after posting: capitalise plan, flagged as already posted
+  const pv1 = await db.tx((tx) => previewAcquisitionCost(tx, { container_no: 'ACQ-PUR-0001' }));
+  assert.equal(pv1.plan.kind, 'CAPITALISE'); assert.equal(pv1.plan.debit_account, '1400'); assert.equal(pv1.plan.credit_account, '1220');
+  assert.equal(pv1.already_posted, true); assert.equal(pv1.posting.status, 'POSTED');
+
+  // ---- 2) PURCHASE (credit) above the USD 2,500 approval threshold: parked in maker-checker, then approved -> POSTED
+  const big = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-PUR-0002', container_type: '40HC', acquisition_type: 'PURCHASE', partner_id: 7, acquisition_date: '2026-02-12', acquisition_cost: 3200, acquisition_currency: 'USD', current_office_id: 1 }, admin));
+  const creditPost = await db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: big.container.id, method: 'CREDIT' }, admin));
+  assert.equal(creditPost.status, 'PENDING_APPROVAL');
+  assert.equal(creditPost.approval_required, true);
+  assert.equal(creditPost.voucher.status, 'PENDING_APPROVAL');
+  const parked = await db.tx((tx) => tx.one(`SELECT acquisition_posting_status, acquisition_voucher_id FROM cntr_containers WHERE id=$1`, [big.container.id]));
+  assert.equal(parked.acquisition_posting_status, 'PENDING_APPROVAL');
+  assert.equal(parked.acquisition_voucher_id, creditPost.voucher.id);
+  // maker-checker: a different non-admin user can approve the parked voucher (manager) -> container flips to POSTED via syncAcquisitionPosting
+  assert.equal(typeof approveVoucher, 'function');
+  await db.tx(async (tx) => { const r = await approveVoucher(tx, creditPost.voucher.id, manager, true, 'approved for test'); assert.equal(r.status, 'POSTED'); const s = await syncAcquisitionPosting(tx, creditPost.voucher.id); assert.equal(s.container_no, 'ACQ-PUR-0002'); });
+  const vBig = await voucherById(creditPost.voucher.id);
+  assert.equal(vBig.status, 'POSTED');
+  const lAp = vBig.lines.find((l) => l.account_code === '2100');
+  assert.ok(lAp && Number(lAp.debit) === 0 && Number(lAp.credit) === 3200, 'Cr 2100 trade payables 3200 expected for CREDIT method');
+  assert.equal(vBig.lines.find((l) => l.account_code === '1400').debit, '3200.0000');
+  const bigRow = await db.tx((tx) => tx.one(`SELECT acquisition_posting_status FROM cntr_containers WHERE id=$1`, [big.container.id]));
+  assert.equal(bigRow.acquisition_posting_status, 'POSTED');
+  // a parked voucher still pending must block a re-post instead of creating a second entry
+  const big3 = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-PUR-0003', container_type: '20GP', acquisition_type: 'PURCHASE', partner_id: 7, acquisition_date: '2026-02-12', acquisition_cost: 5000, acquisition_currency: 'USD', current_office_id: 1 }, admin));
+  const first3 = await db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: big3.container.id }, admin));
+  assert.equal(first3.status, 'PENDING_APPROVAL');
+  await assert.rejects(() => db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: big3.container.id }, admin)), (e) => e.status === 409 && /waiting for approval/.test(e.message), 'pending voucher must not be posted twice');
+  // EXCHANGE with zero cost cannot be capitalised
+  const ex0 = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-EXC-0001', container_type: '20GP', acquisition_type: 'EXCHANGE', partner_id: 7, acquisition_date: '2026-02-12', acquisition_cost: 0, acquisition_currency: 'USD', current_office_id: 1 }, admin));
+  await assert.rejects(() => db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: ex0.container.id }, admin)), (e) => e.status === 422 && /acquisition_cost/.test(e.message));
+  // plain LEASE: nothing to capitalise -> NOT_APPLICABLE
+  const lease = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-LEA-0001', container_type: '40GP', acquisition_type: 'LEASE', partner_id: 8, acquisition_date: '2026-02-12', current_office_id: 1 }, admin));
+  const leasePost = await db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: lease.container.id }, admin));
+  assert.equal(leasePost.status, 'NOT_APPLICABLE');
+
+  // ---- 3) ONE_WAY lease fee -> TO_OWNER owner charge (LEASE_RENT, charge code OWF) to the lessor owner, optionally a Job COST line
+  // Fresh freight job with ample margin so the Job COST line passes the DB margin guard (estimated cost <= estimated sell).
+  const { createFreightBooking } = await import('../src/services/ops.mjs');
+  const bk = await db.tx((tx) => createFreightBooking(tx, { mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, container_no: 'ACQOWJOB01', booking_date: '2026-01-05', est_sell_freight: 1800, est_buy_freight: 1000, currency: 'USD' }, admin));
+  const jobId = bk.shipment.id;
+  const jobNo = bk.shipment.job_no;
+  const ow = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-OW-0001', container_type: '40HC', acquisition_type: 'ONE_WAY', partner_id: 10, acquisition_date: '2026-01-01', acquisition_cost: 450, acquisition_currency: 'USD', current_office_id: 2, return_office_id: 3, status: 'AT_DEPOT', shipment_id: jobId }, admin));
+  await db.tx((tx) => tx.run(`UPDATE cntr_containers SET shipment_id=$2 WHERE id=$1`, [ow.container.id, jobId]));
+  const owJob = await db.tx((tx) => tx.one(`SELECT job_no FROM shipments WHERE id=$1`, [jobId]));
+  const pvOw = await db.tx((tx) => previewAcquisitionCost(tx, { container_no: 'ACQ-OW-0001' }));
+  assert.equal(pvOw.plan.kind, 'LEASE_FEE'); assert.equal(pvOw.plan.charge_code, 'OWF'); assert.equal(pvOw.plan.charge_type, 'LEASE_RENT'); assert.equal(pvOw.plan.owner_charge, 'TO_OWNER');
+  assert.equal(pvOw.owner.owner_code, 'OWN-VEN-ROTTERDAM');
+  const owPost = await db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: ow.container.id, due_date: '2026-02-15' }, admin));
+  assert.equal(owPost.status, 'POSTED');
+  assert.equal(owPost.fee, '450.0000');
+  assert.equal(owPost.owner.owner_code, 'OWN-VEN-ROTTERDAM');
+  assert.equal(owPost.owner_charge.owner_id, owPost.owner.id);
+  assert.equal(owPost.owner_charge.charge_type, 'LEASE_RENT');
+  assert.equal(owPost.owner_charge.direction, 'TO_OWNER');
+  assert.equal(owPost.owner_charge.amount, '450.0000');
+  assert.equal(owPost.owner_charge.status, 'OPEN');
+  assert.equal(owPost.owner_charge.reference_no, 'OWF-ACQ-OW-0001');
+  assert.equal(owPost.owner_charge.due_date instanceof Date ? owPost.owner_charge.due_date.toISOString().slice(0, 10) : String(owPost.owner_charge.due_date).slice(0, 10), '2026-02-15');
+  assert.ok(owPost.job_charge, 'one-way fee should push a COST line to the Job ID');
+  assert.equal(owPost.job_charge.layer, 'COST'); assert.equal(owPost.job_charge.charge_code, 'OWF'); assert.equal(owPost.job_charge.amount, '450.0000');
+  const jobLine = await db.tx((tx) => tx.one(`SELECT * FROM shipment_charges WHERE id=$1`, [owPost.job_charge.id]));
+  assert.equal(jobLine.layer, 'COST'); assert.equal(jobLine.charge_code, 'OWF'); assert.equal(jobLine.account_code, '5175'); assert.equal(jobLine.amount, '450.0000'); assert.equal(jobLine.shipment_id, jobId);
+  assert.ok(jobNo);
+  const owRow = await db.tx((tx) => tx.one(`SELECT acquisition_posting_status, acquisition_owner_charge_id FROM cntr_containers WHERE id=$1`, [ow.container.id]));
+  assert.equal(owRow.acquisition_posting_status, 'POSTED'); assert.equal(Number(owRow.acquisition_owner_charge_id), owPost.owner_charge.id);
+  // duplicate fee -> 409; skip via charge_fee=false -> SKIPPED (no new charge)
+  await assert.rejects(() => db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: ow.container.id }, admin)), (e) => e.status === 409 && /already charged/.test(e.message));
+  // a second one-way container without shipment: fee charged to owner, no job line; flag / push_to_job=false honoured
+  const ow2 = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-OW-0002', container_type: '20GP', acquisition_type: 'ONE_WAY', partner_id: 10, acquisition_date: '2026-01-20', acquisition_cost: 300, acquisition_currency: 'USD', current_office_id: 2, return_office_id: 3, status: 'AT_DEPOT' }, admin));
+  const owPost2 = await db.tx((tx) => postContainerAcquisitionCost(tx, { container_id: ow2.container.id, push_to_job: true }, admin));
+  assert.equal(owPost2.status, 'POSTED'); assert.equal(owPost2.job_charge, null, 'no job linked -> no job COST line');
+  assert.equal(owPost2.owner_charge.amount, '300.0000');
+
+  // ---- 4) drop-off alerts: OVERDUE = as_of past acquisition_date + allowed days, DUE_SOON inside window, AT_DROP_OFF, UPCOMING filtered, RETIRED excluded
+  // ACQ-OW-0001: acquired 2026-01-01, due 2026-01-15 (14d); ACQ-OW-0002: acquired 2026-01-20, due 2026-02-03
+  const al = await db.tx((tx) => oneWayDropOffAlerts(tx, { as_of: '2026-01-20', within_days: 7 }));
+  const byNo = Object.fromEntries(al.containers.map((x) => [x.container_no, x]));
+  assert.equal(byNo['ACQ-OW-0001'].bucket, 'OVERDUE'); assert.equal(byNo['ACQ-OW-0001'].dropoff_due_date, '2026-01-15'); assert.equal(byNo['ACQ-OW-0001'].overdue_days, 5); assert.equal(byNo['ACQ-OW-0001'].return_office_code, 'ROT');
+  // ACQ-OW-0002 (acquired 2026-01-20, due 2026-02-03) is UPCOMING on 2026-01-20 -> filtered unless include_all
+  assert.equal(byNo['ACQ-OW-0002'], undefined, 'UPCOMING container excluded by default');
+  assert.equal(al.overdue_count, 1); assert.equal(al.due_soon_count, 0);
+  // ACQ-OW-0002 is DUE_SOON once the as_of date is 2026-01-30 (4 days left)
+  const al1 = await db.tx((tx) => oneWayDropOffAlerts(tx, { as_of: '2026-01-30', within_days: 7 }));
+  const byNo1 = Object.fromEntries(al1.containers.map((x) => [x.container_no, x]));
+  assert.equal(byNo1['ACQ-OW-0002'].bucket, 'DUE_SOON'); assert.equal(byNo1['ACQ-OW-0002'].dropoff_due_date, '2026-02-03'); assert.equal(byNo1['ACQ-OW-0002'].days_left, 4);
+  assert.equal(byNo1['ACQ-OW-0001'].overdue_days, 15);
+  const alInc = await db.tx((tx) => oneWayDropOffAlerts(tx, { as_of: '2026-01-20', within_days: 7, include_all: true }));
+  assert.equal(alInc.containers.find((x) => x.container_no === 'ACQ-OW-0002').bucket, 'UPCOMING');
+  // container that arrived at its return branch is AT_DROP_OFF, not overdue
+  const owAt = await db.tx((tx) => startContainerJourney(tx, { container_no: 'ACQ-OW-0003', container_type: '40HC', acquisition_type: 'ONE_WAY', partner_id: 10, acquisition_date: '2026-01-01', acquisition_cost: 420, acquisition_currency: 'USD', current_office_id: 3, return_office_id: 3, status: 'AT_DEPOT' }, admin));
+  const al2 = await db.tx((tx) => oneWayDropOffAlerts(tx, { as_of: '2026-01-20', within_days: 7 }));
+  assert.equal(al2.containers.find((x) => x.container_no === 'ACQ-OW-0003').bucket, 'AT_DROP_OFF');
+  assert.equal(al2.containers.find((x) => x.container_no === 'ACQ-OW-0003').arrived_at_dropoff, true);
+  // UPCOMING excluded by default, included with include_all; allowed_days changes the deadline; RETIRED excluded
+  await db.tx((tx) => tx.run(`UPDATE cntr_containers SET status='RETIRED' WHERE container_no='ACQ-OW-0002'`));
+  const al3 = await db.tx((tx) => oneWayDropOffAlerts(tx, { as_of: '2026-01-20', within_days: 7 }));
+  assert.equal(al3.containers.some((x) => x.container_no === 'ACQ-OW-0002'), false, 'RETIRED container excluded from drop-off alerts');
+  const alSoon = await db.tx((tx) => oneWayDropOffAlerts(tx, { as_of: '2026-01-20', within_days: 0 }));
+  assert.equal(alSoon.containers.find((x) => x.container_no === 'ACQ-OW-0001').bucket, 'OVERDUE');
+  const alLate = await db.tx((tx) => oneWayDropOffAlerts(tx, { as_of: '2026-01-20', within_days: 7, allowed_days: 20 }));
+  assert.equal(alLate.containers.find((x) => x.container_no === 'ACQ-OW-0001').bucket, 'DUE_SOON', 'with a 20-day allowance the 2026-01-01 container is due 2026-01-21');
+  // flag=true stamps one_way_dropoff_flagged_at on overdue rows
+  const alFlag = await db.tx((tx) => oneWayDropOffAlerts(tx, { as_of: '2026-01-20', within_days: 7, flag: true }));
+  assert.ok(alFlag.containers.find((x) => x.container_no === 'ACQ-OW-0001').flagged_at);
+  const flaggedRow = await db.tx((tx) => tx.one(`SELECT one_way_dropoff_flagged_at FROM cntr_containers WHERE container_no='ACQ-OW-0001'`));
+  assert.ok(flaggedRow.one_way_dropoff_flagged_at);
+  await assert.rejects(() => db.tx((tx) => oneWayDropOffAlerts(tx, { within_days: -1 })), /within_days/);
+  await assert.rejects(() => db.tx((tx) => oneWayDropOffAlerts(tx, { allowed_days: -1 })), /allowed_days/);
+
+  // ---- 5) anomaly feed: today (UTC) is long after 2026-01-15 -> ONE_WAY_DROPOFF_OVERDUE raised for the unreturned one-way containers
+  const an = await db.tx((tx) => anomalies(tx));
+  const owAn = an.filter((a) => a.code === 'ONE_WAY_DROPOFF_OVERDUE');
+  assert.ok(owAn.some((a) => a.message.includes('ACQ-OW-0001')), 'ONE_WAY_DROPOFF_OVERDUE anomaly expected for ACQ-OW-0001');
+  assert.equal(owAn.find((a) => a.message.includes('ACQ-OW-0001')).severity, 'HIGH');
+  assert.equal(an.some((a) => a.code === 'ONE_WAY_DROPOFF_OVERDUE' && a.message.includes('ACQ-OW-0003')), false, 'container at its drop-off branch is not overdue');
+
+  // ---- 6) register: posting status counts + voucher / owner charge columns
+  const reg = await db.tx((tx) => acquisitionCostRegister(tx, { limit: 200 }));
+  const regBy = Object.fromEntries(reg.containers.map((c) => [c.container_no, c]));
+  assert.equal(regBy['ACQ-PUR-0001'].posting_status, 'POSTED'); assert.ok(regBy['ACQ-PUR-0001'].voucher_no);
+  assert.equal(regBy['ACQ-PUR-0002'].posting_status, 'POSTED');
+  assert.equal(regBy['ACQ-PUR-0003'].posting_status, 'PENDING_APPROVAL');
+  assert.equal(regBy['ACQ-OW-0001'].owner_charge_amount, '450.0000'); assert.equal(regBy['ACQ-OW-0001'].owner_charge_status, 'OPEN');
+  assert.equal(regBy['ACQ-OW-0001'].return_office_code, 'ROT');
+  assert.ok(reg.counts.POSTED >= 4 && reg.counts.PENDING_APPROVAL >= 1, `register counts ${JSON.stringify(reg.counts)}`);
+  const regFiltered = await db.tx((tx) => acquisitionCostRegister(tx, { status: 'PENDING_APPROVAL' }));
+  assert.ok(regFiltered.containers.every((c) => c.posting_status === 'PENDING_APPROVAL') && regFiltered.total >= 1);
+  const regByNo = await db.tx((tx) => previewAcquisitionCost(tx, { container_no: 'ACQ-OW-0001' }));
+  assert.equal(regByNo.already_posted, true);
+});
+
 await client.close();
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n${results.length - failed.length}/${results.length} checks passed.`);
