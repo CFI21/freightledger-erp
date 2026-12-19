@@ -14,7 +14,7 @@ const state = {
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
-  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
+  cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, containerTab: 'containers',
 };
 
 async function request(url, opts = {}) {
@@ -262,6 +262,16 @@ function pwdModal(forced = false) {
     } },
   ]);
 }
+function detExposureQuery() {
+  const p = state.cntrDetExposureParams || {};
+  const q = new URLSearchParams();
+  if (p.within_days !== undefined && p.within_days !== '') q.set('within_days', p.within_days);
+  if (p.as_of) q.set('as_of', p.as_of);
+  if (p.charge_type) q.set('charge_type', p.charge_type);
+  if (p.include_all) q.set('include_all', '1');
+  const s = q.toString();
+  return s ? `?${s}` : '';
+}
 async function refresh() {
   const jobs = [
     get('/api/dashboard' + filterQuery()).then((d) => state.dashboard = d),
@@ -289,6 +299,7 @@ async function refresh() {
     get('/api/containers/det-slabs?limit=200').then((d) => { state.cntrDetSlabs = d.slabs; state.cntrDetLocations = d.locations; }).catch(() => { state.cntrDetSlabs = []; state.cntrDetLocations = []; }),
     get('/api/containers/partner-history?limit=100').then((d) => state.cntrPartnerHistory = d.history).catch(() => { state.cntrPartnerHistory = []; }),
     get('/api/containers/det-applications?limit=100').then((d) => state.cntrDetApplications = d.applications).catch(() => { state.cntrDetApplications = []; }),
+    get('/api/containers/det-exposure' + detExposureQuery()).then((d) => state.cntrDetExposure = d).catch(() => { state.cntrDetExposure = null; }),
     get('/api/containers/owner-containers?limit=200').then((d) => state.cntrOwnerContainers = d.containers).catch(() => { state.cntrOwnerContainers = []; }),
     get('/api/containers/damage-repairs?limit=100').then((d) => state.cntrDamage = d.records).catch(() => { state.cntrDamage = []; }),
     get('/api/containers/damage-summary').then((d) => state.cntrDamageSummary = d).catch(() => { state.cntrDamageSummary = { by_owner: [], by_agent: [] }; }),
@@ -327,6 +338,7 @@ function renderDashboard() {
   const d = state.dashboard;
   if (!d) return;
   const tb = d.trial_balance, pl = d.profit_and_loss, bs = d.balance_sheet;
+  const exp = state.cntrDetExposure || { count: 0, overdue_count: 0, due_soon_count: 0, total_exposure_usd: '0', overdue_exposure_usd: '0', within_days: 7, containers: [] };
   const cards = [
     ['Revenue (USD)', money(pl.revenue), 'Posted AR invoices & WIP release'],
     ['Gross Profit', money(pl.gross_profit), `Margin ${pct(pl.revenue ? Number(pl.gross_profit) / Number(pl.revenue) * 100 : 0)}`],
@@ -334,6 +346,7 @@ function renderDashboard() {
     ['Total Assets', money(bs.assets), bs.balanced ? 'Balance sheet balanced ✓' : '⚠ Out of balance'],
     ['Open AR', money(Object.values(d.ar_aging).reduce((a, b) => a + Number(b || 0), 0)), 'Aged 0 / 30 / 60 / 90 / 120+'],
     ['Job Margin', money(d.shipment_profitability.margin_usd), 'Across all shipments'],
+    ['Free-time alerts', String(exp.count), `Overdue ${exp.overdue_count} · due soon ${exp.due_soon_count} · exposure ${money(exp.total_exposure_usd)} USD`],
   ];
   $('#view-dashboard').innerHTML = `
     <div class="page-head"><div><h1>Financial Command Center</h1><p>HQ consolidated · base currency USD · as of ${new Date().toLocaleDateString()}</p></div>
@@ -353,8 +366,14 @@ function renderDashboard() {
     </div>
     <div class="card"><h2>Shipment Profitability Snapshot</h2><div class="scroll"><table><thead><tr><th>Job</th><th>Customer</th><th>Service</th><th class="num">Revenue</th><th class="num">Cost</th><th class="num">Margin</th><th class="num">%</th></tr></thead><tbody>
       ${(state.profitability.slice(0, 12)).map((s) => `<tr data-job="${esc(s.job_no)}" style="cursor:pointer"><td><b>${esc(s.job_no)}</b></td><td>${esc(s.customer)}</td><td>${esc(s.service_type)}</td><td class="num">${esc(money(s.revenue_total))}</td><td class="num">${esc(money(s.cost_total))}</td><td class="num ${Number(s.margin) < 0 ? 'neg' : 'pos'}">${esc(money(s.margin))}</td><td class="num">${esc(pct(s.margin_pct))}</td></tr>`).join('') || '<tr><td colspan="7">No shipments</td></tr>'}
-    </tbody></table></div></div>`;
-  $$('[data-go]').forEach((b) => b.onclick = () => setView(b.dataset.go));
+    </tbody></table></div></div>
+    <div class="card" id="detExposureCard" style="margin-top:14px"><h2>Free-time expiry alerts <span class="pill ${exp.overdue_count ? 'HIGH' : (exp.count ? 'MEDIUM' : '')}">${exp.count} container(s)</span></h2>
+      <p class="delta">As of ${esc(exp.as_of || '')} · free time ending within ${exp.within_days ?? 7} day(s) or already overdue · <b>${exp.overdue_count}</b> overdue (${esc(money(exp.overdue_exposure_usd))} USD) · <b>${exp.due_soon_count}</b> due soon · total estimated exposure <b>${esc(money(exp.total_exposure_usd))} USD</b> — priced on the applicable DEM/DET slabs (demurrage + detention tiers per chargeable day).</p>
+      <div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Free until</th><th class="num">Days left</th><th class="num">Overdue days</th><th>Alert</th><th>Job</th><th>Branch</th><th>Country / port</th><th class="num">Est. exposure (USD)</th><th>Pricing</th></tr></thead><tbody>
+        ${(exp.containers || []).slice(0, 15).map((x) => `<tr><td><b>${esc(x.container_no)}</b></td><td>${esc(x.container_type)}</td><td>${esc(String(x.status).replace(/_/g, ' '))}</td><td>${esc(x.free_until)}</td><td class="num">${x.days_left < 0 ? '—' : x.days_left}</td><td class="num">${x.overdue_days || 0}</td><td><span class="pill ${x.overdue ? 'HIGH' : 'MEDIUM'}">${esc(x.bucket.replace('_', ' '))}</span></td><td>${esc(x.job_no || '—')}</td><td>${esc(x.office_code || '—')}</td><td>${esc((x.legs || []).map((l) => `${l.country_code}/${l.port_code}`).filter((v, i, a) => a.indexOf(v) === i).join(' ') || '—')}</td><td class="num"><b>${esc(money(x.estimated_exposure_usd))}</b></td><td class="delta">${esc(x.pricing_note || (x.legs || []).map((l) => `${l.charge_type.slice(0, 3)} ${esc(l.chargeable_days)}d × tier = ${esc(money(l.amount))} ${esc(l.currency)}`).join(' · ') || '—')}</td></tr>`).join('') || '<tr><td colspan="12">No containers are overdue or approaching free-time expiry.</td></tr>'}
+      </tbody></table></div>
+      <p class="delta" style="margin-top:8px"><button class="btn quiet" data-go="containers">Open Containers → DEM/DET</button></p></div>`;
+  $$('[data-go]').forEach((b) => b.onclick = () => { if (b.dataset.go === 'containers') state.containerTab = 'det'; setView(b.dataset.go); });
   $$('[data-job]').forEach((tr) => tr.onclick = () => { state.selectedShipment = tr.dataset.job; setView('shipments'); });
 }
 
@@ -1317,6 +1336,18 @@ function renderContainers() {
       ${opCard('cntrDetCharge', 'Post DEM/DET to owner', 'Quote against a container and post the result as an owner charge on the Job ID.', 'Post to owner')}
       ${opCard('cntrDetSlab', 'Add slab', 'Register a country / port slab band with daily rate for demurrage or detention.', 'Add slab')}
     </div>
+    <div class="card" style="margin-top:14px" id="detExposureTabCard"><h3>Free-time expiry alerts — estimated DEM/DET exposure</h3>
+      ${(() => {
+        const ex = state.cntrDetExposure;
+        if (!ex) return '<p class="delta">Exposure data not loaded yet.</p>';
+        const prm = state.cntrDetExposureParams || {};
+        return `<p class="delta">As of <b>${esc(ex.as_of)}</b> · free time ending within <b>${ex.within_days}</b> day(s) or already overdue · <b>${ex.count}</b> container(s): ${ex.overdue_count} overdue, ${ex.due_soon_count} due soon · estimated exposure <b>${esc(money(ex.total_exposure_usd))} USD</b> (overdue part ${esc(money(ex.overdue_exposure_usd))} USD)${prm.include_all ? ' · including containers still within free time' : ''}${prm.charge_type ? ` · ${esc(prm.charge_type)} only` : ''}</p>
+        <div class="actions" style="margin:6px 0 10px"><button class="btn quiet" id="detExposureEdit">Change window / filters</button>${prm.within_days !== undefined || prm.include_all || prm.charge_type || prm.as_of ? '<button class="btn quiet" id="detExposureReset">Reset filters</button>' : ''}</div>
+        <div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Free until</th><th class="num">Days left</th><th class="num">Overdue days</th><th>Alert</th><th>Job</th><th>Branch</th><th>Country / port</th><th class="num">Est. exposure (USD)</th><th>Slab estimate</th><th>Actions</th></tr></thead><tbody>
+          ${(ex.containers || []).map((x) => `<tr><td><b>${esc(x.container_no)}</b></td><td>${esc(x.container_type)}</td><td>${esc(String(x.status).replace(/_/g, ' '))}</td><td>${esc(x.free_until)}</td><td class="num">${x.days_left < 0 ? '—' : x.days_left}</td><td class="num">${x.overdue_days || 0}</td><td><span class="pill ${x.overdue ? 'HIGH' : 'MEDIUM'}">${esc(x.bucket.replace('_', ' '))}</span></td><td>${esc(x.job_no || '—')}</td><td>${esc(x.office_code || '—')}</td><td>${esc((x.legs || []).map((l) => `${l.country_code}/${l.port_code}`).filter((v, i, a) => a.indexOf(v) === i).join(' ') || '—')}</td><td class="num"><b>${esc(money(x.estimated_exposure_usd))}</b></td><td class="delta">${esc(x.pricing_note || (x.legs || []).map((l) => `${l.charge_type.slice(0, 3)} ${l.chargeable_days}d: ${(l.slab_breakdown || []).map((b) => `${b.days}d×${money(b.daily_rate)}`).join(' + ') || 'within free time'} = ${money(l.amount)} ${l.currency}`).join(' · ') || '—')}</td><td class="actions">${x.overdue ? `<button class="btn quiet detApplyFromExposure" data-id="${x.container_id}" data-no="${esc(x.container_no)}" data-type="${esc(x.container_type)}">Apply tariff</button>` : '—'}</td></tr>`).join('') || '<tr><td colspan="13">No containers are overdue or approaching free-time expiry.</td></tr>'}
+        </tbody></table></div>`;
+      })()}
+    </div>
     <div class="card" style="margin-top:14px"><h3>Applied tariff register</h3><div class="scroll"><table><thead><tr><th>Applied no</th><th>Container</th><th>Owner</th><th>Type</th><th>Country / port</th><th>Period</th><th class="num">Free days</th><th class="num">Chargeable</th><th class="num">Total</th><th>Bill to</th><th>Customer charge (Job ccy)</th><th>Tariff / FX</th><th>Slabs applied</th><th>Status</th><th>Job</th><th>Actions</th></tr></thead><tbody>
       ${state.cntrDetApplications.map((a) => `<tr><td style="white-space:nowrap"><b>${esc(a.applied_no)}</b></td><td>${esc(a.container_no)}</td><td>${esc(a.owner_code || '—')}</td><td>${esc(a.charge_type)}</td><td><b>${esc(a.country_code)}</b> / ${esc(a.port_code)}</td><td>${esc(String(a.start_date).slice(0, 10))} → ${esc(String(a.end_date).slice(0, 10))}</td><td class="num">${a.free_days}</td><td class="num">${a.chargeable_days}</td><td class="num">${esc(money(a.total, a.currency))}</td><td><span class="pill">${esc(a.bill_to || 'OWNER')}</span></td><td>${a.customer_charge_id ? `<b>${esc(a.customer_charge_code || '')}</b> ${esc(money(a.customer_charge_amount, a.customer_currency))} <span class="pill ${esc(String(a.customer_charge_status || '').toLowerCase())}">${esc(a.customer_charge_status || '')}</span>` : '—'}</td><td>${a.customer_charge_id && a.customer_tariff_currency ? `${esc(money(a.customer_tariff_amount, a.customer_tariff_currency))}${Number(a.customer_fx_rate) !== 1 ? ` × ${esc(String(Number(a.customer_fx_rate)))}` : ''}` : '—'}</td><td>${esc((Array.isArray(a.slabs_used) ? a.slabs_used : []).map((s) => `${s.days}d × ${money(s.daily_rate)}`).join(' + ') || '—')}</td><td><span class="pill ${esc(String(a.status).toLowerCase())}">${esc(a.status)}${a.charge_status ? ` · ${esc(a.charge_status)}` : ''}</span></td><td>${esc(a.job_no || '—')}</td><td class="actions">${a.customer_charge_id && !['INVOICED', 'CANCELLED'].includes(a.customer_charge_status) ? `<button class="btn quiet detInvoice" data-id="${a.id}">Invoice customer</button>` : (a.customer_charge_status === 'INVOICED' ? '✓ invoiced' : '—')}</td></tr>`).join('') || '<tr><td colspan="16">No tariffs applied to containers yet</td></tr>'}</tbody></table></div></div>
     <div class="card" style="margin-top:14px"><h3>DEM/DET slab register</h3><div class="scroll"><table><thead><tr><th>Country</th><th>Port</th><th>UN/LOCODE</th><th>Applies to</th><th>Container type</th><th class="num">From day</th><th class="num">To day</th><th class="num">Daily rate</th><th>Currency</th><th>Active</th></tr></thead><tbody>
@@ -1647,6 +1678,46 @@ function renderContainers() {
       formModal(`Invoice customer DEM/DET — ${app.applied_no || ''}`, [
         { id: 'override', label: 'Manager override (negative margin)', type: 'checkbox', value: false },
       ], (body) => post(`/api/containers/det-applications/${id}/invoice`, body), 'Invoice customer');
+    });
+
+    // Free-time expiry alerts: change the look-ahead window / filters, or jump straight to applying the tariff.
+    const detExposureModal = () => {
+      const cur = state.cntrDetExposureParams || {};
+      formModal('Free-time expiry window', [
+        { id: 'within_days', label: 'Free time ending within (days)', type: 'number', value: cur.within_days === undefined ? 7 : cur.within_days },
+        { id: 'as_of', label: 'As of date (blank = today)', type: 'date', value: cur.as_of || '' },
+        { id: 'charge_type', label: 'Charge type', type: 'select', options: [['', 'Demurrage + detention'], ['DEMURRAGE', 'Demurrage only'], ['DETENTION', 'Detention only']], value: cur.charge_type || '' },
+        { id: 'include_all', label: 'Also list containers still within free time', type: 'checkbox', value: !!cur.include_all },
+      ], async (body) => {
+        const wd = body.within_days === '' || body.within_days === undefined || body.within_days === null ? 7 : Number(body.within_days);
+        state.cntrDetExposureParams = { within_days: Number.isFinite(wd) ? wd : 7, as_of: body.as_of || '', charge_type: body.charge_type || '', include_all: !!body.include_all };
+        await refresh();
+        const ex = state.cntrDetExposure || null;
+        return { within_days: state.cntrDetExposureParams.within_days, charge_type: state.cntrDetExposureParams.charge_type || 'ALL', as_of: ex?.as_of || null, count: ex?.count ?? null, overdue_count: ex?.overdue_count ?? null, due_soon_count: ex?.due_soon_count ?? null, total_exposure_usd: ex?.total_exposure_usd ?? null, overdue_exposure_usd: ex?.overdue_exposure_usd ?? null, containers: (ex?.containers || []).map((x) => ({ container_no: x.container_no, bucket: x.bucket, days_left: x.days_left, overdue_days: x.overdue_days, estimated_exposure_usd: x.estimated_exposure_usd })) };
+      }, 'Apply filters');
+    };
+    bind('detExposureEdit', detExposureModal);
+    bind('detExposureReset', async () => { state.cntrDetExposureParams = {}; await refresh(); toast('Free-time filters reset'); });
+    $$('.detApplyFromExposure').forEach((b) => b.onclick = () => {
+      const containerId = Number(b.dataset.id);
+      const legs = (state.cntrDetExposure?.containers || []).find((x) => x.container_id === containerId)?.legs || [];
+      const type = legs[0]?.charge_type || 'DEMURRAGE';
+      formModal(`Apply DEM/DET tariff — ${b.dataset.no}`, [
+        { id: 'container_id', label: 'Container', type: 'select', options: [[containerId, `${b.dataset.no} (${b.dataset.type})`]], value: containerId },
+        { id: 'charge_type', label: 'Charge type', type: 'select', options: [['DETENTION', 'Detention'], ['DEMURRAGE', 'Demurrage']], value: type },
+        { id: 'start_date', label: 'Start date (blank = container free-until)', type: 'date' },
+        { id: 'end_date', label: 'End date (blank = today)', type: 'date' },
+        { id: 'free_days', label: 'Free days (blank = from container)', type: 'number', value: '' },
+        { id: 'country_code', label: 'Country (blank = auto)', type: 'select', options: [['', '— auto from container —'], ...detCountryOpts()] },
+        { id: 'port_code', label: 'Port (blank = auto)', type: 'select', options: [['', '— auto from job/branch —'], ...detPortOpts()] },
+        { id: 'containers', label: 'Containers', type: 'number', value: 1 },
+        { id: 'bill_to', label: 'Bill DEM/DET to', type: 'select', options: [['OWNER', 'Owner — cost / refund'], ['CUSTOMER', 'Customer — SELL on Job ID'], ['BOTH', 'Both — owner cost + customer SELL']] },
+        { id: 'direction', label: 'Direction (owner leg)', type: 'select', options: [['TO_OWNER', 'Payable TO owner'], ['FROM_OWNER', 'Refundable FROM owner']] },
+        { id: 'due_date', label: 'Due date', type: 'date' },
+        { id: 'reference_no', label: 'Reference' },
+        { id: 'push_to_job', label: 'Post to Job ID', type: 'checkbox', value: true },
+        { id: 'notes', label: 'Notes', type: 'textarea' },
+      ], (body) => post('/api/containers/det-apply', { ...body, container_id: containerId, charge_type: body.charge_type }), 'Apply tariff');
     });
   }
 

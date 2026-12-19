@@ -1,7 +1,7 @@
 # PROGRESS.md — FreightLedger ERP
 
 > Status snapshot: **2026-12-18** · branch `main` · latest commit *(this commit)* (pushed to `CFI21/freightledger-erp`)
-> Verification: `npm test` **21/21 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_live`)
+> Verification: `npm test` **22/22 passed** · `npm run smoke:ops` **PASS** · live server on `http://127.0.0.1:3000` (DB `erp/data/pgdb_live`)
 > This file is the single source of truth for what is completed vs. pending. Update it in the same commit as any shipped feature. See `ROADMAP.md` for what comes next and `AGENTS.md` for how to work in this repo.
 
 ## 1. Milestones shipped
@@ -30,8 +30,9 @@
 | 20 | **Lease accrual automation** (Phase 3, item 3): monthly lease-rent accrual per owner from `daily_lease_rate` × days held, idempotent per container/period, push to Job COST, "accrued vs charged" on owner statement | *(this commit)* | `src/db/lease_accrual.sql`, `src/services/lease_accrual.mjs`, `POST/GET /api/containers/lease-accrual`, `GET /api/containers/lease-accrual/report`, UI `#leaseAccrualCard` + `cntrLeaseAccrue` form, copilot `nvocc_lease_accrual` |
 
 | 21 | **Free-only Render Blueprint**: `plan: free`, paid disk removed, docs re-aligned with "need only free version" | `8351687` | `render.yaml`; README / ROADMAP / PROGRESS |
-| 22 | **First-run login fix**: self-service admin password claim from the sign-in screen (`POST /api/auth/claim-admin`, `#claimAdminBtn`), server-side 428 gate for the forced first-login password change, env-password lockout unlock, claim/unlock audit rows that do not flip `first_run` | *(this commit)* | `src/core/security.mjs`, `src/server.mjs`, `web/index.html` + `web/app.js` + `web/app.css`, test #21 + smoke |
-## 2. Feature status (latest round — first-run login fix)
+| 22 | **First-run login fix**: self-service admin password claim from the sign-in screen (`POST /api/auth/claim-admin`, `#claimAdminBtn`), server-side 428 gate for the forced first-login password change, env-password lockout unlock, claim/unlock audit rows that do not flip `first_run` | `eac68c9` | `src/core/security.mjs`, `src/server.mjs`, `web/index.html` + `web/app.js` + `web/app.css`, test #21 + smoke |
+| 23 | **Free-time expiry alerts / dashboard** (Phase 3, item 4): estimated DEM/DET exposure for containers whose `free_until` is within N days or overdue, dashboard metric + `#detExposureCard`, DEM/DET tab `#detExposureTabCard` with window/filter modal and apply-tariff shortcut, `nvocc_det_exposure` copilot skill, `DET_EXPOSURE_OVERDUE`/`DUE_SOON` anomalies | *(this commit)* | `src/services/detention_demurrage.mjs` (`freeTimeExposure`), `src/services/copilot.mjs`, `src/services/ops.mjs`, `src/server.mjs` (`/api/containers/det-exposure`), `web/app.js`, test #22 + smoke |
+## 2. Feature status (latest round — free-time expiry alerts / DEM/DET exposure)
 
 ### 2.12 Production authentication, RBAC, user management & security hardening — DONE
 
@@ -116,6 +117,24 @@
 - **Tests** — `test/run-tests.mjs` and `test/ops-forms-smoke.mjs` spawn their dev servers with `DEV_DEMO_PASSWORDS=1`; new 19th check **Zero-cost edition: no default passwords, random admin bootstrap, offline AI mode** (20 random passwords pass policy; HTML has no demo credentials; `ensureSeedCredentials` generates 5 random passwords and the old demo password is rejected; `ADMIN_INITIAL_PASSWORD` honoured with 4 generated; `isFirstRun` true -> false after a login row; Gemini key format validation; `aiStatus` modes; offline `parseCommand` returns `source: 'rules'`, job `SHP-3007`). `npm test` **19/19**, `npm run smoke:ops` **PASS**.
 - **Fresh-DB cold start verified** (temp `ERP_DB_DIR`, port 3222): `bootstrap-status` -> `{"first_run":true,"admin_password_set":true,"needs_setup":true}`; login with `ADMIN_INITIAL_PASSWORD` -> 200 with `must_change_password`; old `Admin@2026!` -> 401.
 - **Not done from this machine**: the WorkBuddy built-in publish tool fails every call with `MCP error -32602: Unknown MCP connectionId` (server `connector-proxy` degraded) and no Docker/SSH/free-host CLI is installed here — so the app is **not publicly live yet**; the repo is ready for the Render Blueprint / VPS deploy.
+
+### 2.17 Free-time expiry alerts / DEM/DET exposure dashboard (Phase 3, item 4) — DONE
+
+- **Goal (ROADMAP Phase 3):** list containers whose `free_until` is within N days or already overdue, with estimated exposure using the applicable DEM/DET slabs. Acceptance: `GET /api/containers/det-exposure` returns containers sorted by exposure; Dashboard card shows count.
+- **Service** `freeTimeExposure(tx, p)` in `src/services/detention_demurrage.mjs`:
+  - Params: `within_days` (default 7, whole number ≥0, else 422), `as_of` (default today), `charge_type` (`DEMURRAGE`/`DETENTION`, else 422), `include_all` (`true`/`1`/`true` — includes UPCOMING containers), `office_id`, `limit`.
+  - Excludes `RETIRED`/`EMPTY_RETURNED`; excludes UPCOMING unless `include_all`.
+  - Computes `days_left` from `as_of` to `free_until`, `overdue_days`, `bucket` (`OVERDUE`/`DUE_SOON`/`UPCOMING`).
+  - Country resolved from `offices.country`; port resolution order: explicit job POL/POD UN/LOCODE hints (3-5-letter codes, including `AEJEA`/`NLRTM`) matched against `cntr_det_slabs.unlocode` and `port_code` → if exactly one matches use it; if the country has a single tariff port use it; otherwise skip the leg with a `pricing_note` (`multiple DETENTION tariff ports for ${country} (...); set the job POL/POD`). Free-text city names (`Jebel Ali`, `Rotterdam`) are ignored.
+  - Slab selection: exact `container_type` first, else `ALL`; missing slab returns a note and zero amount for that leg.
+  - Returns `{ as_of, within_days, count, overdue_count, due_soon_count, total_exposure_usd, overdue_exposure_usd, containers: [...] }` sorted by exposure desc, then overdue_days desc, then free_until asc, then container_no.
+- **API** in `src/server.mjs`: `GET /api/containers/det-exposure` and `POST /api/containers/det-exposure` (query/body merge) both call `freeTimeExposure`.
+- **Anomalies** (`src/services/ops.mjs`): `anomalies(tx)` now pushes `DET_EXPOSURE_OVERDUE` (HIGH) and `DET_EXPOSURE_DUE_SOON` (MEDIUM) rows.
+- **Copilot** (`src/services/copilot.mjs`): new skill `nvocc_det_exposure` — understands "free time expiry alerts", "DEM/DET exposure", "containers overdue on free time", returns `intent: DET_EXPOSURE`, the service result, and a formatted message.
+- **UI** (`web/app.js`):
+  - Dashboard metric card **Free-time alerts** + detail card `#detExposureCard` (pill HIGH if overdue, else MEDIUM; table top 15; CTA button opens Container Management on the DEM/DET tab).
+  - Container Management → DEM/DET slabs tab now includes `#detExposureTabCard` with summary, filter modal (`#detExposureEdit`), reset (`#detExposureReset`) and per-overdue-row **Apply tariff** shortcut (`.detApplyFromExposure`).
+- **Verified:** new 22nd check in `test/run-tests.mjs` (**Free-time expiry alerts / dashboard**): with `as_of: '2026-12-18'`, containers `EXP-OV-0008` (1450.0000), `EXP-OV-0004` (560.0000), `EXP-SO-0003` (DUE_SOON), `EXP-UP-0030` (UPCOMING with `include_all`), `EXP-EX-EMPT` (EMPTY_RETURNED excluded); asserts count 3, overdue_count 2, due_soon_count 1, total 2010.0000, overdue 2010.0000, DEMURRAGE chargeable_days 8; `{ within_days:0, charge_type:'DETENTION' }` returns only OVERDUE and top `EXP-OV-0008` 630.0000; `include_all:true, within_days:5` count ≥4; rejects `within_days:-1` and `charge_type:'INVALID'`. `npm run smoke:ops` registers live containers, opens the DEM/DET tab, clicks **Refresh** to load the alert card, narrows with the filter modal, asserts DETENTION-only row math, resets filters, uses the apply-tariff shortcut, and checks the dashboard card + CTA. `npm test` **22/22**, `npm run smoke:ops` **PASS**.
 
 ### 2.1 Container partner history & owner container register — DONE
 - Migration `src/db/container_partner_history.sql`: `cntr_partner_history` (container, movement, role OWNER/AGENT, from/to partner, notes) + view `v_owner_containers` (owner code via `cntr_owners`, holding agent, current status, job).

@@ -520,6 +520,46 @@ await check('Lease accrual automation: period job posts idempotent LEASE_RENT ch
   assert.equal(sum.by_period[0].period, '2026-02');
 });
 
+await check('Free-time expiry alerts / dashboard: containers overdue or due soon with estimated DEM/DET exposure', async () => {
+  const { registerContainer } = await import('../src/services/containers.mjs');
+  const { freeTimeExposure } = await import('../src/services/detention_demurrage.mjs');
+  const asOf = '2026-12-18';
+  const baseParams = { container_type: '40GP', status: 'GATED_OUT', owner_type: 'LEASED', owner_partner_id: 6, current_office_id: 1 };
+  // 8 overdue days: DEMURRAGE = 5×80 + 3×140 = 820; DETENTION = 5×60 + 3×110 = 630; total = 1450
+  await db.tx((tx) => registerContainer(tx, { ...baseParams, container_no: 'EXP-OV-0008', free_until: '2026-12-10' }, admin));
+  // 4 overdue days: DEMURRAGE = 4×80 = 320; DETENTION = 4×60 = 240; total = 560
+  await db.tx((tx) => registerContainer(tx, { ...baseParams, container_no: 'EXP-OV-0004', free_until: '2026-12-14' }, admin));
+  // due soon (3 days left) -> 0 exposure until expiry
+  await db.tx((tx) => registerContainer(tx, { ...baseParams, container_no: 'EXP-SO-0003', free_until: '2026-12-21' }, admin));
+  // well within free time -> filtered out unless include_all
+  await db.tx((tx) => registerContainer(tx, { ...baseParams, container_no: 'EXP-UP-0030', free_until: '2027-01-17' }, admin));
+  // EMPTY_RETURNED status is excluded from exposure entirely
+  await db.tx((tx) => registerContainer(tx, { ...baseParams, container_no: 'EXP-EX-EMPT', free_until: '2026-12-15', status: 'EMPTY_RETURNED' }, admin));
+  const ex = await db.tx((tx) => freeTimeExposure(tx, { as_of: asOf }));
+  assert.equal(ex.count, 3, `expected 3 alerts, got ${ex.count}`);
+  assert.equal(ex.overdue_count, 2);
+  assert.equal(ex.due_soon_count, 1);
+  assert.equal(ex.total_exposure_usd, '2010.0000', `exposure total ${ex.total_exposure_usd}`);
+  assert.equal(ex.overdue_exposure_usd, '2010.0000');
+  // sorted by exposure descending; 8-day overdue > 4-day overdue > due soon
+  assert.equal(ex.containers[0].container_no, 'EXP-OV-0008');
+  assert.equal(ex.containers[0].estimated_exposure_usd, '1450.0000');
+  assert.equal(ex.containers[1].container_no, 'EXP-OV-0004');
+  assert.equal(ex.containers[1].estimated_exposure_usd, '560.0000');
+  assert.equal(ex.containers[2].bucket, 'DUE_SOON');
+  assert.equal(ex.containers[2].estimated_exposure_usd, '0.0000');
+  assert.ok(ex.containers[0].legs.some((l) => l.charge_type === 'DEMURRAGE' && l.chargeable_days === 8), 'DEMURRAGE leg expected for 8-day overdue');
+  // as_of filter and charge_type filter: on 2026-12-18 EXP-OV-0008 is 8 days overdue; DETENTION only = 5×60 + 3×110 = 630
+  const ex2 = await db.tx((tx) => freeTimeExposure(tx, { as_of: '2026-12-18', within_days: 0, charge_type: 'DETENTION' }));
+  assert.equal(ex2.containers[0].container_no, 'EXP-OV-0008');
+  assert.equal(ex2.containers[0].estimated_exposure_usd, '630.0000');
+  // include_all expands the list to still-within-free-time containers
+  const exAll = await db.tx((tx) => freeTimeExposure(tx, { as_of: asOf, include_all: true, within_days: 5 }));
+  assert.ok(exAll.count >= 4, `include_all should bring in future containers, got ${exAll.count}`);
+  await assert.rejects(() => db.tx((tx) => freeTimeExposure(tx, { within_days: -1 })), /within_days/);
+  await assert.rejects(() => db.tx((tx) => freeTimeExposure(tx, { charge_type: 'INVALID' })), /charge_type/);
+});
+
 await check('First-run admin claim: claim-admin works only while admin uses an initial password; 428 forced password change; env-password unlock', async () => {
   const sec = await import('../src/core/security.mjs');
   const { client: cc } = await openMemoryDb();

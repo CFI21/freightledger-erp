@@ -10,6 +10,7 @@
 //   nvocc_owner_containers    — owner container register with current status
 //   nvocc_owner_statement     — owner stock, open balances, charges and settlements
 //   nvocc_damage_repair       — damage & repair register with payer / collector roles
+//   nvocc_det_exposure        — free-time expiry alerts: containers overdue / due soon with estimated DEM/DET exposure
 //   SOA                       — sub-agent statement of account
 //   DRAFT_VENDOR_BILL         — draft a vendor bill for a Job ID (default)
 import { dec, fmt, today } from '../core/dec.mjs';
@@ -227,7 +228,22 @@ export async function copilot(tx, text, user) {
     return { intent: 'LEASE_ACCRUAL_PREVIEW', skill: 'nvocc_lease_accrual', title: 'Lease accrual preview', message: `Lease accrual ${pv.period} (${pv.from_date}..${pv.to_date}): ${pv.summary.chargeable} container(s), ${pv.summary.days} day(s), ${pv.summary.total_amount} to accrue; ${pv.summary.already_accrued} already accrued, ${pv.summary.skipped} skipped.`, preview: pv };
   }
 
-  // ---- NVOCC skill: house bill / master bill / co-load view for a Job ID
+  // ---- NVOCC skill: free-time expiry alerts — containers overdue or due soon with estimated DEM/DET exposure
+  if (/\b(free[\s-]?time|det(?:ention)?\s*exposure|exposure|dem\/det\s+(?:alert|exposure|risk)|overdue\s+containers?|containers?\s+(?:are\s+)?(?:overdue|due\s+soon|expiring)|(?:alert|alerting|alerts)\s+(?:for|on|about)\s+(?:free|det))/i.test(lower)) {
+    const mod = await import('./detention_demurrage.mjs');
+    const within = lower.match(/\b(?:within|next)\s+(\d{1,3})\s*days?\b/);
+    const params = {};
+    if (within) params.within_days = Number(within[1]);
+    if (dates[0]) params.as_of = dates[0];
+    const ex = await mod.freeTimeExposure(tx, params);
+    const top = ex.containers.slice(0, 5).map((x) => `${x.container_no} (${x.overdue ? `overdue ${x.overdue_days}d` : `${x.days_left}d left`}, ~${x.estimated_exposure_usd} USD)`).join(', ');
+    return {
+      intent: 'DET_EXPOSURE', skill: 'nvocc_det_exposure', title: 'Free-time expiry — DEM/DET exposure',
+      message: `${ex.count} container(s) overdue or due within ${ex.within_days} day(s) as of ${ex.as_of}: ${ex.overdue_count} overdue, ${ex.due_soon_count} due soon; estimated exposure ${ex.total_exposure_usd} USD (overdue ${ex.overdue_exposure_usd} USD).${top ? ` Top: ${top}.` : ''}`,
+      params, exposure: ex,
+    };
+  }
+
   if (nl.job_no && /(hbl|house\s*b\/?l|house\s*bill|nvocc|mbl|master\s*bill|consol|co-?load)/i.test(lower)) {
     const s = await tx.one(
       `SELECT s.*, p.name customer_name, o.code office_code

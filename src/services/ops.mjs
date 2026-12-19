@@ -498,6 +498,18 @@ export async function anomalies(tx) {
     const ex = await computeCreditExposure(tx, p.id, '0');
     if (ex.exceeded) out.push({ severity: 'HIGH', code: 'CREDIT_BREACH', message: `${ex.partner_name}: exposure ${ex.total_exposure} > limit ${ex.credit_limit} (${ex.utilization_pct}%)` });
   }
+  // 5. free-time expiry: containers overdue or due within 7 days, by estimated DEM/DET exposure (highest first)
+  try {
+    const { freeTimeExposure } = await import('./detention_demurrage.mjs');
+    const ft = await freeTimeExposure(tx, { within_days: 7 });
+    for (const c of ft.containers) {
+      if (c.bucket === 'OVERDUE') {
+        out.push({ severity: 'HIGH', code: 'DET_EXPOSURE_OVERDUE', message: `${c.container_no} (${c.container_type}${c.job_no ? `, ${c.job_no}` : ''}) is ${c.overdue_days} day(s) past free time since ${c.free_until}; estimated DEM/DET exposure ${c.estimated_exposure_usd} USD${c.pricing_note ? ` (${c.pricing_note})` : ''}`, container_id: c.container_id, exposure_usd: c.estimated_exposure_usd });
+      } else {
+        out.push({ severity: 'MEDIUM', code: 'DET_EXPOSURE_DUE_SOON', message: `${c.container_no} (${c.container_type}${c.job_no ? `, ${c.job_no}` : ''}) free time ends ${c.free_until} (${c.days_left} day(s) left); estimated exposure after expiry ${c.estimated_exposure_usd} USD`, container_id: c.container_id, exposure_usd: c.estimated_exposure_usd });
+      }
+    }
+  } catch { /* free-time alerts are advisory; never block the anomaly feed */ }
   return out;
 }
 

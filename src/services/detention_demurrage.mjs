@@ -418,3 +418,162 @@ export async function listApplications(tx, q = {}) {
     [intOrNull(q.container_id), nullIf(q.status), Number(q.limit) || 100]
   );
 }
+
+// ---------------------------------------------------------------- FREE-TIME EXPOSURE (alerts / dashboard)
+const EXPOSURE_ACTIVE_EXCLUDED = ['RETIRED', 'EMPTY_RETURNED'];
+const daysBetweenStr = (from, to) => Math.floor((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000);
+
+/**
+ * Free-time expiry alerts: every on-hire container whose `free_until` is within N days (default 7)
+ * or already overdue, with the estimated DEM/DET exposure priced from the applicable slabs.
+ *
+ * Exposure is reported as a USD-equivalent amount (used for sorting and totals) plus the
+ * original slab-currency amount per leg (DEMURRAGE + DETENTION, or the requested charge_type).
+ * "Overdue by D days" on `as_of` means D chargeable days (day 1 = the day after free_until) priced
+ * on the day tiers, with a container-type-specific slab preferred over the ALL-type fallback —
+ * the same rule as quoteDetentionDemurrage(). Containers without a matching slab are still
+ * listed (exposure 0, `pricing_note` explains why) so they are never hidden.
+ */
+export async function freeTimeExposure(tx, p = {}) {
+  const asOf = dateOnly(p.as_of) || todayStr();
+  const withinDays = p.within_days === undefined || p.within_days === '' || p.within_days === null ? 7 : Number(p.within_days);
+  if (!Number.isInteger(withinDays) || withinDays < 0) fail(422, 'within_days must be a whole number >= 0');
+  const includeAll = p.include_all === true || p.include_all === 'true' || p.include_all === '1';
+  const chargeType = upperOr(p.charge_type) || null;
+  if (chargeType && !TYPES.includes(chargeType)) fail(422, `charge_type must be one of ${TYPES.join(', ')}`);
+  const limit = p.limit ? Number(p.limit) : 0;
+
+  const rows = await tx.q(
+    `SELECT c.id, c.container_no, c.container_type, c.status, c.free_until, c.current_office_id, c.shipment_id,
+            o.code office_code, o.country AS office_country, s.job_no, s.pol, s.pod, a.code agent_code,
+            ow.code owner_code, d.code depot_code
+       FROM cntr_containers c
+       LEFT JOIN offices o ON o.id=c.current_office_id
+       LEFT JOIN shipments s ON s.id=c.shipment_id
+       LEFT JOIN partners a ON a.id=c.current_agent_id
+       LEFT JOIN partners ow ON ow.id=c.owner_partner_id
+       LEFT JOIN cntr_depots d ON d.id=c.current_depot_id
+      WHERE c.free_until IS NOT NULL
+        AND NOT (c.status = ANY($1::text[]))
+        AND ($2::int IS NULL OR c.current_office_id = $2)
+      ORDER BY c.free_until, c.id`,
+    [EXPOSURE_ACTIVE_EXCLUDED, intOrNull(p.office_id)]
+  );
+  const slabRows = await tx.q(
+    `SELECT * FROM cntr_det_slabs WHERE active ORDER BY country_code, port_code, applies_to, container_type, from_day`
+  );
+  // country|port|charge_type -> slabs (all container types)
+  const slabsByKey = new Map();
+  for (const s of slabRows) {
+    const k = `${s.country_code}|${s.port_code}|${s.applies_to}`;
+    if (!slabsByKey.has(k)) slabsByKey.set(k, []);
+    slabsByKey.get(k).push(s);
+  }
+  const fxCache = new Map();
+  const toUsd = async (currency, amount) => {
+    if (dec(amount) === 0n) return { usd: '0.0000', fx: '1', ok: true };
+    if (currency === 'USD') return { usd: fmt(dec(amount)), fx: '1', ok: true };
+    if (!fxCache.has(currency)) {
+      try { fxCache.set(currency, fmtRate(await fxRate(tx, currency, 'USD', asOf))); } catch { fxCache.set(currency, null); }
+    }
+    const f = fxCache.get(currency);
+    if (f === null) return { usd: '0.0000', fx: null, ok: false };
+    return { usd: fmt(mulRate(fmt(dec(amount)), f)), fx: f, ok: true }; // fx is currency -> USD
+  };
+
+  const items = [];
+  for (const c of rows) {
+    const freeUntil = dateOnly(c.free_until);
+    if (!freeUntil) continue;
+    const daysLeft = daysBetweenStr(asOf, freeUntil); // negative = overdue
+    const overdue = daysLeft < 0;
+    const overdueDays = overdue ? -daysLeft : 0;
+    const bucket = overdue ? 'OVERDUE' : daysLeft <= withinDays ? 'DUE_SOON' : 'UPCOMING';
+    if (!includeAll && bucket === 'UPCOMING') continue;
+
+    const country = c.office_country ? String(c.office_country).toUpperCase() : null;
+    const containerType = String(c.container_type || 'ALL').toUpperCase();
+    const jobRefs = [c.pol, c.pod].filter(Boolean).map((x) => String(x).toUpperCase());
+    // Only UN/LOCODE-style hints (3-4 letters, or 5 with a city prefix like AEJEA / NLRTM) pick a tariff port;
+    // free-text city names ("Jebel Ali", "Rotterdam") are ignored.
+    const locodeHints = jobRefs.filter((ref) => /^[A-Z]{3,5}$/.test(ref));
+    const legs = [];
+    const notes = [];
+    let exposureUsd = 0n;
+
+    for (const type of chargeType ? [chargeType] : TYPES) {
+      if (!country) { notes.push('no branch country to price the tariff'); continue; }
+      const ports = slabRows
+        .filter((s) => s.country_code === country && s.applies_to === type)
+        .map((s) => s.port_code)
+        .filter((v, i, a) => a.indexOf(v) === i);
+      if (!ports.length) { notes.push(`no active ${type} slab for ${country}`); continue; }
+      // Match the job's POL/POD UN/LOCODE or port code (POD DXB / AEJEA -> JEA) for ports that actually have a
+      // slab for this charge type and country; without a job hint use the only tariff port of that country.
+      let port = null;
+      if (locodeHints.length) {
+        const hits = [];
+        for (const pc of ports) {
+          const slabCodes = slabsByKey.get(`${country}|${pc}|${type}`)
+            .flatMap((s) => (s.unlocode ? [String(s.unlocode).toUpperCase(), String(s.unlocode).toUpperCase().slice(-3), pc] : [pc]));
+          if (locodeHints.some((ref) => slabCodes.includes(ref))) hits.push(pc);
+        }
+        if (hits.length === 1) port = hits[0];
+      }
+      if (!port && ports.length === 1) port = ports[0];
+      if (!port) { notes.push(`multiple ${type} tariff ports for ${country} (${ports.join(', ')}); set the job POL/POD`); continue; }
+      const slabs = slabsByKey.get(`${country}|${port}|${type}`) || [];
+      const currency = slabs[0]?.currency || 'USD';
+
+      if (!overdue) {
+        legs.push({ charge_type: type, country_code: country, port_code: port, days_left: daysLeft, chargeable_days: 0, amount: '0.0000', currency, amount_usd: '0.0000', slab_breakdown: [] });
+        continue;
+      }
+      // Price chargeable days 1..overdueDays on the tiers (specific container type preferred, ALL fallback).
+      const used = [];
+      let missingDay = 0;
+      for (let day = 1; day <= overdueDays; day++) {
+        const inSlab = (s) => day >= Number(s.from_day) && (s.to_day === null || day <= Number(s.to_day));
+        const slab = slabs.find((s) => s.container_type === containerType && inSlab(s))
+          || slabs.find((s) => s.container_type === 'ALL' && inSlab(s));
+        if (!slab) { missingDay = day; break; }
+        let entry = used.find((u) => u.id === slab.id);
+        if (!entry) { entry = { id: slab.id, from_day: slab.from_day, to_day: slab.to_day, daily_rate: slab.daily_rate, container_type: slab.container_type, currency: slab.currency, first_day: day, days: 0 }; used.push(entry); }
+        entry.days += 1;
+        entry.last_day = day;
+      }
+      if (missingDay) { notes.push(`no ${type} slab for ${containerType} on chargeable day ${missingDay}`); continue; }
+      const breakdown = used.map((u) => ({ from_day: u.from_day, to_day: u.to_day, container_type: u.container_type, daily_rate: u.daily_rate, days: u.days, day_from: u.first_day, day_to: u.last_day, amount: fmt(dec(u.daily_rate) * BigInt(u.days)) }));
+      const legAmount = breakdown.reduce((a, b) => a + dec(b.amount), 0n);
+      const conv = await toUsd(currency, fmt(legAmount));
+      legs.push({ charge_type: type, country_code: country, port_code: port, days_left: daysLeft, chargeable_days: overdueDays, amount: fmt(legAmount), currency, amount_usd: conv.usd, fx_to_usd: conv.fx, slab_breakdown: breakdown });
+      if (!conv.ok) notes.push(`no FX ${currency}->USD on ${asOf}; ${type} exposure not included in the USD total`);
+      else exposureUsd += dec(conv.usd);
+    }
+
+    items.push({
+      container_id: c.id, container_no: c.container_no, container_type: c.container_type, status: c.status,
+      free_until: freeUntil, as_of: asOf, days_left: daysLeft, overdue, overdue_days: overdueDays, bucket,
+      office_code: c.office_code || null, job_no: c.job_no || null, agent_code: c.agent_code || null,
+      owner_code: c.owner_code || null, depot_code: c.depot_code || null, country_code: country,
+      estimated_exposure_usd: fmt(exposureUsd), exposure_currency: 'USD', legs,
+      pricing_note: notes.length ? notes.join('; ') : null,
+    });
+  }
+
+  // Highest estimated exposure first; ties broken by most overdue, then earliest expiry.
+  items.sort((a, b) => {
+    const ea = dec(a.estimated_exposure_usd), eb = dec(b.estimated_exposure_usd);
+    if (eb !== ea) return eb > ea ? 1 : -1;
+    if (a.overdue_days !== b.overdue_days) return b.overdue_days - a.overdue_days;
+    return a.free_until < b.free_until ? -1 : a.free_until > b.free_until ? 1 : a.container_no < b.container_no ? -1 : 1;
+  });
+  const overdueItems = items.filter((x) => x.bucket === 'OVERDUE');
+  return {
+    as_of: asOf, within_days: withinDays,
+    count: items.length, overdue_count: overdueItems.length, due_soon_count: items.length - overdueItems.length,
+    total_exposure_usd: fmt(items.reduce((a, x) => a + dec(x.estimated_exposure_usd), 0n)),
+    overdue_exposure_usd: fmt(overdueItems.reduce((a, x) => a + dec(x.estimated_exposure_usd), 0n)),
+    containers: limit > 0 ? items.slice(0, limit) : items,
+  };
+}

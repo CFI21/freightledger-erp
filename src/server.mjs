@@ -44,6 +44,7 @@ import { previewLeaseAccrual, postLeaseAccrual, leaseAccrualReport } from './ser
 import {
   listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
   previewContainerTariff, applyDetentionDemurrageTariff, listApplications, invoiceDetentionApplication,
+  freeTimeExposure,
 } from './services/detention_demurrage.mjs';
 import {
   listDamageRepairs, createDamageRepair, postDamageRepair, damageSummaryReport,
@@ -160,7 +161,7 @@ function loginFailed(key, rec) { loginAttempts.set(key, { count: rec.count + 1, 
 
 // ---- Public routes (no session needed). Everything else requires a valid session.
 const PUBLIC_ROUTES = new Set(['GET /api/health', 'POST /api/auth/login', 'POST /api/auth/logout', 'GET /api/auth/me', 'GET /api/auth/bootstrap-status', 'POST /api/auth/claim-admin', 'GET /api/ai/status']);
-const isPublic = (method, path) => PUBLIC_ROUTES.has(`${method} ${path}`);
+const isPublic = (method, path) => PUBLIC_ROUTES.has(`${method} ${path}`) || (method === 'GET' && (path === '/api/auth/login' || path === '/api/auth/logout'));
 
 /** Register a transactional JSON route. Every route is authenticated + permission-checked before it runs. */
 function api(method, url, handler, opts = {}) {
@@ -570,6 +571,8 @@ POST('/api/containers/det-owner-charge', async (tx, b, q, user) => postOwnerDete
 POST('/api/containers/det-preview', async (tx, b, q) => previewContainerTariff(tx, b));
 POST('/api/containers/det-apply', async (tx, b, q, user) => applyDetentionDemurrageTariff(tx, b, user));
 GET('/api/containers/det-applications', async (tx, b, q) => ({ applications: await listApplications(tx, q) }));
+POST('/api/containers/det-exposure', async (tx, b, q) => freeTimeExposure(tx, { ...q, ...b }));
+GET('/api/containers/det-exposure', async (tx, b, q) => freeTimeExposure(tx, q));
 POST('/api/containers/det-applications/:id/invoice', async (tx, b, q, user) => invoiceDetentionApplication(tx, q.id, b, user));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS

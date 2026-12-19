@@ -654,7 +654,187 @@ try {
   assert.match(slabResult, /"port_code"\s*:\s*"AUH"/);
   await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').includes('AUH'), null, { timeout: 10000 });
   assert.match(await page.locator('#view-containers').innerText(), /AUH/);
-  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-det.png') });
+
+  // ---------------------------------------------------------------- free-time expiry alerts / exposure
+  const pastDate = (n) => new Date(Date.now() - n * 86400000).toISOString().slice(0, 10);
+  const futureDate = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  // Container numbers are capped at 11 chars (ISO 6346 is 4 letters + 7 digits): the stamp itself is the 7 digits.
+  const expNo = (suffix) => `EX${suffix}${stamp}`.slice(0, 4 + suffix.length) + String(stamp).slice(-(7 - suffix.length));
+  const expReg = async (suffix, extra) => {
+    const r = await apiFetch('/api/containers', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        container_no: expNo(suffix), container_type: '40GP', status: 'GATED_OUT',
+        owner_type: 'LEASED', owner_partner_id: ownerId, current_office_id: extra.office_id || 2,
+        record_movement: false, ...extra,
+      }),
+    });
+    const body = await r.json();
+    assert.equal(r.status, 200, `register exposure container ${suffix} failed: ${JSON.stringify(body)}`);
+    return body;
+  };
+  // the smoke run serves web/app.js from disk — make sure the browser has the det-exposure wiring (no stale cache)
+  assert.ok((await (await apiFetch('/app.js')).text()).includes('/api/containers/det-exposure'), 'web/app.js served by the smoke server lacks the det-exposure call');
+  // Register the overdue container on a job that actually names the JEA port: SHP-3001 is CNSHA -> AEJEA (UN/LOCODE
+  // of JEA). (SHP-3007's pol/pod are city names, so it never names a tariff port.)
+  const jeaJob = (await (await apiFetch('/api/shipments')).json()).shipments.find((s) => s.job_no === 'SHP-3001');
+  assert.ok(jeaJob, 'SHP-3001 missing from seeded shipments');
+  await expReg('OV8', { free_until: pastDate(8), shipment_id: jeaJob.id });
+  // A container without a job (no port hint) — still listed, with a pricing note explaining the ambiguous detention port.
+  await expReg('OV8B', { free_until: pastDate(8), office_id: 2 });
+  // Rotterdam branch (NL) with ROT as the single NL tariff port -> prices without a job.
+  await expReg('OV5', { free_until: pastDate(5), office_id: 3 });
+  await expReg('SO2', { free_until: futureDate(2), office_id: 3 });
+  await expReg('RET', { free_until: pastDate(3), office_id: 3, status: 'EMPTY_RETURNED' });
+  // Also register a container whose free time has NOT ended (free_until 10 days out): it must stay out of the default
+  // exposure list, but its free_until still has to be remembered (regression: the insert used to drop free_until).
+  const UPNO = expNo('UP10');
+  const upReg = await expReg('UP10', { free_until: futureDate(10), office_id: 3 });
+  assert.equal(String(upReg.free_until ?? '').slice(0, 10), futureDate(10), 'register container dropped free_until');
+  // Outside the window a container is only listed with include_all=1, bucketed UPCOMING; inside the window it is DUE_SOON.
+  const upAll = await (await apiFetch('/api/containers/det-exposure?include_all=1')).json();
+  const upItem = upAll.containers.find((c) => c.container_no === UPNO);
+  assert.equal(upItem?.bucket, 'UPCOMING', 'include_all=1 must list the container still within free time as UPCOMING');
+  assert.equal(upItem?.days_left, 10);
+  assert.equal(upItem?.estimated_exposure_usd, '0.0000');
+  const upExp = await (await apiFetch('/api/containers/det-exposure?include_all=1&within_days=30')).json();
+  assert.equal(upExp.containers.find((c) => c.container_no === UPNO)?.bucket, 'DUE_SOON', 'a container 10 days out is DUE_SOON in a 30-day window');
+  const exp = await (await apiFetch('/api/containers/det-exposure')).json();
+  assert.equal(exp.exposure_currency, undefined);
+  assert.equal(exp.within_days, 7);
+  assert.ok(exp.count >= 4 && exp.overdue_count >= 2 && exp.due_soon_count >= 1, `det-exposure summary wrong: ${JSON.stringify({ count: exp.count, overdue: exp.overdue_count, due_soon: exp.due_soon_count })}`);
+  // JEA (AE) DEMURRAGE 1-5d @80, 6-15d @140, 16+ @220; DETENTION 1-5d @60, 6+ @110 (seed).
+  // Overdue 8 days (40GP, ALL slabs): DEM 5x80 + 3x140 = 820, DET 5x60 + 3x110 = 630 -> 1450.0000 USD.
+  const OV8NO = expNo('OV8');
+  const SO2NO = expNo('SO2');
+  const ov8 = exp.containers.find((c) => c.container_no === OV8NO);
+  assert.ok(ov8, 'overdue container missing from det-exposure');
+  assert.equal(ov8.bucket, 'OVERDUE');
+  assert.equal(ov8.overdue_days, 8);
+  assert.equal(ov8.country_code, 'AE');
+  assert.equal(ov8.job_no, 'SHP-3001');
+  const ov8Dem = ov8.legs.find((l) => l.charge_type === 'DEMURRAGE');
+  const ov8Det = ov8.legs.find((l) => l.charge_type === 'DETENTION');
+  assert.equal(ov8Dem?.port_code, 'JEA');
+  assert.equal(ov8Dem?.chargeable_days, 8);
+  assert.equal(ov8Dem?.amount, '820.0000');
+  assert.equal(ov8Det?.port_code, 'JEA');
+  assert.equal(ov8Det?.amount, '630.0000');
+  assert.equal(ov8.legs.length, 2);
+  assert.equal(ov8.estimated_exposure_usd, '1450.0000');
+  assert.equal(ov8.pricing_note, null);
+  // Rotterdam (NL): DEM 1-5d @90; DET 1-3d @75, 4+ @130. Overdue 5 days: DEM 5x90 = 450, DET 3x75 + 2x130 = 485 -> 935.
+  const ov5 = exp.containers.find((c) => c.container_no === expNo('OV5'));
+  assert.ok(ov5, 'Rotterdam overdue container missing from det-exposure');
+  assert.equal(ov5.overdue_days, 5);
+  assert.equal(ov5.legs.find((l) => l.charge_type === 'DEMURRAGE')?.port_code, 'ROT');
+  assert.equal(ov5.estimated_exposure_usd, '935.0000');
+  // No job hint -> AE has two detention tariff ports (AUH from the new slab, JEA): DEM still prices to JEA (single demurrage port) and the DET leg is skipped with a note.
+  const ov8b = exp.containers.find((c) => c.container_no === expNo('OV8B'));
+  assert.ok(ov8b, 'container without job hint missing from det-exposure');
+  assert.equal(ov8b.estimated_exposure_usd, '820.0000');
+  assert.match(String(ov8b.pricing_note || ''), /multiple DETENTION tariff ports for AE/i);
+  assert.equal(ov8b.legs.length, 1);
+  assert.ok(exp.containers.every((c) => c.bucket !== 'UPCOMING' && c.status !== 'RETIRED' && c.status !== 'EMPTY_RETURNED'), 'det-exposure listed an upcoming/returned container');
+  for (let i = 1; i < exp.containers.length; i++) assert.ok(Number(exp.containers[i - 1].estimated_exposure_usd) >= Number(exp.containers[i].estimated_exposure_usd), 'det-exposure not sorted by exposure');
+  const so2 = exp.containers.find((c) => c.container_no === SO2NO);
+  assert.equal(so2?.bucket, 'DUE_SOON');
+  assert.equal(so2?.estimated_exposure_usd, '0.0000');
+  // filters are validated server-side and the POST twin accepts the same options
+  assert.equal((await apiFetch('/api/containers/det-exposure?within_days=-1')).status, 422);
+  assert.equal((await apiFetch('/api/containers/det-exposure?charge_type=INVALID')).status, 422);
+  const expPost = await (await apiFetch('/api/containers/det-exposure', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ within_days: 0, charge_type: 'DETENTION' }) })).json();
+  assert.equal(expPost.within_days, 0);
+  assert.ok(expPost.containers.every((c) => c.bucket === 'OVERDUE'), 'within_days=0 returned a due-soon container');
+  assert.ok(expPost.containers.some((c) => c.container_no === OV8NO));
+
+  // DEM/DET tab renders the alert card; the window/filter modal narrows it to a single container
+  // Fetch the page's own current view of the exposure (the browser's state) through the refresh button:
+  // the containers above were registered through the API, so the page only re-reads them on refresh.
+  await page.locator('#refreshBtn').click();
+  await page.waitForFunction((no) => (document.querySelector('#detExposureTabCard')?.innerText || '').includes(no), OV8NO, { timeout: 15000 });
+  const expTabText = await page.locator('#detExposureTabCard').innerText();
+  assert.ok(expTabText.includes(OV8NO), `DEM/DET free-time card never listed ${OV8NO}: ${expTabText.slice(0, 400)}`);
+  assert.match(expTabText, /Free-time expiry alerts/i);
+  assert.match(expTabText, /OVERDUE/);
+  assert.match(expTabText, /DUE SOON/);
+  assert.match(expTabText, /DEM 8d: 5d×80\.00 \+ 3d×140\.00 = 820\.00 USD · DET 8d: 5d×60\.00 \+ 3d×110\.00 = 630\.00 USD/);
+  assert.ok(await page.locator('.detApplyFromExposure').count() >= 1, 'overdue alert row has no apply-tariff shortcut');
+  assert.equal(await page.locator('#detExposureReset').count(), 0, 'reset filters button should only show when filters are applied');
+  await page.locator('#detExposureEdit').click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  await fill({ within_days: 0, charge_type: 'DETENTION', as_of: '' });
+  const expEditResult = await submitForm('apply free-time filters');
+  // The modal narrowed the card to overdue-only DETENTION. Expected rows (plus the smoke's first container
+  // SMCU…, free_until 2026-03-01 in AE, which is overdue by a few hundred days — so assert on rows, not totals):
+  //   SMCU   (AE, job = EUR job of the smoke, no AE port hint -> detention port ambiguous): note, 0 priced
+  //   EXOV8  (AE/JEA, job SHP-3001, 8d overdue): 5d x 60 + 3d x 110 = 630.0000
+  //   EXOV5  (NL/ROT, 5d overdue): 3d x 75 + 2d x 130 = 485.0000
+  //   EXOV8B (AE, no job hint -> detention port ambiguous): 0.0000 with a pricing note
+  //   EXSO2  (due soon) excluded because within_days=0
+  assert.match(expEditResult, /"within_days"\s*:\s*0/);
+  assert.match(expEditResult, /"charge_type"\s*:\s*"DETENTION"/);
+  assert.match(expEditResult, /"due_soon_count"\s*:\s*0\b/);
+  assert.match(expEditResult, /"overdue_count"\s*:\s*\d+\b/);
+  assert.ok(!expEditResult.includes(SO2NO), 'DETENTION-only overdue filter still lists a due-soon container');
+  assert.ok(!expEditResult.includes(UPNO), 'UPCOMING container listed by default exposure');
+  const expEditBody = await (await apiFetch('/api/containers/det-exposure?within_days=0&charge_type=DETENTION')).json();
+  const legsOf = (no) => Number(expEditBody.containers.find((c) => c.container_no === no)?.estimated_exposure_usd);
+  assert.equal(legsOf(OV8NO), 630, `DETENTION-only exposure of ${OV8NO} must be 630.0000`);
+  assert.equal(legsOf(expNo('OV5')), 485, `DETENTION-only exposure of ${expNo('OV5')} must be 485.0000`);
+  assert.equal(legsOf(expNo('OV8B')), 0, 'ambiguous detention port must price to 0');
+  assert.equal(expEditBody.total_exposure_usd, expEditBody.overdue_exposure_usd);
+  assert.equal(Number(expEditBody.total_exposure_usd), expEditBody.containers.reduce((s, c) => s + Number(c.estimated_exposure_usd), 0), 'DETENTION-only total must equal the sum of container exposures');
+  assert.match(expEditResult, new RegExp(`"container_no"\\s*:\\s*"${OV8NO}`));
+  assert.equal(await page.locator('#detExposureReset').count(), 1, 'reset filters button missing after applying filters');
+  const filteredTab = await page.locator('#detExposureTabCard').innerText();
+  assert.match(filteredTab, /DETENTION only/);
+  assert.match(filteredTab, /DET [0-9]+d: 5d×60\.00 \+ 3d×110\.00 = 630\.00 USD/);
+  assert.match(filteredTab, /DET [0-9]+d: 3d×75\.00 \+ 2d×130\.00 = 485\.00 USD/);
+  assert.match(filteredTab, /multiple DETENTION tariff ports for AE/i);
+  assert.ok(!filteredTab.includes(SO2NO), 'DETENTION-only overdue filter still lists a due-soon container');
+  await page.locator('#detExposureReset').click();
+  await page.waitForFunction((no) => (document.querySelector('#detExposureTabCard')?.innerText || '').includes(no), SO2NO, { timeout: 10000 });
+
+  // the alert row can jump straight into applying the tariff for that container
+  const expApplyBtn = page.locator(`.detApplyFromExposure[data-id="${ov8.container_id}"]`);
+  await expApplyBtn.scrollIntoViewIfNeeded();
+  await expApplyBtn.click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  assert.match(await page.locator('#modal-card h2').innerText(), /Apply DEM\/DET tariff/i);
+  await closeModal();
+
+  // dashboard: metric card + free-time expiry alerts card, anomaly feed rows
+  await page.locator('[data-view="dashboard"]').click();
+  await page.locator('#view-dashboard:not(.hidden)').waitFor();
+  await page.waitForFunction(() => /FREE-TIME ALERTS|Free-time alerts/i.test(document.querySelector('#view-dashboard')?.innerText || '') && document.querySelector('#detExposureCard'), null, { timeout: 20000 });
+  const dashText = await page.locator('#view-dashboard').innerText();
+  assert.match(dashText, /Free-time alerts/i);
+  assert.match(dashText, /Overdue \d+ · due soon \d+ · exposure/i);
+  const expCard = await page.locator('#detExposureCard').innerText();
+  assert.match(expCard, /Free-time expiry alerts/i);
+  assert.match(expCard, new RegExp(OV8NO));
+  assert.match(expCard, /OVERDUE/i);
+  assert.match(expCard, /DUE SOON/i);
+  assert.match(expCard, /estimated exposure/i);
+  await page.locator('#detExposureCard').scrollIntoViewIfNeeded();
+  await page.screenshot({ path: path.join(ROOT, 'preview/dashboard-free-time.png'), fullPage: false });
+  await page.locator('#view-dashboard').screenshot({ path: path.join(ROOT, 'preview/dashboard.png') });
+  // follow the card's call-to-action: Containers opens straight on the DEM/DET tab
+  await page.locator('#detExposureCard [data-go="containers"]').scrollIntoViewIfNeeded();
+  await page.locator('#detExposureCard [data-go="containers"]').click();
+  await page.locator('#view-containers:not(.hidden)').waitFor();
+  await page.locator('#view-containers:not(.hidden)').waitFor();
+  // the new view re-renders asynchronously after its refresh() — retry the scroll until the card element is stable
+  await page.locator('#detExposureTabCard').waitFor({ state: 'attached' });
+  for (let i = 0; ; i++) {
+    try { await page.locator('#detExposureTabCard').scrollIntoViewIfNeeded({ timeout: 2000 }); break; } catch (e) { if (i >= 10) throw e; await delay(200); }
+  }
+  assert.match(await page.locator('[data-cntrtab="det"]').getAttribute('class'), /active/, 'dashboard CTA did not open the DEM/DET tab');
+  await page.waitForFunction((no) => (document.querySelector('#detExposureTabCard')?.innerText || '').includes(no), OV8NO, { timeout: 15000 });
+  await page.locator('#detExposureTabCard').scrollIntoViewIfNeeded();
+  await page.locator('#view-containers').screenshot({ path: path.join(ROOT, 'preview/container-det-exposure.png') });
+  log('free-time expiry alerts: det-exposure API, dashboard card + metric, DEM/DET tab card, window/filter modal, apply-tariff shortcut');
   log('DEM/DET: slab quote, owner charge, container tariff application and new port slab');
 
   // ---------------------------------------------------------------- damage & repair
@@ -880,7 +1060,7 @@ try {
   await openForm('opTradeDoc');
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/trade-document-form.png') });
   await closeModal();
-  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-movements.png, container-form.png, container-owners.png, container-reports.png, container-det.png and container-damage.png');
+  log('saved preview/operations.png, operations-form.png, logistics.png, trade-document-form.png, containers.png, container-movements.png, container-form.png, container-owners.png, container-reports.png, container-det.png, container-det-exposure.png, container-damage.png, dashboard-free-time.png and dashboard.png');
 
   const health = await (await apiFetch(`/api/health`)).json();
   log(`final counts: ${JSON.stringify(health.counts)} (${job})`);

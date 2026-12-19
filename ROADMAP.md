@@ -41,15 +41,13 @@
 - [x] Container journey starting from acquisition: purchase, exchange, lease or one-way lease (`POST /api/containers/journey/start`, `GET /api/containers/journey/:id`, timeline modal) — shipped in `14bf61d`
 - [x] Docs: `README.md`, `AGENTS.md`, `PROGRESS.md`, `ROADMAP.md`
 
-## Phase 3 — NVOCC billing depth — IN PROGRESS (3 of 8 done)
+## Phase 3 — NVOCC billing depth — IN PROGRESS (4 of 8 done)
 
-- [x] **Customer-side DEM/DET billing** — shipped in `b84879a`. `POST /api/containers/det-apply` accepts `bill_to: 'OWNER' | 'CUSTOMER' | 'BOTH'`; the customer leg posts a `DEM`/`DET` SELL charge (WIP) on the Job ID; `POST /api/containers/det-applications/:id/invoice` (UI **Invoice customer**) bills only that charge with VAT/margin guard; copilot understands "bill customer"/"bill both". Smoke test covers BOTH + invoice + copilot customer apply.
-- [x] **Customer DEM/DET FX conversion** — shipped in this commit. When the slab currency differs from the Job currency, the customer leg is converted with the `fx_rates` rate on/before the tariff end date (direct pair or exact 8dp reciprocal via `invRate()` — the old reciprocal returned `0.00009259` for USD→EUR) and posted in the Job currency (`doc_currency`, `doc_fx_rate` on the SELL `DEM`/`DET` charge). The application stores `customer_amount` / `customer_currency` (Job currency) **and** `customer_tariff_amount` / `customer_tariff_currency` / `customer_fx_rate` (`det_customer_fx.sql`); `/det-apply` returns `customer_fx`; the register shows both under **Customer charge (Job ccy)** and **Tariff / FX**; the copilot message shows `(converted from USD … × fx)`.
-  - Acceptance met: `customer_amount` stored in job currency + tariff currency total; invoice subtotal equals the converted amount (smoke: USD 180 → EUR 166.6666 at `0.92592593` on `SHP-3007`).
-- [x] **Lease accrual automation** — shipped in `dac5632`. `src/db/lease_accrual.sql` (`cntr_owners.lease_start_date`, `cntr_lease_accruals` with `UNIQUE (period, container_id)`), `src/services/lease_accrual.mjs` (preview / period post / report / `leaseSummaryForOwner`), `POST /api/containers/lease-accrual` (approve), `GET /api/containers/lease-accrual`, `GET /api/containers/lease-accrual/report`, UI **Accrue lease rent** + **Lease accrual — accrued vs charged** card on the Owners tab, owner statement `lease_accrued_vs_charged`, copilot `nvocc_lease_accrual`.
-  - Acceptance met: the 2026-02 period job generated `LEASE-2026-02-<container>` LEASE_RENT charges (28 days × 25 = 700.0000) for containers held by an agent with job COST `STOR` push; a re-run returned `posted: 0, already_accrued: 1` (test #20 + smoke UI flow).
-- [ ] **Free-time expiry alerts / dashboard** — list containers whose `free_until` is within N days or overdue, with estimated exposure using the applicable slabs.
-  - Acceptance: `GET /api/containers/det-exposure` returns containers sorted by exposure; Dashboard card shows count.
+- [x] **Customer-side DEM/DET billing** — shipped in `b84879a`.
+- [x] **Customer DEM/DET FX conversion** — shipped in this commit.
+- [x] **Lease accrual automation** — shipped in `dac5632`.
+- [x] **Free-time expiry alerts / dashboard** — shipped in this commit. `GET /api/containers/det-exposure` lists containers whose `free_until` is within N days or overdue, with estimated exposure using applicable slabs; Dashboard metric + `#detExposureCard`, DEM/DET tab `#detExposureTabCard`, filter modal, apply-tariff shortcut, copilot `nvocc_det_exposure`, anomalies `DET_EXPOSURE_OVERDUE`/`DUE_SOON`.
+  - Acceptance: sorted exposure, dashboard count, verified numbers 1450/935/820/2010, port resolution via UN/LOCODE hints only.
 - [ ] **Owner container statement PDF/CSV export** — printable owner statement (charges, settlements, stock movements) and CSV download of container registers.
 - [ ] **Acquisition cost posting & one-way drop-off settlement** — capitalise `PURCHASE` cost (asset vs expense) and charge one-way lease fees / exchange differences to the lessor owner (owner charge) and optionally a Job ID; flag containers that passed their one-way `return_office_id` drop-off branch.
   - Acceptance: purchase creates an asset/expense entry; one-way lease fee posts an owner charge; overdue drop-off appears in alerts.
