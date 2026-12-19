@@ -106,16 +106,16 @@ try {
     t.className = 'toast hidden';
     t.textContent = '';
   });
-  const submitForm = async (label) => {
+  const submitForm = async (label, { titleIncludes = '— result' } = {}) => {
     await clearToast();
     const before = errors.length;
     await page.locator('#modal-card [data-act="1"]').click();
     // Wait until the app either shows the result modal (after its refresh) or an error toast.
-    await page.waitForFunction(() => {
+    await page.waitForFunction((needle) => {
       const h = document.querySelector('#modal-card h2')?.textContent || '';
       const t = document.querySelector('#toast');
-      return h.includes('— result') || Boolean(t && !t.classList.contains('hidden') && t.classList.contains('error'));
-    }, null, { timeout: 20000 });
+      return h.includes(needle) || Boolean(t && !t.classList.contains('hidden') && t.classList.contains('error'));
+    }, titleIncludes, { timeout: 20000 });
     await delay(80);
     const heading = await page.locator('#modal-card h2').innerText().catch(() => '');
     const toast = await page.locator('#toast').innerText().catch(() => '');
@@ -137,7 +137,7 @@ try {
   await page.keyboard.press('8');
   await page.locator('#view-operations').waitFor({ state: 'visible' });
   assert.match(await page.locator('#view-operations').innerText(), /Operations Forms/);
-  assert.equal(await page.locator('[data-optab]').count(), 8);
+  assert.equal(await page.locator('[data-optab]').count(), 9);
   log('Operations view opened via keyboard shortcut 8');
 
   const tabs = [
@@ -146,6 +146,7 @@ try {
     ['quotes', ['opCreateQuote']],
     ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
     ['fleet', ['opFleet', 'opPayroll', 'opCreditNote']],
+    ['ratecards', ['opRateCardNew']],
     ['adjustments', ['opJV', 'opFx', 'opLock']],
     ['interoffice', ['opIOCharge', 'opIOSettle']],
     ['agents', ['opSoa', 'opNet', 'opProfit']],
@@ -202,6 +203,61 @@ try {
   const autoOwners = await (await apiFetch(`/api/containers/owners`)).json();
   assert.ok(autoOwners.owners.some((o) => o.owner_code === 'OWN-VEN-MSC'), 'booking carrier VEN-MSC was not auto-registered as container owner');
   log('auto-registration: booking container, lessor owner and gate-out movement registered');
+
+  // ---------------------------------------------------------------- rate cards & tariff agreements
+  await page.locator('[data-optab="ratecards"]').click();
+  const cardBase = { layer: 'SELL', partner_id: '', charge_code: 'OFR', direction: 'EXPORT', pol: 'Jebel Ali', pod: 'Hamburg', container_type: '40HC', pricing_basis: 'UNIT', qty: 1, unit_rate: 1500, currency: 'USD', min_charge: 0, valid_from: '2026-02-01', valid_to: '2026-12-31', title: '', description: '', notes: '' };
+  for (const [layer, rate] of [['SELL', 1500], ['COST', 1200]]) {
+    await openForm('opRateCardNew');
+    await fill({ ...cardBase, layer, unit_rate: rate });
+    const text = await submitForm(`rate card ${layer} OFR`, { titleIncludes: 'Rate card RC-' });
+    assert.match(text, /"card_no"\s*:\s*"RC-\d{4}-\d+/, `rate card ${layer}: no generated card number`);
+  }
+  await openForm('opRateCardNew');
+  await fill({ ...cardBase, layer: 'SELL', charge_code: 'THC', container_type: '', unit_rate: 180, title: 'Hamburg THC sell', partner_id: 7 });
+  assert.match(await submitForm('rate card SELL THC', { titleIncludes: 'Rate card RC-' }), /"charge_code"\s*:\s*"THC"/);
+  const rcRegister = await (await apiFetch(`/api/rate-cards`)).json();
+  assert.equal(rcRegister.rate_cards.length, 3, 'rate card register: expected 3 cards');
+  assert.ok(rcRegister.rate_cards.every((c) => c.status === 'ACTIVE'), 'new cards should be ACTIVE for their valid window');
+  await page.waitForFunction(() => (document.querySelector('#view-operations')?.innerText || '').includes('RC-'), null, { timeout: 10000 });
+  const rcText = await page.locator('#view-operations').innerText();
+  assert.match(rcText, /rate card register/i);
+  assert.match(rcText, /1,500\.00 USD/);
+  await page.locator('#view-operations').screenshot({ path: path.join(ROOT, 'preview/rate-cards.png') });
+  // idempotent form re-open check: wrong basis for a UNIT card is rejected without leaving a bad row
+  const badCard = await apiFetch(`/api/rate-cards`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...cardBase, mode: 'SEA', service_type: 'OCEAN_FCL', qty: 2, unit_rate: 100 }) });
+  assert.equal(badCard.status, 422, 'UNIT card with qty=2 must be rejected');
+  log('rate cards: 3 cards created (SELL OFR 1500, COST OFR 1200, SELL THC 180), register + validation OK');
+
+  // Create Job form: matched cards prefill the four estimate buckets and render the matched lines
+  await page.locator('[data-optab="bookings"]').click();
+  await openForm('opCreateJob');
+  await page.locator('#jobMode').selectOption('SEA');
+  await fill({ service_type: 'OCEAN_FCL', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, container_no: 'RATU3000001, RATU3000002', container_type: '40HC', pol: 'Jebel Ali', pod: 'Hamburg', gross_weight: 1000, volume_cbm: 20, currency: 'USD', fx_rate: 1, booking_date: '2026-02-10', cargo_desc: `Rate card smoke ${stamp}`, est_sell_freight: 0, est_buy_freight: 0, est_sell_local: 0, est_buy_local: 0, override: true });
+  await page.waitForFunction(() => Number(document.querySelector('#f_est_sell_freight')?.value || 0) > 0, null, { timeout: 10000 });
+  const pre = await page.evaluate(() => ({
+    sf: document.querySelector('#f_est_sell_freight').value, bf: document.querySelector('#f_est_buy_freight').value,
+    sl: document.querySelector('#f_est_sell_local').value, box: document.querySelector('#jobRateCardBox')?.innerText || '',
+  }));
+  assert.equal(Number(pre.sf), 3000, `card prefill sell freight: got ${pre.sf} (2 x 1500)`);
+  assert.equal(Number(pre.bf), 2400, `card prefill buy freight: got ${pre.bf} (2 x 1200)`);
+  assert.equal(Number(pre.sl), 180, `card prefill sell local: got ${pre.sl} (THC 180)`);
+  assert.match(pre.box, /RC-\d{4}-\d+/);
+  log(`Create Job form: rate cards prefilled SELL ${pre.sf} / COST ${pre.bf} / local ${pre.sl}, matched lines shown`);
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/rate-card-prefill.png') });
+  const rcJob = await submitForm('rate-card prefilled SEA job', { titleIncludes: '— result' });
+  assert.match(rcJob, /"job_no"\s*:\s*"SE-/, 'rate card job: no job number');
+  const rcJobNo = (/job_no\W+(SE-[\d-]+)/.exec(rcJob) || [])[1];
+  assert.ok(rcJobNo, 'rate card job: no job number in result');
+  const rcDetail = await (await apiFetch(`/api/shipments/${rcJobNo}`)).json();
+  assert.ok(Array.isArray(rcDetail.charges), `rate-card job detail has no charges array: ${JSON.stringify(rcDetail).slice(0, 300)}`);
+  const rcLines = rcDetail.charges.filter((c) => c.source_type === 'RATE_CARD');
+  assert.equal(rcLines.length, 3, `rate-card job should carry 3 RATE_CARD estimate lines, got ${rcLines.length}`);
+  assert.deepEqual(rcLines.map((c) => `${c.layer}:${c.charge_code}:${c.amount}`).sort(), ['COST:OFR:2400.0000', 'SELL:OFR:3000.0000', 'SELL:THC:180.0000']);
+  assert.ok(rcLines.every((c) => /^RATE_CARD:RC-\d{4}-\d+:/.test(c.source_ref)), 'rate card lines missing the RATE_CARD:<card_no>:<layer> source_ref tag');
+  assert.equal(rcDetail.shipment.sell_est_total, '3180.0000', `est sell total 3000+180, got ${rcDetail.shipment.sell_est_total}`);
+  assert.equal(rcDetail.shipment.buy_est_total, '2400.0000', `est buy total 2400, got ${rcDetail.shipment.buy_est_total}`);
+  log(`rate-card job ${rcJobNo} booked: 3 RATE_CARD lines (OFR sell 3000, OFR cost 2400, THC sell 180), totals 3180 / 2400`);
 
   // ---------------------------------------------------------------- logistics forms
   await page.locator('[data-optab="logistics"]').click();

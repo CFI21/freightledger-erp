@@ -68,6 +68,10 @@ import {
 import { extractText, extractVendorBill, nlParse, findPartnerByQuery } from './services/ai_extract.mjs';
 import { copilot, copilotConfirm } from './services/copilot.mjs';
 import { parseCommand, aiStatus } from './services/ai_free.mjs';
+import {
+  createRateCard, cancelRateCard, listRateCards, getRateCard, previewRateCards, previewRateCardsForJob,
+  applyRateCardsToJob, RATE_MODES, RATE_SERVICES,
+} from './services/rate_cards.mjs';
 import { dec, fmt, today } from './core/dec.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -432,6 +436,22 @@ POST('/api/shipments/:id/containers', async (tx, b, q, user) => setJobContainers
 DELETE('/api/shipments/:id/containers/:container_no', async (tx, b, q, user) => detachContainerFromJob(tx, { shipment_id: q.id, container_no: q.container_no }, user));
 POST('/api/shipments', async (tx, b, q, user) => createShipment(tx, b, user));
 POST('/api/bookings/freight', async (tx, b, q, user) => createFreightBooking(tx, b, user));
+
+// ---------------------------------------------------------------- RATE CARDS & TARIFF AGREEMENTS
+GET('/api/rate-cards', async (tx, b, q) => ({
+  rate_cards: await listRateCards(tx, q),
+  modes: RATE_MODES,
+  services: RATE_SERVICES,
+  as_of: q.as_of || today(),
+}));
+POST('/api/rate-cards', async (tx, b, q, user) => createRateCard(tx, b, user));
+GET('/api/rate-cards/:id', async (tx, b, q) => ({ rate_card: await getRateCard(tx, q.id) }));
+POST('/api/rate-cards/:id/cancel', async (tx, b, q) => cancelRateCard(tx, q.id));
+// Price a prospective job payload from the active rate cards (Create Job form preview).
+POST('/api/rate-cards/preview', async (tx, b) => previewRateCards(tx, b));
+// Apply the matched rate cards to an existing job (adds the missing estimated lines; idempotent).
+POST('/api/shipments/:id/rate-cards', async (tx, b, q, user) => applyRateCardsToJob(tx, q.id, b, user));
+GET('/api/shipments/:id/rate-card-preview', async (tx, b, q) => previewRateCardsForJob(tx, q.id));
 GET('/api/bookings', async (tx, b, q) => ({
   bookings: await tx.q(
     `SELECT b.id, b.booking_no, b.booking_date, b.status, b.gross_weight, b.volume_cbm,

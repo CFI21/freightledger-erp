@@ -6,6 +6,7 @@ import { getOffice, getPartner, getShipment, idempotent } from '../core/masters.
 import { checkCredit, assertCreditOk, computeCreditExposure } from '../core/credit.mjs';
 import { emitEvent } from './events.mjs';
 import { attachContainerToJob, parseContainerNumbers, normalizeContainerList, postMovement } from './containers.mjs';
+import { priceJobFromRateCards, estimateAmounts } from './rate_cards.mjs';
 
 // ---------------------------------------------------------------- QUOTES
 export async function createQuote(tx, p, user) {
@@ -236,23 +237,54 @@ export async function createFreightBooking(tx, p, user) {
 
   const charges = [];
   const [freightCode, freightLabel] = FREIGHT_BY_MODE[mode];
-  const estimateLines = [
-    ['SELL', freightCode, p.est_sell_freight, `${freightLabel} sell`],
-    ['COST', freightCode, p.est_buy_freight, `${freightLabel} buy`],
-    ['SELL', 'THC', p.est_sell_local, 'Local handling sell'],
-    ['COST', 'THC', p.est_buy_local, 'Local handling buy'],
+  // Manual estimates from the form win; a blank / zero bucket is prefilled from the matching rate card.
+  const estimateBuckets = [
+    ['SELL', 'freight', freightCode, `${freightLabel} sell`, p.est_sell_freight],
+    ['COST', 'freight', freightCode, `${freightLabel} buy`, p.est_buy_freight],
+    ['SELL', 'local', 'THC', 'Local handling sell', p.est_sell_local],
+    ['COST', 'local', 'THC', 'Local handling buy', p.est_buy_local],
   ];
-  for (const [layer, chargeCode, amount, description] of estimateLines) {
-    if (dec(amount || 0) <= 0n) continue;
-    charges.push(await addShipmentCharge(tx, s.id, {
-      charge_code: chargeCode,
-      layer,
-      amount,
-      description,
-      vendor_id: layer === 'COST' ? carrierId : null,
-      source_type: 'MANUAL',
-    }, user));
+  // A bucket with a manual estimate gets the MANUAL line; every other bucket is priced from the rate cards.
+  // SELL lines are posted before COST lines so the deferred margin guard sees the revenue first.
+  const manualPosts = estimateBuckets.filter(([, , , , amount]) => dec(amount || 0) > 0n);
+  const cardInput = {
+    mode, service_type: serviceType, direction, carrier_id: carrierId, pol: p.pol || p.origin || null, pod: p.pod || p.destination || null,
+    container_type: mode === 'SEA' ? (p.container_type || seaContainers[0]?.container_type || null) : (p.container_type || null),
+    containers: seaContainers.length || Number(p.container_count) || 0, chargeable_weight: p.chargeable_weight, gross_weight: p.gross_weight,
+    volume_cbm: p.volume_cbm, currency: ccy, fx_rate: fx, booking_date: bookingDate,
+  };
+  let rcPrefill = { matched: 0, applied: [], skipped: [], warnings: [], estimated: { est_sell_freight: '0.0000', est_buy_freight: '0.0000', est_sell_local: '0.0000', est_buy_local: '0.0000' } };
+  let cardPrices = [];
+  if (p.use_rate_card !== false) {
+    const ignore = {};
+    for (const [layer, bucket, , , manual] of manualPosts) ignore[`${layer}:${bucket}`] = true;
+    const priced = await priceJobFromRateCards(tx, cardInput, { ignore });
+    rcPrefill.warnings = priced.warnings;
+    rcPrefill.estimated = estimateAmounts(priced.lines);
+    rcPrefill.matched = priced.matched;
+    cardPrices = priced.lines;
+    for (const l of priced.lines) if (l.fx_missing) rcPrefill.skipped.push({ card_no: l.card_no, charge_code: l.charge_code, layer: l.layer, reason: 'fx_missing' });
   }
+  const postManual = async ([layer, , chargeCode, description, amount]) => charges.push(await addShipmentCharge(tx, s.id, {
+    charge_code: chargeCode, layer, amount, description, vendor_id: layer === 'COST' ? carrierId : null, source_type: 'MANUAL',
+  }, user));
+  const postCard = async (l) => {
+    const cardRef = `RATE_CARD:${l.card_no}:${l.layer}`;
+    const c = await addShipmentCharge(tx, s.id, {
+      charge_code: l.charge_code, layer: l.layer, description: `${l.description} [${l.card_no}]`, amount: l.amount,
+      source_type: 'RATE_CARD', vendor_id: l.layer === 'COST' ? carrierId : null,
+    }, user);
+    await tx.run(`UPDATE shipment_charges SET source_ref=$2, amount_ccy=$3, doc_currency=$4, doc_fx_rate=$5 WHERE id=$1`,
+      [c.id, cardRef, l.amount_card_ccy, l.currency, l.fx_used]);
+    charges.push({ ...c, amount_ccy: l.amount_card_ccy, doc_currency: l.currency, doc_fx_rate: l.fx_used });
+    rcPrefill.applied.push({ id: c.id, card_no: l.card_no, charge_code: l.charge_code, layer: l.layer, qty: l.qty, unit_rate: l.unit_rate,
+      currency: l.currency, amount_card_ccy: l.amount_card_ccy, amount: l.amount, fx_used: l.fx_used, min_charge_applied: l.min_charge_applied, source_ref: cardRef });
+  };
+  // SELL first (manual + card), then COST (manual + card)
+  for (const b of manualPosts) if (b[0] === 'SELL') await postManual(b);
+  for (const l of cardPrices) if (l.layer === 'SELL' && !l.fx_missing) await postCard(l);
+  for (const b of manualPosts) if (b[0] === 'COST') await postManual(b);
+  for (const l of cardPrices) if (l.layer === 'COST' && !l.fx_missing) await postCard(l);
 
   const booked = await createBooking(tx, {
     shipment_id: s.id,
@@ -280,7 +312,8 @@ export async function createFreightBooking(tx, p, user) {
     wm_receipt: wmReceiptRow ? { id: wmReceiptRow.id, receipt_no: wmReceiptRow.receipt_no } : null,
     containers: booked.containers || [],
     container_list: seaContainers.map((c) => c.container_no),
-    charges: charges.map((c) => ({ id: c.id, charge_code: c.charge_code, layer: c.layer, amount: c.amount, status: c.status })),
+    charges: charges.map((c) => ({ id: c.id, charge_code: c.charge_code, layer: c.layer, amount: c.amount, status: c.status, source_type: c.source_type })),
+    rate_card_prefill: rcPrefill,
   };
 }
 

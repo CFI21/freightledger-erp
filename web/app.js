@@ -13,7 +13,7 @@ const state = {
   view: 'dashboard', authenticated: false, me: null, office: '', currency: '', from: '', to: '',
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
-  authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], operationsTab: 'bookings',
+  authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], rateCards: [], operationsTab: 'bookings',
   cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrAcqRegister: null, cntrDropOff: null, cntrDropOffParams: {}, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, cntrDetWaivers: { pending: [], audit: [] }, cntrDamageApprovals: { pending: [], threshold_usd: '1000' }, containerTab: 'containers',
 };
 
@@ -27,8 +27,8 @@ async function request(url, opts = {}) {
     e.status = res.status;
     e.details = data?.error?.details;
     // Session expired or missing: go back to the sign-in screen (except for the session probe itself).
-    if (res.status === 401 && !url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/me')) showLogin('Your session expired. Sign in again.');
-    if (res.status === 428 && state.me) state.me.must_change_password = true; // forced password change pending: the UI opens the modal
+    if (res.status === 401 && !url.startsWith('/api/auth/login') && !url.startsWith('/api/auth/me')) { state.mustChangePending = false; showLogin('Your session expired. Sign in again.'); }
+    if (res.status === 428 && state.me) { state.me.must_change_password = true; state.mustChangePending = true; } // forced password change pending: the UI opens the modal
     throw e;
   }
   return data;
@@ -267,6 +267,7 @@ async function afterLogin() {
   // Forced first-login password change: show the (non-dismissable) modal right away. The server refuses data calls
   // with 428 until the password is changed, so skip the data load; refresh() runs again after the password update.
   if (state.me?.must_change_password) {
+    state.mustChangePending = true;
     $('#login-card').classList.add('hidden');
     document.body.classList.remove('pre-auth');
     state.authenticated = true;
@@ -307,6 +308,7 @@ $('#login-form').addEventListener('submit', async (e) => {
   try {
     const r = await post('/api/auth/login', { username: $('#loginUser').value.trim(), password: $('#loginPass').value });
     state.me = r.user;
+    state.mustChangePending = !!r.user.must_change_password;
     $('#loginPass').value = '';
     await afterLogin();
     if (r.user.must_change_password) toast(`Signed in as ${r.user.username}. Set a new password before continuing (first login).`, 'error');
@@ -330,6 +332,7 @@ function pwdModal(forced = false) {
         if ($('#pwdNew').value !== $('#pwdNew2').value) throw new Error('New passwords do not match');
         await post('/api/auth/change-password', { current_password: $('#pwdCur').value, new_password: $('#pwdNew').value });
         state.me.must_change_password = false;
+        state.mustChangePending = false;
         closeModal();
         toast('Password updated');
         if (forced) await afterLogin();
@@ -371,6 +374,7 @@ async function refresh() {
     get('/api/bookings?limit=50').then((d) => state.bookings = d.bookings).catch(() => { state.bookings = []; }),
     get('/api/logistics/container-operations?limit=50').then((d) => state.containerOps = d.operations).catch(() => { state.containerOps = []; }),
     get('/api/logistics/trade-documents?limit=50').then((d) => state.tradeDocs = d.documents).catch(() => { state.tradeDocs = []; }),
+    get('/api/rate-cards?limit=200').then((d) => state.rateCards = d.rate_cards).catch(() => { state.rateCards = []; }),
     get('/api/containers?limit=100').then((d) => state.cntrContainers = d.containers).catch(() => { state.cntrContainers = []; }),
     get('/api/containers/movements?limit=100').then((d) => state.cntrMovements = d.movements).catch(() => { state.cntrMovements = []; }),
     get('/api/containers/depots?limit=100').then((d) => state.cntrDepots = d.depots).catch(() => { state.cntrDepots = []; }),
@@ -415,7 +419,14 @@ $('#nav').addEventListener('click', (e) => {
 $('#refreshBtn').onclick = () => refresh();
 $('#officeFilter').onchange = (e) => { state.office = e.target.value; refresh(); };
 $('#currencyFilter').onchange = (e) => { state.currency = e.target.value; refresh(); };
-$('#logoutBtn').onclick = async () => { try { await post('/api/auth/logout', {}); } catch { /* ignore */ } state.authenticated = false; state.me = null; showLogin(''); };
+$('#logoutBtn').onclick = async () => {
+  try { await post('/api/auth/logout', {}); } catch { /* ignore */ }
+  // reset the session state completely: a stale must_change_password from the previous user must not lock the
+  // next sign-in behind the forced password modal (the next /api/auth/login response sets the real flag)
+  state.authenticated = false; state.me = null; state.mustChangePending = false;
+  state.authUsers = [];
+  showLogin('');
+};
 
 function render() {
   $$('.view').forEach((v) => v.classList.toggle('hidden', v.id !== `view-${state.view}`));
@@ -1035,28 +1046,147 @@ function jobModeFields(mode, direction) {
 
 /** One job-creation form: job mode drives the fields and the job prefix. */
 function jobModeForm() {
-  const renderFields = (mode) => {
-    const direction = $('#f_direction')?.value || 'EXPORT';
-    $('#jobModeFields').innerHTML = formFieldsHtml(jobModeFields(mode, direction));
+  let rcTimer;
+  let lastMode = null; // mode whose field set is currently in the DOM (its DOM values are read before a re-render)
+  // direction switches the POL/POD labels + the "freight" label: re-render keeping what the user typed
+  state.jobModeDraft = {};
+  state.jobRatePrefillValues = {};
+  const wire = (prevMode) => {
+    const mode = $('#jobMode').value;
+    // carry over everything the user already typed; fields absent from the previous mode keep their value from
+    // the previous field set's defaults (e.g. direction is not part of the AIR field set's DOM)
+    if (prevMode) for (const f of jobModeFields(prevMode, 'EXPORT')) if (state.jobModeDraft[f.id] === undefined && f.value !== undefined) state.jobModeDraft[f.id] = f.value;
+    for (const el of $$('#jobModeFields [id^="f_"]')) if (el.value !== '' || el.type !== 'checkbox') state.jobModeDraft[el.id.slice(2)] = el.type === 'checkbox' ? el.checked : el.value;
+    const direction = state.jobModeDraft.direction || 'EXPORT';
+    lastMode = mode;
+    $('#jobModeFields').innerHTML = formFieldsHtml(jobModeFields(mode, direction).map((f) => {
+      if (!state.jobModeDraft || state.jobModeDraft[f.id] === undefined) return f;
+      const v = state.jobModeDraft[f.id];
+      if (f.type === 'select' && !(f.options || []).some(([ov]) => String(ov) === String(v))) return f;
+      return { ...f, value: v };
+    }));
+    const trigger = () => { clearTimeout(rcTimer); rcTimer = setTimeout(() => jobRateCardPreview($('#jobMode').value, $('#f_direction')?.value || 'EXPORT'), 180); };
+    for (const id of ['direction', 'service_type', 'carrier_id', 'pol', 'pod', 'container_type', 'container_no', 'gross_weight', 'volume_cbm', 'chargeable_weight', 'currency', 'fx_rate', 'booking_date']) {
+      const el = $(`#f_${id}`); if (el) { el.onchange = trigger; el.oninput = trigger; }
+    }
+    trigger();
   };
   modal('Create job — choose job mode',
     `<div class="form-row"><label class="field">Job mode<select id="jobMode">${JOB_MODES.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select></label></div>
-     <div id="jobModeFields" style="margin-top:12px"></div>`, [
-    { label: 'Cancel', class: 'quiet', run: closeModal },
+     <div id="jobModeFields" style="margin-top:12px"></div>
+     <div id="jobRateCardBox" class="card" style="margin-top:12px"></div>`, [
+    { label: 'Cancel', class: 'quiet', run: () => { state.jobModeDraft = null; closeModal(); } },
     { label: 'Create job', run: async () => {
       const mode = $('#jobMode').value;
       const body = collectFormFields(jobModeFields(mode, $('#f_direction')?.value || 'EXPORT'));
       if (!body) return;
       const direction = body.direction || 'EXPORT';
       delete body.direction;
+      // estimate inputs still holding the rate-card preview amount are not manual overrides: send them as 0 so the
+      // server prices the matching cards (manual entries typed by the user stay > 0 and are posted as MANUAL lines)
+      const pv = state.jobRatePrefillValues || {};
+      for (const k of Object.keys(pv)) if (String(Number(body[k] || 0)) === String(Number(pv[k] || 0))) body[k] = 0;
       try {
         const r = await post('/api/bookings/freight', { ...body, mode, direction });
+        state.jobModeDraft = null;
         closeModal(); resultModal(`Create ${mode} job — result`, r); await refresh();
       } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
-  $('#jobMode').onchange = (e) => renderFields(e.target.value);
+  $('#jobMode').onchange = () => wire(lastMode);
+  wire(null);
+}
+
+// ---------------------------------------------------------------- RATE CARDS & TARIFF AGREEMENTS
+const RATE_CARD_BASES = [['UNIT', 'UNIT — per container / per shipment / per kg (air)'], ['W_M', 'W/M — per CBM (LCL)'], ['KG', 'KG — per chargeable kg'], ['BL', 'BL — per bill of lading']];
+const RATE_CARD_SERVICES = {
+  SEA: [['OCEAN_FCL', 'FCL — ocean full container'], ['OCEAN_LCL', 'LCL — ocean consolidation']],
+  AIR: [['AIR', 'AIR — air freight']],
+  LOGISTICS: [['ROAD', 'ROAD — road haulage']],
+  WM: [['WAREHOUSE', 'WAREHOUSE — warehouse handling']],
+  CUSTOMS: [['CUSTOMS', 'CUSTOMS — clearance']],
+};
+/** Fields of the rate card form for one job mode (mode switches the service list). */
+function rateCardFields(mode) {
+  return [
+    { id: 'service_type', label: 'Service', type: 'select', options: RATE_CARD_SERVICES[mode] || RATE_CARD_SERVICES.SEA },
+    { id: 'layer', label: 'Layer', type: 'select', options: [['SELL', 'SELL — what we charge the customer'], ['COST', 'COST — what the carrier / agent charges us']] },
+    { id: 'partner_id', label: 'Carrier / agent (blank = generic market card)', type: 'select', options: [['', '— generic (any partner) —'], ...vendorOpts()] },
+    { id: 'charge_code', label: 'Charge code', type: 'select', options: chargeOpts() },
+    { id: 'direction', label: 'Direction', type: 'select', options: [['ANY', 'ANY'], ['EXPORT', 'EXPORT'], ['IMPORT', 'IMPORT']] },
+    { id: 'pol', label: 'POL / origin (blank = any)', placeholder: 'Jebel Ali' },
+    { id: 'pod', label: 'POD / destination (blank = any)', placeholder: 'Rotterdam' },
+    { id: 'container_type', label: 'Container type (blank = any)', type: 'select', options: [['', '— any —'], ['20GP', '20GP'], ['40GP', '40GP'], ['40HC', '40HC'], ['45HC', '45HC'], ['20RF', '20RF'], ['40RF', '40RF'], ['LCL', 'LCL'], ['OTHER', 'OTHER']] },
+    { id: 'pricing_basis', label: 'Pricing basis', type: 'select', options: RATE_CARD_BASES },
+    { id: 'qty', label: 'Price covers N units (weight basis only; UNIT = 1)', type: 'number', value: 1 },
+    { id: 'unit_rate', label: 'Unit rate', type: 'number', value: 0 },
+    { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
+    { id: 'min_charge', label: 'Minimum charge (0 = none)', type: 'number', value: 0 },
+    { id: 'valid_from', label: 'Valid from', type: 'date', value: TODAY() },
+    { id: 'valid_to', label: 'Valid to (blank = open-ended)', type: 'date' },
+    { id: 'title', label: 'Title (blank = auto)' },
+    { id: 'description', label: 'Description (blank = charge code description)' },
+    { id: 'notes', label: 'Notes', type: 'textarea' },
+  ];
+}
+
+function rateCardForm() {
+  const renderFields = (mode) => { $('#rateCardFields').innerHTML = formFieldsHtml(rateCardFields(mode)); };
+  modal('New rate card — buy / sell tariff',
+    `<div class="form-row"><label class="field">Mode<select id="rcMode">${JOB_MODES.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select></label></div>
+     <div id="rateCardFields" style="margin-top:12px"></div>`, [
+    { label: 'Cancel', class: 'quiet', run: closeModal },
+    { label: 'Save rate card', run: async () => {
+      const mode = $('#rcMode').value;
+      const body = collectFormFields(rateCardFields(mode));
+      if (!body) return;
+      if (body.pricing_basis === 'UNIT') body.qty = 1;
+      if (body.valid_to === '') body.valid_to = null;
+      if (body.partner_id === '') body.partner_id = null;
+      try {
+        const r = await post('/api/rate-cards', { ...body, mode });
+        closeModal(); await refresh(); resultModal(`Rate card ${r.card_no}`, r);
+      } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+    } },
+  ]);
+  $('#rcMode').onchange = (e) => renderFields(e.target.value);
   renderFields('SEA');
+}
+
+/** Rate-card prefill on the Create Job form: live preview of matched cards and the four estimate buckets. */
+async function jobRateCardPreview(mode, direction) {
+  const box = $('#jobRateCardBox');
+  if (!box) return;
+  const num = (id) => Number($(`#f_${id}`)?.value || 0) || 0;
+  const cnos = ($('#f_container_no')?.value || '').split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
+  const payload = {
+    mode, service_type: $('#f_service_type')?.value || undefined,
+    direction, carrier_id: $('#f_carrier_id')?.value || null,
+    pol: $('#f_pol')?.value || null, pod: $('#f_pod')?.value || null,
+    container_type: $('#f_container_type')?.value || null,
+    containers: cnos.length || num('container_count'),
+    chargeable_weight: num('chargeable_weight'), gross_weight: num('gross_weight'), volume_cbm: num('volume_cbm'),
+    currency: $('#f_currency')?.value || 'USD', fx_rate: $('#f_fx_rate')?.value || '1',
+    booking_date: $('#f_booking_date')?.value || TODAY(),
+  };
+  if (payload.carrier_id === '') payload.carrier_id = null;
+  box.innerHTML = '<span style="color:var(--muted)">Matching rate cards…</span>';
+  try {
+    const r = await post('/api/rate-cards/preview', payload);
+    if (!$('#jobRateCardBox')) return; // modal closed / re-rendered meanwhile
+    state.jobRatePreview = r;
+    const est = r.estimates || {};
+    const fill = (id, v) => { const el = $(`#f_${id}`); if (el && document.activeElement !== el) el.value = String(Number(v || 0)); };
+    const manual = (id) => Number($(`#f_${id}`)?.value || 0) > 0;
+    for (const k of Object.keys(est)) if (!manual(k)) fill(k, est[k]);
+    // the amounts written into the inputs are previews of the cards — on submit they are NOT sent as manual
+    // estimates (manual estimates would post MANUAL lines and block the card); the server prices the same
+    // cards again at booking time. Typing a different number in an estimate input makes it a real manual override.
+    state.jobRatePrefillValues = {};
+    for (const k of Object.keys(est)) state.jobRatePrefillValues[k] = String(Number(est[k] || 0));
+    const lines = r.lines.length ? `<table><thead><tr><th>Bucket</th><th>Card</th><th>Charge</th><th>Basis</th><th class="num">Qty</th><th class="num">Unit rate</th><th class="num">Amount (job ccy)</th></tr></thead><tbody>${r.lines.map((l) => `<tr><td>${esc(l.bucket)}</td><td>${esc(l.card_no)}${l.partner_name ? ` · ${esc(l.partner_name)}` : ''}</td><td><b>${esc(l.charge_code)}</b> ${esc(l.description || '')}${l.min_charge_applied ? ' <span class="pill WIP">min charge</span>' : ''}</td><td>${esc(l.pricing_basis)}</td><td class="num">${esc(Number(l.qty))}</td><td class="num">${esc(money(l.unit_rate, l.currency))}</td><td class="num">${l.fx_missing ? '<span class="pill HIGH">FX missing</span>' : esc(money(l.amount))}</td></tr>`).join('')}</tbody></table>` : '<p style="margin:4px 0;font-size:11px;color:var(--muted)">No rate card matches this lane / date — type the estimates manually.</p>';
+    box.innerHTML = `<h3 style="margin:0 0 6px;font-size:12px">Rate cards — ${r.lines.length} matched line(s), prefilling empty estimates (manual values win)</h3>${lines}${r.warnings.length ? `<p style="margin:6px 0 0;font-size:11px;color:var(--danger)">${r.warnings.map(esc).join('<br>')}</p>` : ''}`;
+  } catch (e) { box.innerHTML = `<span style="color:var(--danger)">${esc(e.message)}</span>`; }
 }
 
 // ---------------------------------------------------------------- TRADE DOCUMENTS
@@ -1143,7 +1273,7 @@ function tradeDocForm() {
 function renderOperations() {
   const tabs = [
     ['bookings', 'Create Job · Modes'], ['logistics', 'Logistics'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
-    ['adjustments', 'Vouchers & FX'], ['interoffice', 'Inter-Office'], ['agents', 'Sub-Agents'],
+    ['ratecards', 'Rate cards'], ['adjustments', 'Vouchers & FX'], ['interoffice', 'Inter-Office'], ['agents', 'Sub-Agents'],
   ];
   const t = state.operationsTab;
   let body = '';
@@ -1183,6 +1313,13 @@ function renderOperations() {
       ${opCard('opPayroll', 'Payroll run', 'Branch salary, allowance and deduction posting.', 'Run payroll')}
       ${opCard('opCreditNote', 'Credit note', 'AR credit note / goodwill adjustment against a job.', 'Post credit note')}
     </div>`;
+  } else if (t === 'ratecards') {
+    body = `<div class="grid ops">
+      ${opCard('opRateCardNew', 'New rate card', 'Buy (COST) or sell (SELL) tariff per carrier / agent, lane, container type and validity window. Matched cards prefill the estimated charges on the Create Job form.', 'New rate card')}
+      <div class="card op-card"><h3>How matching works</h3><p>Active cards valid on the job date, same mode / service / direction and lane (blank port = any), container type exact or blank. The carrier's own card wins over a generic card; a card priced in a currency without an FX rate is skipped with a warning. Manual estimates typed on the booking always win over the card.</p></div>
+    </div><div class="card" style="margin-top:14px"><h3>Rate card register</h3><div class="scroll"><table><thead><tr><th>Card</th><th>Layer</th><th>Mode / service</th><th>Dir</th><th>Partner</th><th>Lane</th><th>Type</th><th>Charge</th><th>Basis</th><th class="num">Rate</th><th class="num">Min</th><th>Valid</th><th>Status</th><th></th></tr></thead><tbody>
+      ${state.rateCards.map((c) => `<tr><td><b>${esc(c.card_no)}</b><div style="font-size:10px;color:var(--muted)">${esc(c.title)}</div></td><td><span class="pill ${esc(c.layer)}">${esc(c.layer)}</span></td><td>${esc(c.mode)} · ${esc(c.service_type)}</td><td>${esc(c.direction)}</td><td>${esc(c.partner_name || 'any')}</td><td>${esc(c.pol || 'any')} → ${esc(c.pod || 'any')}</td><td>${esc(c.container_type || 'any')}</td><td><b>${esc(c.charge_code)}</b></td><td>${esc(c.pricing_basis)}${c.pricing_basis !== 'UNIT' ? ` × ${esc(Number(c.qty))}` : ''}</td><td class="num">${esc(money(c.unit_rate, c.currency))}</td><td class="num">${Number(c.min_charge) ? esc(money(c.min_charge, c.currency)) : '—'}</td><td>${esc(c.valid_from)} → ${esc(c.valid_to || 'open')}</td><td><span class="pill ${esc(c.status)}">${esc(c.status)}</span></td><td class="actions">${c.status === 'CANCELLED' ? '—' : `<button class="btn quiet cancelRateCard" data-id="${c.id}" data-card="${esc(c.card_no)}">Cancel</button>`}</td></tr>`).join('') || '<tr><td colspan="14">No rate cards yet — create one above</td></tr>'}
+      </tbody></table></div></div>`;
   } else if (t === 'adjustments') {
     body = `<div class="grid ops">
       ${opCard('opJV', 'Journal voucher', 'Manual two-line journal with full GL validation and approval routing.', 'Create JV')}
@@ -1212,6 +1349,13 @@ function renderOperations() {
   if (t === 'bookings') {
     bind('opCreateJob', jobModeForm);
     $$('.openBooking').forEach((b) => b.onclick = () => { state.selectedShipment = b.dataset.job; setView('shipments'); });
+  }
+  if (t === 'ratecards') {
+    bind('opRateCardNew', rateCardForm);
+    $$('.cancelRateCard').forEach((b) => b.onclick = async () => {
+      try { const r = await post(`/api/rate-cards/${b.dataset.id}/cancel`, {}); toast(`Rate card ${r.card_no} cancelled`); await refresh(); resultModal(`Rate card ${r.card_no} cancelled`, r); }
+      catch (e) { toast(e.message, 'error'); }
+    });
   }
   if (t === 'logistics') {
     bind('opMilestone', () => formModal('Logistics milestone', [
@@ -2123,7 +2267,7 @@ document.addEventListener('keydown', (e) => {
   // you switch views with number keys (closing the modal first) so the keyboard-first workflow is preserved.
   if (typing) return;
   if (!$('#modal').classList.contains('hidden')) {
-    if (state.me?.must_change_password) return;
+    if (state.mustChangePending || state.me?.must_change_password) return;
     closeModal();
   }
   if (e.key === '/') { e.preventDefault(); $('#cmd').focus(); return; }

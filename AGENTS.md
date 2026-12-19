@@ -18,7 +18,7 @@ cd erp
 npm install
 npm run seed          # seed default DB (data/pgdb_working); idempotent, skips if offices exist
 npm start             # http://localhost:3000 (default DB data/pgdb_working)
-npm test              # 26 acceptance checks (25 API/DB incl. Security + Zero-cost edition + Lease accrual + First-run admin claim + Free-time det-exposure + Owner statement PDF/CSV export + Acquisition cost posting + DEM/DET waiver + Damage repair approval + Multi-container jobs + 1 Playwright E2E)
+npm test              # 27 acceptance checks (26 API/DB incl. Security + Zero-cost edition + Lease accrual + First-run admin claim + Free-time det-exposure + Owner statement PDF/CSV export + Acquisition cost posting + DEM/DET waiver + Damage repair approval + Multi-container jobs + Rate cards & tariff agreements + 1 Playwright E2E)
 npm run smoke:ops     # browser smoke of every Operations / Container Management form (fresh DB)
 ```
 
@@ -86,7 +86,7 @@ erp/
   Dockerfile, docker-compose.yml, Caddyfile, .env.example   Production deploy (Node 22 image, Caddy HTTPS, volume at /app/data)
   render.yaml                 Render free-tier Blueprint (free plan, HTTPS *.onrender.com, ADMIN_INITIAL_PASSWORD / GEMINI_API_KEY sync:false)
   test/
-    run-tests.mjs              26 acceptance checks (25 API/DB incl. Security + Zero-cost edition + Lease accrual + First-run admin claim + Free-time det-exposure + Owner statement PDF/CSV export + Acquisition cost posting + DEM/DET waiver + Damage repair approval + Multi-container jobs + 1 Playwright E2E)
+    run-tests.mjs              27 acceptance checks (26 API/DB incl. Security + Zero-cost edition + Lease accrual + First-run admin claim + Free-time det-exposure + Owner statement PDF/CSV export + Acquisition cost posting + DEM/DET waiver + Damage repair approval + Multi-container jobs + Rate cards & tariff agreements + 1 Playwright E2E)
     ops-forms-smoke.mjs        Full browser smoke incl. containers, owners, DEM/DET, free-time expiry alerts, damage, copilot skills
   preview/                     Screenshots produced by the smoke test (committed)
   README.md, AGENTS.md, PROGRESS.md, ROADMAP.md
@@ -154,6 +154,7 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 - WMS / fleet / payroll / FX / bank / reports / dashboard / anomalies
 - AI: `/api/ai/extract`, `/api/ai/documents`, `/api/ai/draft` (copilot), `/api/ai/confirm`, `/api/ai/parse-command`
 - Auth: `/api/auth/login`, `/api/auth/logout`, `/api/auth/me`, `/api/auth/change-password`, `/api/auth/sessions`, `/api/auth/sessions/:id/revoke`, `/api/auth/users`, `/api/auth/login-log`
+- Rate cards: `GET/POST /api/rate-cards`, `GET /api/rate-cards/:id`, `POST /api/rate-cards/:id/cancel`, `POST /api/rate-cards/preview` (prefill preview for a prospective job payload), `POST /api/shipments/:id/rate-cards` (apply; `replace:true` re-books), `GET /api/shipments/:id/rate-card-preview`
 
 ## 7. Service conventions
 
@@ -194,7 +195,7 @@ All routes live in `src/server.mjs` (`GET(...)` / `POST(...)` helpers). Groups:
 
 ## 9. Testing rules
 
-- `npm test` — 26 checks: DB constraint, immutability, credit gate, accrual/variance, settlements/FX, SOA netting, inter-office elimination, TB/BS/P&L, aging, idempotency, FX rate lookup (direct + 8dp reciprocal), bank recon, AI extraction, **auth/RBAC/lockout/security headers/cookie/user management**, zero-cost AI edition, lease accrual, **first-run admin claim + 428 forced password-change gate + env-password unlock**, owner statement PDF/CSV export, acquisition cost posting + one-way drop-off alerts, and one Playwright E2E. All must pass.
+- `npm test` — 27 checks: DB constraint, immutability, credit gate, accrual/variance, settlements/FX, SOA netting, inter-office elimination, TB/BS/P&L, aging, idempotency, FX rate lookup (direct + 8dp reciprocal), bank recon, AI extraction, **auth/RBAC/lockout/security headers/cookie/user management**, zero-cost AI edition, lease accrual, **first-run admin claim + 428 forced password-change gate + env-password unlock**, owner statement PDF/CSV export, acquisition cost posting + one-way drop-off alerts, multi-container jobs, **rate cards & tariff agreements** (validation, matching by lane/container/validity/partner, per-container / per-kg / W_M pricing, min charge, FX conversion + missing-FX warning, booking prefill with manual precedence, apply/replace/cancel), and one Playwright E2E. All must pass.
 - Because every seeded account starts with `must_change_password=TRUE` and the server returns 428 `PASSWORD_CHANGE_REQUIRED` for all other API calls until the password is changed, API-level tests must first `POST /api/auth/change-password` for each user they sign in with (see the Security check in `run-tests.mjs`). Browser tests close the forced "Set a new password before continuing" modal (`.modal` z-index 220 sits above `.login` z-index 200).
 - `npm run smoke:ops` — starts a fresh server on a random port with a fresh DB `data/pgdb_ops_smoke_<ts>`, signs in with user ID + password (forced password change), then drives every Operations form and the full Container Management flow (depot, container, movement, journey, acquisition cost preview/post + drop-off window filter, task, owner, charges, settlement, stock return, statement, printable owner statement + CSV + register export, partner history, owner containers, reports, DEM/DET quote/charge/preview/apply/slab, damage record/post/summary, copilot skills) and saves screenshots in `preview/` (incl. `container-acquisition.png`, `container-dropoff.png`).
 - Playwright gotchas: server startup on a fresh DB takes ~15–20 s (poll `/api/health` up to 60 s); always wait for content with `waitForFunction` / `waitFor`, not fixed sleeps; wrap browser usage so `browser.close()` runs in `finally`; do not read a fetch `Response` body twice.

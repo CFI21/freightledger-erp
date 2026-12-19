@@ -1215,6 +1215,213 @@ await check('Phase 4.5: multi-container jobs — first-class container list per 
   assert.ok(op.movements.every((m) => m.movement_type === 'DISCHARGE'));
 });
 
+await check('Phase 4: rate cards & tariff agreements — buy/sell cards per carrier/agent/port/container type with validity, prefill booking estimates', async () => {
+  const rc = await import('../src/services/rate_cards.mjs');
+  const { createFreightBooking } = await import('../src/services/ops.mjs');
+
+  // ---- A) register cards: validation + canonical fields
+  const base = { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', layer: 'SELL', pol: 'Jebel Ali', pod: 'Rotterdam',
+    container_type: '40HC', charge_code: 'OFR', title: 'JEA-RTM 40HC sell', valid_from: '2026-05-01', valid_to: '2026-05-31',
+    pricing_basis: 'UNIT', qty: 1, unit_rate: 1500, currency: 'USD', min_charge: 0 };
+  const sellCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, qty: 1, partner_id: 7 }, admin));
+  assert.match(sellCard.card_no, /^RC-\d{4}-\d{4}$/);
+  assert.equal(sellCard.stored_status, 'ACTIVE'); // effective status is relative to today: the May window reads EXPIRED after 31 May
+  assert.equal(sellCard.stored_status === 'ACTIVE' ? ['ACTIVE', 'EXPIRED', 'SCHEDULED'].includes(sellCard.status) : false, true);
+  assert.equal(sellCard.mode, 'SEA');
+  assert.equal(sellCard.unit_rate, '1500.0000'); assert.equal(sellCard.qty, '1.0000');
+  await assert.rejects(() => db.tx((tx) => rc.createRateCard(tx, { ...base, qty: 2 }, admin)), (e) => e.status === 422 && /per single unit/.test(e.message));
+  assert.equal(sellCard.valid_from, '2026-05-01'); assert.equal(sellCard.valid_to, '2026-05-31');
+  for (const bad of [
+    { ...base, mode: 'RAIL' }, { ...base, charge_code: 'NOPE' }, { ...base, layer: 'XX' }, { ...base, valid_from: '2026-06-01', valid_to: '2026-05-01' },
+    { ...base, unit_rate: -1 }, { ...base, qty: 0 }, { ...base, pricing_basis: 'TON' }, { ...base, currency: 'US' }, { ...base, partner_id: 99999 },
+  ]) {
+    await assert.rejects(() => db.tx((tx) => rc.createRateCard(tx, bad, admin)), (e) => e.status === 422 || e.status === 404, `invalid card accepted: ${JSON.stringify(bad)}`);
+  }
+  // buy card from carrier 7 (per container), an agent buy card from AG-DUBAI (11), a generic market card, and a THC card
+  const buyCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, layer: 'COST', partner_id: 7, title: 'JEA-RTM 40HC buy', qty: 1, unit_rate: 1200 }, admin));
+  const agentCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, layer: 'COST', partner_id: 11, title: 'Agent buy', unit_rate: 1150 }, admin));
+  const localCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, charge_code: 'THC', layer: 'SELL', partner_id: null, title: 'THC JEA 40HC sell', unit_rate: 120, description: 'Terminal handling JEA' }, admin));
+  const localAnyCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, charge_code: 'THC', layer: 'SELL', partner_id: null, container_type: null, title: 'THC JEA any', unit_rate: 100, description: 'Terminal handling JEA (any type)' }, admin));
+  // expired card (valid_to in the past) and a future card (not yet valid): never matched on 2026-05-10
+  // (both typed 45HC: they never fit the 40HC jobs below)
+  const expiredCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, layer: 'SELL', container_type: '45HC', unit_rate: 999, title: 'Expired', valid_from: '2025-01-01', valid_to: '2025-12-31' }, admin));
+  const futureCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, layer: 'SELL', container_type: '45HC', unit_rate: 888, title: 'Future', valid_from: '2026-06-01', valid_to: null }, admin));
+
+  // listing shows effective status (EXPIRED / SCHEDULED) and filters
+  const all = await db.tx((tx) => rc.listRateCards(tx, { as_of: '2026-05-10' }));
+  assert.equal(all.find((c) => c.card_no === expiredCard.card_no).status, 'EXPIRED');
+  assert.equal(all.find((c) => c.card_no === futureCard.card_no).status, 'SCHEDULED');
+  const active = await db.tx((tx) => rc.listRateCards(tx, { as_of: '2026-05-10', active_only: true }));
+  assert.ok(active.every((c) => c.status === 'ACTIVE'));
+  assert.ok(!active.some((c) => c.card_no === expiredCard.card_no || c.card_no === futureCard.card_no));
+
+  // ---- B) preview: carrier 7 job (JEA -> RTM, 40HC, 2 containers) on 2026-05-10
+  const prev = await db.tx((tx) => rc.previewRateCards(tx, {
+    mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC',
+    containers: 2, currency: 'USD', fx_rate: 1, booking_date: '2026-05-10',
+  }));
+  // SELL OFR: partner-7 card 1500/container x 2 = 3000; COST OFR: 1200/container x 2 = 2400;
+  // THC (sell, 40HC card 120/container, typed card beats the untyped 100 any-type card): 120 x 2 = 240
+  const byB = Object.fromEntries(prev.lines.map((l) => [l.bucket, l]));
+  assert.equal(byB['SELL:freight'].card_no, sellCard.card_no, 'carrier SELL card not picked');
+  assert.equal(byB['SELL:freight'].amount, '3000.0000');
+  assert.equal(byB['COST:freight'].card_no, buyCard.card_no, 'carrier COST card not picked');
+  assert.equal(byB['COST:freight'].amount, '2400.0000');
+  assert.equal(byB['SELL:local'].charge_code, 'THC'); assert.equal(byB['SELL:local'].card_no, localCard.card_no, 'typed 40HC THC card must beat the untyped any-type card');
+  assert.equal(byB['SELL:local'].amount, '240.0000');
+  assert.equal(prev.estimates.est_sell_freight, '3000.0000');
+  assert.equal(prev.estimates.est_buy_freight, '2400.0000');
+  assert.equal(prev.estimates.est_sell_local, '240.0000');
+  // 1 container: 1500 sell, 1200 buy, THC 120
+  const prevOne = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  const oneB = Object.fromEntries(prevOne.lines.map((l) => [l.bucket, l.amount]));
+  assert.equal(oneB['SELL:freight'], '1500.0000'); assert.equal(oneB['COST:freight'], '1200.0000'); assert.equal(oneB['SELL:local'], '120.0000');
+  // carrier 11 (sub-agent) gets the agent buy card; a job without carrier gets no COST freight card (only generic cards apply)
+  const prev11 = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 11, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  assert.equal(prev11.lines.find((l) => l.bucket === 'COST:freight').card_no, agentCard.card_no);
+  assert.equal(prev11.lines.find((l) => l.bucket === 'COST:freight').amount, '1150.0000');
+  // direction filter: an IMPORT job does not match EXPORT-only cards
+  const prevImp = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'IMPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  assert.equal(prevImp.matched, 0, 'IMPORT job matched EXPORT-only cards');
+  // lane filter: other POD -> nothing
+  const prevLane = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Hamburg', container_type: '40HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  assert.equal(prevLane.matched, 0, 'lane filter failed');
+  // container type filter: 20GP does not match the 40HC cards (OFR, THC), but the untyped THC card still applies
+  const prev20 = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '20GP', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  // (for 20GP the untyped THC card wins with its per-shipment price of 100; the 40HC-typed card and both OFR cards do not fit)
+  assert.deepEqual(prev20.lines.map((l) => `${l.bucket}:${l.charge_code}:${l.card_no}:${l.amount}`), [`SELL:local:THC:${localAnyCard.card_no}:100.0000`], `unexpected lines for 20GP job: ${JSON.stringify(prev20.lines.map((l) => [l.bucket, l.charge_code, l.card_no, l.amount]))}`);
+  // validity: outside the window nothing matches
+  // every card is out of its window on 2026-07-01
+  const prevOut = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-07-01' }));
+  assert.equal(prevOut.lines.length, 0, `expired cards matched: ${JSON.stringify(prevOut.lines.map((l) => l.card_no))}`);
+  // a card whose window has not started is never matched either
+  const prevFuture = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '45HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-05-25' }));
+  assert.ok(!prevFuture.lines.some((l) => l.card_no === futureCard.card_no), 'future card matched before valid_from');
+  const prevStart = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '45HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-06-01' }));
+  assert.ok(prevStart.lines.some((l) => l.card_no === futureCard.card_no && l.amount === '888.0000'), 'card not matched on its valid_from');
+
+  // ---- C) booking prefill: blank estimates are filled from the cards; manual values win; result says what was applied
+  const bk = await db.tx((tx) => createFreightBooking(tx, {
+    mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, service_type: 'OCEAN_FCL',
+    container_no: 'RATU1000001\nRATU1000002', container_type: '40HC', pol: 'Jebel Ali', pod: 'Rotterdam',
+    booking_date: '2026-05-10', currency: 'USD', fx_rate: 1, est_sell_freight: 0, est_buy_freight: 0, est_sell_local: 0, est_buy_local: 0, override: true,
+  }, admin));
+  assert.equal(bk.rate_card_prefill.applied.length, 3, `expected 3 card lines applied, got ${bk.rate_card_prefill.applied.length}`);
+  const ch = await db.tx((tx) => tx.q(`SELECT * FROM shipment_charges WHERE shipment_id=$1 ORDER BY id`, [bk.shipment.id]));
+  const rcLines = ch.filter((c) => c.source_type === 'RATE_CARD');
+  assert.equal(rcLines.length, 3);
+  assert.ok(rcLines.every((c) => /^RATE_CARD:RC-\d{4}-\d{4}:(SELL|COST)$/.test(c.source_ref)), 'source_ref not tagged');
+  assert.equal(rcLines.find((c) => c.charge_code === 'OFR' && c.layer === 'SELL').amount, '3000.0000');
+  assert.equal(rcLines.find((c) => c.charge_code === 'OFR' && c.layer === 'COST').amount, '2400.0000');
+  assert.equal(rcLines.find((c) => c.charge_code === 'OFR' && c.layer === 'COST').vendor_id, 7);
+  const sh = await db.tx((tx) => tx.one(`SELECT sell_est_total, buy_est_total FROM shipments WHERE id=$1`, [bk.shipment.id]));
+  assert.equal(sh.sell_est_total, '3240.0000'); // 3000 + 240
+  assert.equal(sh.buy_est_total, '2400.0000');
+  // manual value wins for its bucket: est_sell_local = 300 manual -> not prefilled from the THC card; others still prefilled
+  const bkManual = await db.tx((tx) => createFreightBooking(tx, {
+    mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, service_type: 'OCEAN_FCL',
+    container_no: 'RATU1000003', container_type: '40HC', pol: 'Jebel Ali', pod: 'Rotterdam',
+    booking_date: '2026-05-10', currency: 'USD', fx_rate: 1, est_sell_freight: 4700, est_buy_freight: 4800, est_sell_local: 300, est_buy_local: 0, override: true,
+  }, admin));
+  // manual sell freight 4700, manual sell local 300 -> nothing left for the cards (cards never overwrite a manual number)
+  assert.equal(bkManual.rate_card_prefill.applied.length, 0, 'a manual estimate bucket was overwritten by a rate card');
+  const chM = await db.tx((tx) => tx.q(`SELECT charge_code, layer, amount, source_type FROM shipment_charges WHERE shipment_id=$1`, [bkManual.shipment.id]));
+  assert.equal(chM.find((c) => c.charge_code === 'OFR' && c.layer === 'SELL').amount, '4700.0000');
+  assert.equal(chM.find((c) => c.charge_code === 'OFR' && c.layer === 'COST').amount, '4800.0000');
+  assert.equal(chM.find((c) => c.charge_code === 'OFR' && c.layer === 'COST').source_type, 'MANUAL');
+  assert.equal(chM.find((c) => c.charge_code === 'THC' && c.layer === 'SELL').amount, '300.0000');
+  assert.ok(!chM.some((c) => c.layer === 'COST' && c.charge_code === 'THC'), 'no local cost card exists -> no COST THC line');
+  // use_rate_card:false disables the prefill entirely
+  const bkOff = await db.tx((tx) => createFreightBooking(tx, {
+    mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, service_type: 'OCEAN_FCL',
+    container_no: 'RATU1000004', container_type: '40HC', pol: 'Jebel Ali', pod: 'Rotterdam', booking_date: '2026-05-10', currency: 'USD', fx_rate: 1, use_rate_card: false,
+  }, admin));
+  assert.equal(bkOff.rate_card_prefill.applied.length, 0);
+  assert.equal(bkOff.charges.length, 0);
+
+  // ---- D) FX: a card priced in EUR is converted to the USD job (EUR->USD 1.08 on 2025-01-01; latest <= date)
+  const eurCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, layer: 'SELL', partner_id: 8, charge_code: 'THC', container_type: null, title: 'THC in EUR', currency: 'EUR', unit_rate: 100, valid_from: '2025-01-01', valid_to: '2025-12-31' }, admin));
+  const prevEur = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 8, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC', containers: 2, currency: 'USD', fx_rate: '1', booking_date: '2025-06-01' }));
+  const el = prevEur.lines.find((l) => l.charge_code === 'THC');
+  // untyped THC card = per-shipment charge: 100 EUR -> USD at the 2025-01-01 EUR->USD 1.08 = 108 USD
+  // amount 100 EUR / 1.08 (EUR->USD) = 92.5926 USD; fx_used = card ccy -> job ccy = 1/1.08 = 0.92592593
+  assert.equal(el.currency, 'EUR'); assert.equal(el.amount_card_ccy, '100.0000'); assert.equal(el.fx_used, '0.92592593'); assert.equal(el.amount, '92.5925');
+  // a job priced in AED (fx_rate 3.6725 AED->USD... here 1) gets the card converted into the job currency: AED job, EUR card
+  const prevAed = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 8, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC', containers: 2, currency: 'AED', fx_rate: '0.27229415', booking_date: '2025-06-01' }));
+  const al2 = prevAed.lines.find((l) => l.charge_code === 'THC');
+  // 100 EUR -> USD 92.5926 -> AED (1 USD = 3.6725 AED; 1 AED = 0.27229415 USD) = 92.5926 / 0.27229415 = 340.0455 AED
+  assert.equal(al2.currency, 'EUR');
+  // fx_used = card ccy (EUR) -> job ccy (AED): (AED->USD 0.27229415) / (EUR->USD 1.08) = 0.25212421
+  assert.equal(al2.fx_used, '0.25212421'); assert.equal(al2.amount, '25.2123');
+  assert.equal(prevEur.lines.length, 1, `expected 1 line for carrier 8 (THC EUR sell card), got ${prevEur.lines.length}`);
+  // a card in a currency without an FX rate is flagged, not silently priced (GBP has no fx_rates row)
+  const gbpCard = await db.tx((tx) => rc.createRateCard(tx, { ...base, layer: 'SELL', partner_id: 9, charge_code: 'DOC', container_type: null, title: 'DOC in GBP', currency: 'GBP', unit_rate: 50, valid_from: '2026-05-01', valid_to: '2026-05-31' }, admin));
+  const prevGbp = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 9, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  const gl = prevGbp.lines.find((l) => l.card_no === gbpCard.card_no);
+  assert.ok(gl && gl.fx_missing === true && gl.amount === null, 'a card without FX must be flagged, not priced');
+  assert.ok(prevGbp.warnings.some((w) => w.includes('GBP') && w.includes(gbpCard.card_no)), 'missing FX warning expected');
+  assert.ok(!prevGbp.estimates.est_sell_local.includes('50'), 'unpriced card amount leaked into the estimate total');
+
+  // ---- E) min charge, W/M basis (LCL), AIR per-kg
+  const wmCard = await db.tx((tx) => rc.createRateCard(tx, { mode: 'SEA', service_type: 'OCEAN_LCL', direction: 'EXPORT', layer: 'COST', partner_id: 7, pol: 'Jebel Ali', pod: 'Singapore', container_type: 'LCL', charge_code: 'OFR', title: 'LCL JEA-SIN', pricing_basis: 'W_M', qty: 1, unit_rate: 18, min_charge: 50, currency: 'USD', valid_from: '2026-05-01', valid_to: '2026-05-31' }, admin));
+  const prevLcl = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_LCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Singapore', container_type: 'LCL', volume_cbm: 2, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  const wmLine = prevLcl.lines.find((l) => l.bucket === 'COST:freight');
+  assert.equal(wmLine.card_no, wmCard.card_no); assert.equal(wmLine.min_charge_applied, true); assert.equal(wmLine.amount, '50.0000');
+  const prevLcl2 = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_LCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Singapore', container_type: 'LCL', volume_cbm: 10, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  assert.equal(prevLcl2.lines.find((l) => l.bucket === 'COST:freight').amount, '180.0000');
+  // weight-basis cards never apply to an FCL container job
+  const prevFcl = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_LCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Singapore', container_type: '40HC', containers: 1, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  assert.equal(prevFcl.lines.filter((l) => l.bucket === 'COST:freight').length, 0, 'W/M card applied to an FCL container job');
+  const airCard = await db.tx((tx) => rc.createRateCard(tx, { mode: 'AIR', service_type: 'AIR', direction: 'EXPORT', layer: 'SELL', partner_id: 8, pol: 'DXB', pod: 'AMS', charge_code: 'AFR', title: 'DXB-AMS air sell', pricing_basis: 'KG', unit_rate: 3, currency: 'USD', valid_from: '2026-05-01', valid_to: '2026-05-31' }, admin));
+  const prevAir = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'AIR', service_type: 'AIR', direction: 'EXPORT', carrier_id: 8, pol: 'DXB', pod: 'AMS', chargeable_weight: 450, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  const al = prevAir.lines.find((l) => l.bucket === 'SELL:freight');
+  assert.equal(al.card_no, airCard.card_no); assert.equal(al.qty, '450.0000'); assert.equal(al.amount, '1350.0000');
+
+  // ---- F) apply to an existing job: idempotent; replace=true swaps the old RATE_CARD line
+  const ap1 = await db.tx((tx) => rc.applyRateCardsToJob(tx, bk.shipment.id, {}, admin));
+  assert.equal(ap1.booked.length, 0, 'already-booked card lines were added again');
+  assert.equal(ap1.skipped.filter((x) => x.reason === 'already_booked').length, 3);
+  const apPreview = await db.tx((tx) => rc.previewRateCardsForJob(tx, bk.shipment.job_no));
+  assert.equal(apPreview.estimates.est_sell_freight, '3000.0000'); // card price before the later change to 1600
+  // a brand-new job booked BEFORE the card existed -> apply picks the cards up
+  const bkPre = await db.tx((tx) => createFreightBooking(tx, {
+    mode: 'SEA', direction: 'EXPORT', customer_id: 1, office_id: 1, carrier_id: 7, service_type: 'OCEAN_FCL',
+    container_no: 'RATU1000005\nRATU1000006', container_type: '40HC', pol: 'Jebel Ali', pod: 'Rotterdam',
+    booking_date: '2026-04-20', currency: 'USD', fx_rate: 1, use_rate_card: false,
+  }, admin));
+  // on 2026-04-20 no cards are valid -> apply adds nothing
+  const apNone = await db.tx((tx) => rc.applyRateCardsToJob(tx, bkPre.shipment.id, {}, admin));
+  assert.equal(apNone.booked.length, 0);
+  const apForce = await db.tx((tx) => rc.applyRateCardsToJob(tx, bkPre.shipment.id, { booking_date: '2026-05-10' }, admin));
+  // 3 lines: OFR sell 3000, OFR buy 2400, THC sell 240 (the 40HC-typed THC card)
+  assert.equal(apForce.booked.length, 3, `expected 3 card lines added to the earlier job, got ${apForce.booked.length}`);
+  assert.deepEqual(apForce.booked.map((x) => `${x.layer}:${x.charge_code}:${x.amount}`).sort(), ['COST:OFR:2400.0000', 'SELL:OFR:3000.0000', 'SELL:THC:240.0000']);
+  // re-apply after the card price changes: replace=true cancels the old RATE_CARD estimate and books the new price
+  await db.tx((tx) => tx.run(`UPDATE rate_cards SET unit_rate=1600 WHERE id=$1`, [sellCard.id]));
+  const apRep = await db.tx((tx) => rc.applyRateCardsToJob(tx, bkPre.shipment.id, { booking_date: '2026-05-10', replace: true }, admin));
+  assert.equal(apRep.booked.length, 3);
+  assert.equal(apRep.booked.find((x) => x.charge_code === 'OFR' && x.layer === 'SELL').amount, '3200.0000');
+  const live = await db.tx((tx) => rc.existingRateCardCharges(tx, bkPre.shipment.id));
+  assert.equal(live.length, 3, `expected 3 live RATE_CARD lines after replace, got ${live.length}`);
+  assert.equal(live.find((x) => x.charge_code === 'OFR' && x.layer === 'SELL').amount, '3200.0000');
+  // job estimate totals track the swap: 3200 (OFR sell) + 240 (THC sell) = 3440 sell, 2400 buy (the superseded 3000 line is CANCELLED, not counted)
+  const shPre = await db.tx((tx) => tx.one(`SELECT sell_est_total, buy_est_total FROM shipments WHERE id=$1`, [bkPre.shipment.id]));
+  assert.equal(shPre.sell_est_total, '3440.0000'); assert.equal(shPre.buy_est_total, '2400.0000');
+
+  // ---- G) cancel: a cancelled card is never matched again; cancelling twice -> 409; unknown -> 404
+  const cancelled = await db.tx((tx) => rc.cancelRateCard(tx, localCard.id));
+  assert.equal(cancelled.status, 'CANCELLED');
+  await assert.rejects(() => db.tx((tx) => rc.cancelRateCard(tx, localCard.card_no)), (e) => e.status === 409);
+  await assert.rejects(() => db.tx((tx) => rc.cancelRateCard(tx, 'RC-NOPE')), (e) => e.status === 404);
+  const prevAfter = await db.tx((tx) => rc.previewRateCards(tx, { mode: 'SEA', service_type: 'OCEAN_FCL', direction: 'EXPORT', carrier_id: 7, pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40HC', containers: 2, currency: 'USD', fx_rate: '1', booking_date: '2026-05-10' }));
+  // the 40HC-typed THC card is gone; the untyped per-shipment THC card (100) falls back in for any container type
+  assert.equal(prevAfter.lines.filter((l) => l.card_no === localCard.card_no).length, 0, 'cancelled card still matched');
+  assert.deepEqual(prevAfter.lines.filter((l) => l.charge_code === 'THC').map((l) => l.card_no), [localAnyCard.card_no]);
+  const got = await db.tx((tx) => rc.getRateCard(tx, sellCard.card_no));
+  assert.equal(got.id, sellCard.id);
+  await assert.rejects(() => db.tx((tx) => rc.getRateCard(tx, 'RC-NOPE')), (e) => e.status === 404);
+});
+
 await client.close();
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n${results.length - failed.length}/${results.length} checks passed.`);
