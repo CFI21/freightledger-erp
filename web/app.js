@@ -13,7 +13,7 @@ const state = {
   view: 'dashboard', authenticated: false, me: null, office: '', currency: '', from: '', to: '',
   meta: null, dashboard: null, shipments: [], shipmentIndex: 0, selectedShipment: null,
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
-  authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], rateCards: [], consolidations: [], operationsTab: 'bookings',
+  authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], outboundDocs: [], rateCards: [], consolidations: [], operationsTab: 'bookings',
   cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrAcqRegister: null, cntrDropOff: null, cntrDropOffParams: {}, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, cntrDetWaivers: { pending: [], audit: [] }, cntrDamageApprovals: { pending: [], threshold_usd: '1000' }, containerTab: 'containers',
 };
 
@@ -50,25 +50,39 @@ function toast(msg, kind = '') {
   toastTimer = setTimeout(() => el.classList.add('hidden'), 5200);
 }
 function modal(title, content, actions = []) {
+  modal.seq = (modal.seq || 0) + 1; // every new dialog owns the modal from here on
   $('#modal-card').classList.remove('modal-wide');
   $('#modal-card').innerHTML = `<h2>${esc(title)}</h2><div>${content}</div><div class="actions" style="margin-top:16px;justify-content:flex-end">${actions.map((a, i) => `<button class="btn ${a.class || ''}" data-act="${i}">${esc(a.label)}</button>`).join('')}</div>`;
   $('#modal').classList.remove('hidden');
   $$('#modal-card [data-act]').forEach((b) => b.onclick = () => actions[Number(b.dataset.act)].run?.());
 }
-const closeModal = () => $('#modal').classList.add('hidden');
+/** Open a dialog only if it is still the newest dialog since `seq` was taken (a list refresh that finishes late
+ * must not replace a dialog the user opened in the meantime). */
+function modalIf(seq, title, content, actions = []) {
+  if (seq !== undefined && seq !== modal.seq) return false;
+  modal(title, content, actions);
+  return true;
+}
+function closeModal() {
+  modal.seq = (modal.seq || 0) + 1; // a closed dialog never re-opens itself
+  $('#modal').classList.add('hidden');
+}
 function resultModal(title, result) {
   modal(title, `<pre>${esc(JSON.stringify(result, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]);
 }
 /** Resolves once the #modal overlay is hidden (i.e. the operator dismissed the modal currently on screen). */
 function whenModalDismissed(timeoutMs = 60000) {
   const root = $('#modal');
+  const seq = modal.seq;
   return new Promise((resolve) => {
-    if (root.classList.contains('hidden')) return resolve();
-    const finish = () => { clearInterval(timer); obs.disconnect(); resolve(); };
-    const obs = new MutationObserver(() => { if (root.classList.contains('hidden')) finish(); });
+    if (root.classList.contains('hidden') || modal.seq !== seq) return resolve(); // already dismissed / replaced
+    let t; // (the state can move on between taking `seq` and the first look above, which is why the check is first)
+    const finish = () => { clearInterval(timer); clearTimeout(t); obs.disconnect(); resolve(); };
+    const done = () => root.classList.contains('hidden') || modal.seq !== seq; // dismissed, or replaced by a newer dialog
+    const obs = new MutationObserver(() => { if (done()) finish(); });
     obs.observe(root, { attributes: true, attributeFilter: ['class'] });
-    const timer = setInterval(() => { if (root.classList.contains('hidden')) finish(); }, 100);
-    setTimeout(finish, timeoutMs);
+    const timer = setInterval(() => { if (done()) finish(); }, 100);
+    t = setTimeout(finish, timeoutMs);
   });
 }
 /** Fetch a file download (CSV) and save it through the browser; shows a toast when the server refuses. */
@@ -90,6 +104,25 @@ async function downloadFile(url) {
     toast(`Downloaded ${name}`, '');
     return { filename: name, size: blob.size };
   } catch (e) { toast(e.message, 'error'); return null; }
+}
+/** Open a same-origin PDF in a new tab: the tab gets a tiny viewer shell (blocked from navigating straight to a file
+ * URL, and the PDF itself is served with nosniff) and embeds the file in an iframe; the tab has no opener. */
+function openPdfTab(url, title = 'Outbound document') {
+  const t = String(title);
+  // about:blank tab opened synchronously so the popup blocker lets it through; the PDF is embedded by the blank tab
+  const o = window.open('', '_blank');
+  if (o) {
+    o.opener = null; // do not hand the opener window to the document
+    o.document.write(`<!doctype html><meta charset="utf-8"><title>${esc(t)}</title><iframe src="${esc(url)}" style="position:fixed;inset:0;width:100%;height:100%;border:0" title="${esc(t)}"></iframe>`);
+    o.document.close();
+    return;
+  }
+  // popup blocked: show the PDF in a dialog with Open in new tab / Download instead
+  modal(t, `<iframe src="${esc(url)}" style="width:100%;height:70vh;border:1px solid var(--line);border-radius:8px" title="${esc(t)}"></iframe>`, [
+    { label: 'Open in new tab', run: () => { window.open(url, '_blank', 'noopener'); } },
+    { label: 'Download', run: () => { downloadFile(url.replace(/disposition=inline/, 'disposition=attachment')); } },
+    { label: 'Close', class: 'quiet', run: closeModal },
+  ]);
 }
 /** Owner statement: live printable view (print / Save as PDF from the browser), CSV and raw JSON. */
 async function ownerStatementModal(ownerId) {
@@ -186,26 +219,30 @@ function collectFormFields(fields) {
   return body;
 }
 /** Generic transactional form: fields -> JSON payload -> API call, with result shown in a modal. */
-function formModal(title, fields, onSubmit, submitLabel = 'Submit') {
+function formModal(title, fields, onSubmit, submitLabel = 'Submit', onResult = null) {
   modal(title, formFieldsHtml(fields), [
     { label: 'Cancel', class: 'quiet', run: closeModal },
     { label: submitLabel, run: async () => {
       const body = collectFormFields(fields);
       if (!body) return;
+      const dialog = modal.seq; // the dialog token this submit belongs to
       try {
         const r = await onSubmit(body);
         // An onSubmit that already opened its own view (e.g. the printable owner statement) returns undefined: keep that view open.
         if (r === undefined) { if (onSubmit.length < 2) await refresh(); return; }
-        closeModal(); await refresh(); resultModal(`${title} — result`, r);
-        formModal.onResult?.(await whenModalDismissed(), r);
+        if (modal.seq !== dialog) return; // the dialog was closed or replaced while the request was in flight
+        // Lists first (render skipped), then swap the form for its result: when the operator closes the result the
+        // screen is already up to date, and no late refresh can replace the result or a dialog opened meanwhile.
+        await refresh().catch(() => {});
+        if (modal.seq !== dialog) return;
+        withDialog(() => modal(`${title} — result`, `<pre>${esc(JSON.stringify(r, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]));
+        // Per-form follow-up after the "result" modal is dismissed (e.g. re-open the consolidation detail view).
+        if (onResult) onResult(await whenModalDismissed(), r);
       }
       catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
 }
-// Optional hook invoked after the "result" modal has been shown; the callback receives a Promise that resolves
-// once that modal has been dismissed (its Close button or backdrop), so callers can re-open their own view then.
-formModal.onResult = null;
 
 function projQuery() {
   const p = new URLSearchParams();
@@ -312,7 +349,9 @@ async function afterLogin() {
   $('#login-card').classList.add('hidden');
   document.body.classList.remove('pre-auth');
   state.authenticated = true;
-  await refresh();
+  try {
+    await refresh();
+  } catch (e) { toast(e.message, 'error'); }
   $('#health').innerHTML = '<span class="dot ok"></span> Connected to PostgreSQL';
 }
 
@@ -395,7 +434,7 @@ function dropOffQuery() {
   return s ? `?${s}` : '';
 }
 async function refresh() {
-  const jobs = [
+  let jobs = [ // (re-assigned below: Promise.all result)
     get('/api/dashboard' + filterQuery()).then((d) => state.dashboard = d),
     get('/api/shipments' + filterQuery()).then((d) => state.shipments = d.shipments),
     get('/api/anomalies').then((d) => state.anomalies = d.anomalies),
@@ -406,6 +445,7 @@ async function refresh() {
     get('/api/bookings?limit=50').then((d) => state.bookings = d.bookings).catch(() => { state.bookings = []; }),
     get('/api/logistics/container-operations?limit=50').then((d) => state.containerOps = d.operations).catch(() => { state.containerOps = []; }),
     get('/api/logistics/trade-documents?limit=50').then((d) => state.tradeDocs = d.documents).catch(() => { state.tradeDocs = []; }),
+    get('/api/outbound-documents?limit=100').then((d) => state.outboundDocs = d.documents || []).catch(() => { state.outboundDocs = []; }),
     get('/api/rate-cards?limit=200').then((d) => state.rateCards = d.rate_cards).catch(() => { state.rateCards = []; }),
     get('/api/consolidations?limit=200').then((d) => state.consolidations = d.consolidations || []).catch(() => { state.consolidations = []; }),
     get('/api/containers?limit=100').then((d) => state.cntrContainers = d.containers).catch(() => { state.cntrContainers = []; }),
@@ -435,8 +475,22 @@ async function refresh() {
   if (state.view === 'governance') jobs.push(get('/api/auth/users').then((d) => state.authUsers = d.users).catch(() => { state.authUsers = []; }));
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
-  await Promise.all(jobs);
+  jobs = await Promise.all(jobs); // wait for every list first: no render() while some list is still loading (and calls the old render)
+  refresh.seq = (refresh.seq || 0) + 1;
+  if (render.suppress) return; // an action handler is about to show its own dialog after this refresh; let it render
   render();
+}
+/** Show an action's result dialog and refresh the lists behind it. The dialog is opened at once (the operator sees the
+ * outcome immediately) and the lists are refreshed afterwards while dialog ownership is held, so the refresh's render
+ * (and any other refresh finishing late) cannot pull the dialog — or a dialog opened meanwhile — off the screen. */
+function withDialog(open) {
+  open();
+  const prev = render.suppress;
+  render.suppress = true;
+  return refresh().catch(() => {}).finally(() => {
+    render.suppress = prev;
+    render();
+  });
 }
 function setView(view) {
   if (state.view === view) return; // re-clicking the active tab must not re-issue requests (text inputs would lose focus)
@@ -560,8 +614,12 @@ function renderShipments() {
       <div class="card ship-list"><h2>Jobs <span class="delta">J/K to move</span></h2><div class="scroll">${list}</div></div>
       <div id="shipment-detail" class="card"><div class="spinner"></div> Loading ${esc(selected.job_no)}…</div>
     </div>`;
-  $$('.ship-row').forEach((r) => r.onclick = () => { state.shipmentIndex = Number(r.dataset.i); renderShipments(); loadShipment(r.dataset.job); });
-  $('#openShipment').onclick = () => loadShipment(selected.job_no);
+  $$('.ship-row').forEach((r) => r.onclick = () => {
+    state.shipmentIndex = Number(r.dataset.i);
+    state.selectedShipment = r.dataset.job; // keep the picked job selected across the background refresh that follows a load
+    renderShipments(); loadShipment(r.dataset.job);
+  });
+  $('#openShipment').onclick = () => { state.selectedShipment = selected.job_no; loadShipment(selected.id); };
   $('#newShipment').onclick = newShipmentDialog;
   $('#newBooking').onclick = () => { state.operationsTab = 'bookings'; setView('operations'); };
   loadShipment(selected.job_no);
@@ -569,8 +627,10 @@ function renderShipments() {
 async function loadShipment(idOrJob) {
   const el = $('#shipment-detail');
   if (!el) return;
+  const token = (loadShipment.token = (loadShipment.token || 0) + 1);
   try {
     const d = await get(`/api/shipments/${encodeURIComponent(idOrJob)}`);
+    if (token !== loadShipment.token || !el.isConnected) return; // a newer selection (or a re-render) superseded this load
     const jobContainers = d.containers || [];
     state.selectedShipment = d.shipment.job_no;
     const c = d.costing;
@@ -609,7 +669,7 @@ async function loadShipment(idOrJob) {
     const showContainers = () => {
       // Prefer the server-rendered list text (order + "NUMBER TYPE | SEAL | NOTE" + auto-note suppressed); fall back to a local rendering.
       const rows = [...(jobContainers || [])].sort((x, y) => Number(x.id) - Number(y.id)); // same order as the server-rendered list (id ASC)
-      const listText = d.container_list?.text ?? rows.map((c) => `${c.container_no} ${c.container_type || ''}`.trim() + (c.seal_no ? ` | ${c.seal_no}` : '')).join('\n');
+      const listText = d.container_list?.text || rows.map((c) => `${c.container_no} ${c.container_type || ''}`.trim() + (c.seal_no ? ` | ${c.seal_no}` : '')).join('\n');
       $('#tab-body').innerHTML = `<div class="scroll"><table><thead><tr><th>Container</th><th>Type</th><th>Status</th><th>Owner</th><th>Agent</th><th>Depot</th><th>Free until</th><th>Last location</th><th class="actions">Actions</th></tr></thead><tbody>
         ${rows.map((c) => `<tr><td><b>${esc(c.container_no)}</b>${c.seal_no ? ` <span class="delta">seal ${esc(c.seal_no)}</span>` : ''}</td><td>${esc(c.container_type)}</td><td><span class="pill ${esc(String(c.status).toLowerCase())}">${esc(String(c.status).replace(/_/g, ' '))}</span></td><td>${esc(c.owner_code || '—')}</td><td>${esc(c.agent_code || '—')}</td><td>${esc(c.depot_code || '—')}</td><td>${esc(c.free_until ? String(c.free_until).slice(0, 10) : '—')}</td><td>${esc(c.last_location || '—')}</td><td class="actions"><button class="btn quiet jobCntrDetach" data-no="${esc(c.container_no)}" title="Detach from this job (container stays in the master)">Detach</button></td></tr>`).join('') || '<tr><td colspan="9">No containers on this job yet — list container numbers below (one per line) and press Save list; each one is registered in the container master, owner register and movements automatically.</td></tr>'}
       </tbody></table></div>
@@ -1147,7 +1207,7 @@ function jobModeForm() {
       try {
         const r = await post('/api/bookings/freight', { ...body, mode, direction });
         state.jobModeDraft = null;
-        closeModal(); resultModal(`Create ${mode} job — result`, r); await refresh();
+        closeModal(); withDialog(() => resultModal(`Create ${mode} job — result`, r));
       } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
@@ -1205,7 +1265,7 @@ function rateCardForm() {
       body.office_id = body.office_id === '' || body.office_id == null ? null : Number(body.office_id);
       try {
         const r = await post('/api/rate-cards', { ...body, mode });
-        closeModal(); await refresh(); resultModal(`Rate card ${r.card_no}`, r);
+        closeModal(); withDialog(() => resultModal(`Rate card ${r.card_no}`, r));
       } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
@@ -1273,20 +1333,9 @@ async function consolNewForm() {
     b.office_id = b.office_id === '' || b.office_id == null ? null : Number(b.office_id);
     for (const k of ['etd', 'eta']) if (!b[k]) delete b[k];
     const r = await post('/api/consolidations', b);
-    await refresh();
-    // the generic "result" modal follows; when the operator closes it (only then, never on refresh) land on the new consolidation
-    let visits = 0;
-    const root = $('#modal');
-    const obs = new MutationObserver(() => {
-      if (root.classList.contains('hidden')) {
-        visits += 1;
-        if (visits >= 2) { obs.disconnect(); consolDetailModal(r.id); }
-      }
-    });
-    obs.observe(root, { attributes: true, attributeFilter: ['class'] });
-    setTimeout(() => obs.disconnect(), 60000);
+    // the generic "result" modal follows; when the operator closes it (only then) land on the new consolidation
     return r;
-  }, 'Create consolidation');
+  }, 'Create consolidation', async (dismissed, r) => { await dismissed; consolDetailModal(r.id); });
 }
 
 let consolViewToken = 0; // monotonic: only the newest detail/reload render may paint (older in-flight fetches are dropped)
@@ -1339,6 +1388,7 @@ async function consolDetailModal(id) {
         const d = await get('/api/consolidations/house-candidates?limit=200');
         const opts = (d.candidates || []).map((x) => [x.id, `${x.job_no} · ${x.customer_name || ''} · ${Number(x.volume_cbm || 0).toFixed(2)} CBM / ${Number(x.gross_weight || 0).toFixed(0)} kg`]);
         if (!opts.length) { toast('No OCEAN_LCL jobs available — create an SEA LCL job first', 'error'); return; }
+        const onResult = async (dismissed, r) => { await dismissed; consolDetailModal(consolDetailCtx.id); };
         formModal('Add house job to ' + c.consol_no, [
           { id: 'shipment_id', label: 'OCEAN_LCL job', type: 'select', options: opts },
           { id: 'hbl_no', label: 'House BL (blank = job default)' },
@@ -1347,8 +1397,7 @@ async function consolDetailModal(id) {
           { id: 'packages', label: 'Packages (blank = job default)', type: 'number' },
           { id: 'cargo_desc', label: 'Cargo description' },
           { id: 'notes', label: 'Notes' },
-        ], async (b) => { const ctx = consolDetailCtx; const r = await post(`/api/consolidations/${ctx.id}/houses`, b); refresh().catch(() => {}); return r; }, 'Add house');
-        formModal.onResult = () => { const ctx = consolDetailCtx; consolDetailModal(ctx.id); };
+        ], async (b) => { const ctx = consolDetailCtx; const r = await post(`/api/consolidations/${ctx.id}/houses`, b); refresh().catch(() => {}); return r; }, 'Add house', onResult);
       } catch (e) { fail(e); }
     });
     $$('.cEditHouse').forEach((b) => b.onclick = () => {
@@ -1360,8 +1409,7 @@ async function consolDetailModal(id) {
         { id: 'hbl_no', label: 'House BL', value: h.hbl_no || '' },
         { id: 'cargo_desc', label: 'Cargo description', value: h.cargo_desc || '' },
         { id: 'notes', label: 'Notes', value: h.notes || '' },
-      ], async (body) => { const r = await post(`/api/consolidations/${id}/houses/${h.shipment_id}`, body); refresh().catch(() => {}); return r; }, 'Save house');
-      formModal.onResult = () => consolDetailModal(id);
+      ], async (body) => { const r = await post(`/api/consolidations/${id}/houses/${h.shipment_id}`, body); refresh().catch(() => {}); return r; }, 'Save house', async (dismissed) => { await dismissed; consolDetailModal(id); });
     });
     $$('.cRemoveHouse').forEach((b) => b.onclick = async () => {
       try { const r = await del(`/api/consolidations/${id}/houses/${b.dataset.sid}`); toast(`Removed ${r.removed} from ${r.consol_no}`); consolReload(id); } catch (e) { fail(e); }
@@ -1392,8 +1440,7 @@ async function consolDetailModal(id) {
         const r = await post(`/api/consolidations/${id}/allocate`, b);
         if (!r.dry_run) refresh().catch(() => {});
         return r;
-      }, 'Allocate');
-      formModal.onResult = () => consolDetailModal(id);
+      }, 'Allocate', async (dismissed) => { await dismissed; consolDetailModal(id); });
     });
     on('#cPost', async () => {
       try {
@@ -1497,12 +1544,61 @@ function tradeDocForm() {
       if (!body) return;
       try {
         const r = await post('/api/logistics/trade-documents', { ...body, doc_type: type });
-        closeModal(); resultModal(`Issue ${TRADE_DOCS.find(([v]) => v === type)?.[1] || type} — result`, r); await refresh();
+        closeModal(); withDialog(() => resultModal(`Issue ${TRADE_DOCS.find(([v]) => v === type)?.[1] || type} — result`, r));
       } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
   $('#tradeDocType').onchange = (e) => renderFields(e.target.value);
   renderFields('CUSTOMS_DECLARATION');
+}
+
+// ---------------------------------------------------------------- OUTBOUND DOCUMENTS (PDF)
+const OUTBOUND_DOCS = [
+  ['HOUSE_BL', 'House Bill of Lading'], ['ARRIVAL_NOTICE', 'Arrival Notice'], ['DELIVERY_ORDER', 'Delivery Order'],
+  ['DEBIT_NOTE', 'Debit Note'], ['CREDIT_NOTE', 'Credit Note'],
+];
+const outboundLabel = (t) => OUTBOUND_DOCS.find(([k]) => k === t)?.[1] || t;
+function outboundDocForm() {
+  const fieldsFor = (docType) => [
+    { id: 'shipment_id', label: 'Shipment / Job', type: 'select', options: shipmentOpts() },
+    { id: 'doc_no', label: 'Document no (blank = auto)' },
+    { id: 'issue_date', label: 'Issue date', type: 'date', value: TODAY() },
+    ...(docType === 'DELIVERY_ORDER' ? [{ id: 'release_to', label: 'Release to (blank = consignee)' }] : []),
+    { id: 'reason', label: 'Reason (debit / credit note)' },
+    { id: 'notes', label: 'Notes', type: 'textarea' },
+  ];
+  const renderFields = () => {
+    $('#outboundDocFields').innerHTML = formFieldsHtml(fieldsFor($('#f_doc_type').value));
+  };
+  modal('Outbound documents — generate PDF against Job ID',
+    `<div class="form-row"><label class="field">Document type<select id="f_doc_type">${OUTBOUND_DOCS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select></label></div>
+     <div id="outboundDocFields" style="margin-top:12px"></div>`, [
+    { label: 'Cancel', class: 'quiet', run: closeModal },
+    { label: 'Generate PDF', run: async () => {
+      const docType = $('#f_doc_type').value;
+      const body = collectFormFields(fieldsFor(docType));
+      if (!body) return;
+      try {
+        const r = await post('/api/outbound-documents', { ...body, doc_type: docType });
+        closeModal();
+        toast(`${outboundLabel(docType)} ${r.document.doc_no} generated (${r.document.pdf_size} bytes)`);
+        withDialog(() => modal(`${outboundLabel(docType)} ${r.document.doc_no} — generated`, `
+          <div class="kv-list">
+            <div><span>Job</span><b>${esc(r.job_no)}</b></div>
+            <div><span>Document no</span><b>${esc(r.document.doc_no)}</b></div>
+            <div><span>Currency</span><b>${esc(r.document.currency)}</b></div>
+            <div><span>Total</span><b>${esc(money(r.document.total_amount, r.document.currency))}</b></div>
+            <div><span>File</span><b>${esc(r.document.filename)} (${esc(r.document.pdf_size)} bytes)</b></div>
+          </div>`, [
+          { label: 'Open PDF', run: () => { openPdfTab(`/api/outbound-documents/${r.document.id}/pdf?disposition=inline`, r.document.doc_no); } },
+          { label: 'Download PDF', class: 'quiet', run: () => { downloadFile(`/api/outbound-documents/${r.document.id}/pdf?disposition=attachment`); } },
+          { label: 'Close', class: 'quiet', run: closeModal },
+        ]));
+      } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+    } },
+  ]);
+  $('#f_doc_type').onchange = renderFields;
+  renderFields();
 }
 
 function renderOperations() {
@@ -1524,7 +1620,10 @@ function renderOperations() {
       ${opCard('opContainerOp', 'Container stuffing', 'Stuffing / destuffing with billable handling charge on the Job ID.', 'Post operation')}
       ${opCard('opDocs', 'BL / AWB references', 'Update master and house BL/AWB, vessel/flight, container and routing.', 'Save references')}
       ${opCard('opTradeDoc', 'Trade documents', 'One form for customs declaration, packing list, manifest and delivery order — fee posts to the Job ID.', 'Issue document')}
+      ${opCard('opOutboundDoc', 'Outbound documents (PDF)', 'Generate a House B/L, Arrival Notice, Delivery Order, Debit Note or Credit Note as a PDF for the Job ID.', 'New PDF document')}
     </div>
+    <div class="card" style="margin-top:14px"><h3>Outbound documents (PDF)</h3><div class="scroll"><table><thead><tr><th>Document no</th><th>Type</th><th>Job</th><th>Customer</th><th class="num">Total</th><th>Status</th><th>Issued</th><th></th></tr></thead><tbody>
+      ${state.outboundDocs.slice(0, 40).map((d) => `<tr><td><b>${esc(d.doc_no)}</b></td><td>${esc(outboundLabel(d.doc_type))}</td><td>${esc(d.job_no)}</td><td>${esc(d.partner_name || '—')}</td><td class="num">${esc(money(d.total_amount, d.currency))}</td><td><span class="pill ${esc(String(d.status).toLowerCase())}">${esc(d.status)}</span></td><td>${esc(String(d.created_at).slice(0, 10))}</td><td class="actions"><button class="btn quiet outboundPdf" data-id="${esc(d.id)}" data-mode="inline">PDF</button><button class="btn quiet outboundPdf" data-id="${esc(d.id)}" data-mode="attachment">Download</button>${d.status !== 'CANCELLED' ? `<button class="btn quiet outboundCancel" data-id="${esc(d.id)}">Cancel</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="8">No outbound documents yet — generate one above</td></tr>'}</tbody></table></div></div>
     <div class="card" style="margin-top:14px"><h3>Trade documents</h3><div class="scroll"><table><thead><tr><th>Job</th><th>Type</th><th>Document no</th><th>Issued</th><th>Status</th><th class="num">Fee</th><th>Port</th></tr></thead><tbody>
       ${state.tradeDocs.map((d) => `<tr><td><b>${esc(d.job_no)}</b></td><td>${esc(d.doc_type.replace(/_/g, ' '))}</td><td>${esc(d.doc_no)}</td><td>${esc(String(d.issue_date).slice(0, 10))}</td><td><span class="pill ${esc(d.status.toLowerCase())}">${esc(d.status)}</span></td><td class="num">${esc(money(d.fee_amount))}</td><td>${esc(d.port || '—')}</td></tr>`).join('') || '<tr><td colspan="7">No trade documents yet</td></tr>'}</tbody></table></div></div>
     <div class="card" style="margin-top:14px"><h3>Container operations</h3><div class="scroll"><table><thead><tr><th>Job</th><th>Type</th><th class="num">Containers</th><th class="num">Rate</th><th class="num">Amount</th><th>Executed</th><th>Billed</th></tr></thead><tbody>
@@ -1596,7 +1695,7 @@ function renderOperations() {
   if (t === 'ratecards') {
     bind('opRateCardNew', rateCardForm);
     $$('.cancelRateCard').forEach((b) => b.onclick = async () => {
-      try { const r = await post(`/api/rate-cards/${b.dataset.id}/cancel`, {}); toast(`Rate card ${r.card_no} cancelled`); await refresh(); resultModal(`Rate card ${r.card_no} cancelled`, r); }
+      try { const r = await post(`/api/rate-cards/${b.dataset.id}/cancel`, {}); toast(`Rate card ${r.card_no} cancelled`); withDialog(() => resultModal(`Rate card ${r.card_no} cancelled`, r)); }
       catch (e) { toast(e.message, 'error'); }
     });
   }
@@ -1639,6 +1738,19 @@ function renderOperations() {
       { id: 'incoterm', label: 'Incoterm', type: 'select', options: [['', '— none —'], ['EXW', 'EXW'], ['FCA', 'FCA'], ['FOB', 'FOB'], ['CIF', 'CIF'], ['DAP', 'DAP'], ['DDP', 'DDP']] },
     ], (b) => post('/api/logistics/documents', b), 'Save references'));
     bind('opTradeDoc', tradeDocForm);
+    bind('opOutboundDoc', outboundDocForm);
+    $$('.outboundPdf').forEach((b) => b.onclick = () => {
+      const url = `/api/outbound-documents/${b.dataset.id}/pdf?disposition=${b.dataset.mode || 'inline'}`;
+      if ((b.dataset.mode || 'inline') === 'attachment') { downloadFile(url); return; }
+      openPdfTab(url, b.closest('tr')?.querySelector('td b')?.textContent || 'Outbound document');
+    });
+    $$('.outboundCancel').forEach((b) => b.onclick = async () => {
+      const label = b.textContent;
+      b.textContent = 'Cancelling…';
+      try { const r = await post(`/api/outbound-documents/${b.dataset.id}/cancel`, {}); toast(`Document ${r.doc_no} cancelled`); await refresh(); }
+      catch (e) { toast(e.message, 'error'); }
+      finally { b.textContent = label; } // refresh() re-renders the register; restore the label if that was a no-op
+    });
   }
   if (t === 'quotes') {
     bind('opCreateQuote', () => formModal('Create quote', [
@@ -1652,7 +1764,7 @@ function renderOperations() {
       { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
     ], (b) => post('/api/quotes', b), 'Create'));
     $$('.acceptQuote').forEach((b) => b.onclick = async () => {
-      try { const r = await post(`/api/quotes/${b.dataset.id}/accept`, { override: b.dataset.override === '1' }); resultModal('Quote accepted', r); await refresh(); }
+      try { const r = await post(`/api/quotes/${b.dataset.id}/accept`, { override: b.dataset.override === '1' }); withDialog(() => resultModal('Quote accepted', r)); }
       catch (e) { toast(`${e.message}${e.details?.credit ? ' — manager override available' : ''}`, 'error'); }
     });
   }
@@ -1760,7 +1872,9 @@ function renderOperations() {
       { id: 'date', label: 'Date', type: 'date', value: TODAY() },
       { id: 'bank_account_code', label: 'Bank account', value: '1220' },
     ], (b) => post('/api/interoffice/settle', b), 'Settle'));
-    bind('opIORecon', async () => { try { resultModal('Inter-office reconciliation', await get('/api/interoffice/reconciliation')); } catch (e) { toast(e.message, 'error'); } });
+    bind('opIORecon', async () => {
+      try { const r = await get('/api/interoffice/reconciliation'); withDialog(() => resultModal('Inter-office reconciliation', r)); } catch (e) { toast(e.message, 'error'); }
+    });
   }
   if (t === 'agents') {
     bind('opSoa', () => formModal('Sub-Agent SOA', [
@@ -2152,7 +2266,7 @@ function renderContainers() {
     try { journeyModal(await get(`/api/containers/journey/${b.dataset.id}`)); } catch (e) { toast(e.message, 'error'); }
   });
   bind('cntrBackfill', async () => {
-    try { const r = await post('/api/containers/backfill', {}); await refresh(); resultModal('Sync containers from bookings', r); } catch (e) { toast(e.message, 'error'); }
+    try { const r = await post('/api/containers/backfill', {}); withDialog(() => resultModal('Sync containers from bookings', r)); } catch (e) { toast(e.message, 'error'); }
   });
 
   if (t === 'movements') bind('cntrMove', () => formModal('Post container movement', [
@@ -2467,7 +2581,7 @@ function renderContainers() {
         ], (body) => post(`/api/containers/tasks/${id}/status`, { ...body, status: 'DONE' }), 'Complete task');
         return;
       }
-      try { const r = await post(`/api/containers/tasks/${id}/status`, { status }); resultModal('Task updated', r); await refresh(); }
+      try { const r = await post(`/api/containers/tasks/${id}/status`, { status }); withDialog(() => resultModal('Task updated', r)); }
       catch (e) { toast(e.message, 'error'); }
     });
   }

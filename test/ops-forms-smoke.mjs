@@ -296,6 +296,83 @@ try {
   }
   log('trade documents: all 4 types issued against one Job ID');
 
+  // ---------------------------------------------------------------- outbound documents (generated PDFs)
+  await page.locator('[data-optab="logistics"]').click();
+  await openForm('opOutboundDoc');
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/outbound-document-form.png') });
+  await page.locator('#f_doc_type').selectOption('HOUSE_BL');
+  await fill({ shipment_id: sid, doc_no: '', issue_date: '2026-02-16', notes: 'smoke HBL' });
+  await clearToast();
+  await page.locator('#modal-card [data-act="1"]').click();
+  await page.waitForFunction(() => /generated/.test(document.querySelector('#modal-card h2')?.textContent || ''), null, { timeout: 20000 });
+  const hblTitle = await page.locator('#modal-card h2').innerText();
+  assert.match(hblTitle, /^House Bill of Lading HBL-\d{4}-\d{4} — generated$/, `unexpected outbound title: ${hblTitle}`);
+  await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/outbound-document-generated.png') });
+  const outId = Number((await page.evaluate(async () => (await (await fetch('/api/outbound-documents?doc_type=HOUSE_BL&limit=1')).json()).documents[0].id)));
+  assert.ok(outId > 0, 'outbound document was not registered');
+  // "Open PDF" in the result modal opens the inline PDF (the tab starts at about:blank, so read the target from the fetch response)
+  // "Open PDF" opens a viewer tab with no opener that embeds the PDF. Headless Chromium has no PDF viewer plugin, so
+  // the iframe stays blank; verify the request/response that the tab's iframe sends (200 application/pdf, inline).
+  let seen = null;
+  page.context().on('response', async (res) => { if (res.url().endsWith(`/api/outbound-documents/${outId}/pdf?disposition=inline`)) { seen = { status: res.status(), type: res.headers()['content-type'], cd: res.headers()['content-disposition'], from: res.request().resourceType() }; } });
+  const [hblTab] = await Promise.all([page.context().waitForEvent('page', { timeout: 15000 }), page.locator('#modal-card [data-act="0"]').click()]);
+  for (let i = 0; i < 80 && !seen; i++) await delay(250);
+  assert.ok(seen, 'the Open PDF tab did not request the inline PDF');
+  assert.equal(seen.status, 200, 'Open PDF tab: unexpected HTTP status');
+  assert.match(seen.type || '', /^application\/pdf/, 'Open PDF tab: wrong content type');
+  assert.match(seen.cd || '', /^inline;/, 'Open PDF tab: inline disposition expected');
+  assert.equal(await hblTab.evaluate(() => window.opener === null), true, 'PDF tab must not keep a window.opener');
+  assert.equal(await hblTab.evaluate(() => document.querySelector('iframe')?.getAttribute('src')), `/api/outbound-documents/${outId}/pdf?disposition=inline`, 'PDF tab iframe src mismatch');
+  await hblTab.close().catch(() => {});
+  await page.locator('#modal-card [data-act="2"]').click(); // Close
+  // the register row offers the PDF: "PDF" opens it inline in a new tab, "Download" saves it as an attachment
+  const [inlinePage] = await Promise.all([page.context().waitForEvent('page', { timeout: 15000 }), page.locator(`.outboundPdf[data-id="${outId}"][data-mode="inline"]`).click()]);
+  const [pdfDl] = await Promise.all([page.waitForEvent('download', { timeout: 15000 }), page.locator(`.outboundPdf[data-id="${outId}"][data-mode="attachment"]`).click()]);
+  assert.equal(pdfDl.suggestedFilename(), `freightledger-${hblTitle.split(' ').find((w) => w.startsWith('HBL-'))}-${job}.pdf`, `unexpected PDF filename: ${pdfDl.suggestedFilename()}`);
+  await inlinePage.close().catch(() => {});
+  const pdfRes = await apiFetch(`/api/outbound-documents/${outId}/pdf?disposition=inline`);
+  assert.equal(pdfRes.status, 200, 'outbound PDF download failed');
+  assert.equal(pdfRes.headers.get('content-type')?.split(';')[0], 'application/pdf');
+  assert.match(pdfRes.headers.get('content-disposition') || '', /^inline;/, 'inline disposition expected');
+  const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
+  assert.equal(pdfBuf.subarray(0, 8).toString('latin1'), '%PDF-1.4', 'downloaded file is not a PDF');
+  assert.ok(pdfBuf.length > 2000, 'PDF too small');
+  await clearToast();
+  await page.locator(`.outboundCancel[data-id="${outId}"]`).click();
+  try {
+    await page.waitForFunction((id) => {
+      const r = document.querySelector(`.outboundPdf[data-id="${id}"]`)?.closest('tr');
+      return Boolean(r && /CANCELLED/.test(r.textContent || ''));
+    }, outId, { timeout: 15000 });
+  } catch (e) {
+    const dbg = await page.evaluate(() => ({
+      toast: document.querySelector('#toast')?.textContent,
+      toastClass: document.querySelector('#toast')?.className,
+      modal: document.querySelector('#modal')?.className,
+      modalTitle: document.querySelector('#modal-card h2')?.textContent,
+      row: document.querySelector('.outboundPdf[data-id]')?.closest('tr')?.innerText?.slice(0, 300),
+      cancelButtons: [...document.querySelectorAll('.outboundCancel')].map((b) => b.dataset.id),
+    }));
+    throw new Error(`outbound cancel did not land: ${JSON.stringify(dbg)}${e.message ? ' / ' + e.message : ''}`);
+  }
+  // "Download PDF" in the result modal is validated on a second document before the register row goes away
+  await openForm('opOutboundDoc');
+  await page.locator('#f_doc_type').selectOption('DELIVERY_ORDER');
+  await fill({ shipment_id: sid, doc_no: '', issue_date: '2026-02-16', release_to: '', reason: '', notes: 'smoke DO' });
+  await clearToast();
+  await page.locator('#modal-card [data-act="1"]').click();
+  await page.waitForFunction(() => /^Delivery Order DO-/.test(document.querySelector('#modal-card h2')?.textContent || ''), null, { timeout: 20000 });
+  const doTitle = await page.locator('#modal-card h2').innerText();
+  const doId = Number((await page.evaluate(async () => (await (await fetch('/api/outbound-documents?doc_type=DELIVERY_ORDER&limit=1')).json()).documents[0].id)));
+  assert.ok(doId > 0, 'delivery order was not registered');
+  let doPdfUrl = '';
+  page.on('request', (rq) => { if (rq.url().includes('/api/outbound-documents/') && rq.url().endsWith('/pdf?disposition=attachment')) doPdfUrl = rq.url(); });
+  const [doDl] = await Promise.all([page.waitForEvent('download', { timeout: 15000 }), page.locator('#modal-card [data-act="1"]').click()]);
+  assert.ok(doPdfUrl.endsWith(`/api/outbound-documents/${doId}/pdf?disposition=attachment`), `unexpected "Download PDF" target: ${doPdfUrl || '(none)'}`);
+  assert.equal(doDl.suggestedFilename(), `freightledger-${doTitle.split(' ').find((w) => w.startsWith('DO-'))}-${job}.pdf`, `unexpected "Download PDF" filename: ${doDl.suggestedFilename()}`);
+  await page.locator('#modal-card [data-act="2"]').click(); // Close
+  log(`outbound documents: House B/L ${hblTitle.replace(/ — generated$/, '')} generated from the UI, PDF download (${pdfBuf.length} bytes) + cancel from the register OK`);
+
   // ---------------------------------------------------------------- container management
   await page.keyboard.press('9');
   await page.locator('#view-containers').waitFor({ state: 'visible' });
@@ -597,6 +674,9 @@ try {
   const gsFiltered = await (await apiFetch(`/api/containers/global-stock?country_code=NL`)).json();
   assert.ok(gsFiltered.by_country.every((c) => c.country_code === 'NL'), 'global stock country filter not applied');
   await page.waitForFunction(() => (document.querySelector('#view-containers')?.innerText || '').toLowerCase().includes('global container stock'), null, { timeout: 10000 });
+  await page.waitForFunction(() => !!document.querySelector('#globalStockCard canvas, #globalStockCard table'), null, { timeout: 10000 }).catch(() => {});
+  await page.waitForFunction(() => !!document.querySelector('#globalStockCard') && document.querySelector('#globalStockCard').isConnected && getComputedStyle(document.querySelector('#globalStockCard')).opacity !== '0', null, { timeout: 10000 }).catch(() => {});
+  await delay(400);
   await page.locator('#globalStockCard').screenshot({ path: path.join(ROOT, 'preview/container-global-stock.png') });
   log('global container stock: availability rolled up by branch, country, region and continent');
 
@@ -646,6 +726,7 @@ try {
     const t = (document.querySelector('#view-containers')?.innerText || '').toLowerCase();
     return t.includes('sourcing decision per shortfall') && t.includes('one-way lease') && t.includes('20gp');
   }, null, { timeout: 10000 });
+  await delay(300); // let the refresh that follows the projection run finish rendering before the card is photographed
   await page.locator('#bookingProjectionCard').screenshot({ path: path.join(ROOT, 'preview/container-projection.png') });
   log('booking projection: demand vs available stock, surplus/shortfall and purchase/lease/rent/one-way decision');
   const agentStock = await (await apiFetch(`/api/containers/agent-stock`)).json();

@@ -79,6 +79,9 @@ import {
   closeConsolidation, cancelConsolidation, listLclHouseCandidates, consolidationProfitability, CONSOL_TYPES, CONSOL_ALLOC_BASES,
 } from './services/lcl_consolidation.mjs';
 import { dec, fmt, today } from './core/dec.mjs';
+import {
+  generateOutboundDocument, listOutboundDocuments, getOutboundDocument, cancelOutboundDocument, OUTBOUND_TYPES,
+} from './services/outbound_documents.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DB_DIR = process.env.ERP_DB_DIR || DATA_DIR;
@@ -135,6 +138,12 @@ app.addHook('onSend', async (req, reply, payload) => {
   reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   reply.header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'");
   reply.header('Cache-Control', 'no-store');
+  return payload;
+});
+// File routes sent by the browser on its own (PDF tabs / downloads / print views): their body is not a document of
+// this origin, so the HTML CSP above is not applied. The documents themselves are static, nosniff-checked files.
+app.addHook('onSend', async (req, reply, payload) => {
+  if (/^\/api\/outbound-documents\/[^/]+\/pdf$/.test(req.url.split('?')[0])) reply.removeHeader('Content-Security-Policy');
   return payload;
 });
 
@@ -624,6 +633,38 @@ POST('/api/logistics/trade-documents', async (tx, b, q, user) => createTradeDocu
 GET('/api/logistics/trade-documents', async (tx, b, q) => ({
   documents: await listTradeDocuments(tx, num(q.limit, 100), num(q.office_id)),
 }));
+
+// ---------------------------------------------------------------- OUTBOUND DOCUMENTS (PDF)
+// Generated PDFs (House B/L, Arrival Notice, Delivery Order, Debit/Credit Note) persisted per Job ID.
+GET('/api/outbound-documents', async (tx, b, q) => ({
+  documents: await listOutboundDocuments(tx, { ...q, office_id: num(q.office_id) }),
+  types: Object.entries(OUTBOUND_TYPES).map(([k, v]) => ({ type: k, label: v.label, prefix: v.prefix })),
+}));
+POST('/api/outbound-documents', async (tx, b, q, user) => generateOutboundDocument(tx, b, user));
+GET('/api/outbound-documents/:id', async (tx, b, q, user) => ({ document: await getOutboundDocument(tx, q.id, user) }));
+POST('/api/outbound-documents/:id/cancel', async (tx, b, q, user) => cancelOutboundDocument(tx, q.id, user));
+// Raw PDF download: same session/RBAC gate as the JSON routes (GET = read, any signed-in role).
+app.get('/api/outbound-documents/:id/pdf', async (req, reply) => {
+  const sendErr = (status, message) => reply.code(status).send({ error: { message, status } });
+  try {
+    const id = Number(req.params?.id);
+    const d = await db.tx(async (tx) => {
+      const user = await resolveUser(tx, req);
+      if (!user) { const e = new Error('AUTH_REQUIRED: sign in to access this resource'); e.status = 401; throw e; }
+      const perm = permissionFor('GET', '/api/outbound-documents/:id/pdf');
+      if (!can(user.role, perm)) { const e = new Error(`FORBIDDEN: role ${user.role} cannot GET /api/outbound-documents/:id/pdf`); e.status = 403; throw e; }
+      return getOutboundDocument(tx, id, user, { withPdf: true });
+    });
+    const buf = Buffer.isBuffer(d.pdf) ? d.pdf : Buffer.from(d.pdf);
+    const disposition = String(req.query?.disposition || 'inline').toLowerCase() === 'attachment' ? 'attachment' : 'inline';
+    reply.header('Content-Disposition', `${disposition}; filename="${d.filename}"`);
+    reply.header('Content-Length', buf.length);
+    reply.type('application/pdf');
+    return reply.send(buf);
+  } catch (e) {
+    return sendErr(Number(e.status || 500), e.message || 'pdf download failed');
+  }
+});
 
 // ---------------------------------------------------------------- CONTAINER MANAGEMENT
 POST('/api/containers/depots', async (tx, b, q, user) => createDepot(tx, b, user));

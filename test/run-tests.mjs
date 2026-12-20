@@ -18,6 +18,7 @@ import { subAgentSoa } from '../src/services/interoffice.mjs';
 import { postSettlement } from '../src/services/settlement.mjs';
 import { autoReconcile } from '../src/services/ops.mjs';
 import { extractVendorBill, nlParse } from '../src/services/ai_extract.mjs';
+import { generateOutboundDocument, listOutboundDocuments, getOutboundDocument, cancelOutboundDocument } from '../src/services/outbound_documents.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -1823,6 +1824,155 @@ await check('Phase 5: per-office data scoping — list/report/detail isolation, 
     const aiOp = await get('/api/ai/documents', op.token);
     assert.ok([200, 403].includes(aiOp.status));
     if (aiOp.status === 200) { const aiDoc = await j(aiOp); assert.ok((aiDoc.documents || []).every((doc) => true)); }
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+await check('Phase 5: outbound documents — House B/L, Arrival Notice, Delivery Order, Debit/Credit Note generated as PDFs and stored per Job ID', async () => {
+  // 1) Service level on the in-memory DB: every document type renders a valid PDF 1.4 file with real text content.
+  const admin = { id: 1, username: 'admin', role: 'ADMIN', office_id: 1 };
+  const rop = { id: 5, username: 'rot.manager', role: 'MANAGER', office_id: 3 };
+  const opJea = { id: 4, username: 'operator', role: 'OPERATOR', office_id: 2 };
+  const made = await db.tx(async (tx) => {
+    const out = [];
+    for (const t of ['HOUSE_BL', 'ARRIVAL_NOTICE', 'DELIVERY_ORDER', 'DEBIT_NOTE', 'CREDIT_NOTE']) {
+      out.push(await generateOutboundDocument(tx, { doc_type: t, shipment_id: 'SHP-3001', notes: `test ${t}`, reason: 'rate adjustment' }, admin));
+    }
+    return out;
+  });
+  const byType = Object.fromEntries(made.map((m) => [m.document.doc_type, m.document]));
+  assert.deepEqual(Object.keys(byType).sort(), ['ARRIVAL_NOTICE', 'CREDIT_NOTE', 'DEBIT_NOTE', 'DELIVERY_ORDER', 'HOUSE_BL']);
+  assert.equal(byType.HOUSE_BL.doc_no, 'HBL-2026-0001', 'auto document number');
+  assert.equal(byType.ARRIVAL_NOTICE.doc_no, 'AN-2026-0001');
+  for (const d of Object.values(byType)) {
+    const buf = Buffer.isBuffer(d.pdf) ? d.pdf : Buffer.from(d.pdf);
+    assert.ok(d.pdf_size > 2000, `${d.doc_type} pdf too small (${d.pdf_size})`);
+    assert.equal(buf.length, d.pdf_size, 'pdf_size matches stored bytes');
+    assert.equal(buf.slice(0, 8).toString('latin1'), '%PDF-1.4', `${d.doc_type} must start with the PDF header`);
+    assert.ok(buf.slice(-6).toString('latin1').includes('%%EOF'), `${d.doc_type} must end with %%EOF`);
+    assert.ok(buf.includes('xref'), `${d.doc_type} must contain the xref table`);
+    assert.ok(d.filename.endsWith('.pdf') && d.filename.includes(d.doc_no), 'filename carries the document number');
+  }
+  const blText = Buffer.from(byType.HOUSE_BL.pdf).toString('latin1');
+  for (const needle of ['HOUSE BILL OF LADING', 'SHP-3001', 'HBL-2026-0001', 'Al Noor Trading LLC', 'MSCU7788123', 'MSC Aria', 'Ocean freight Shanghai']) {
+    assert.ok(blText.includes(needle), `House B/L PDF should mention "${needle}"`);
+  }
+  // Debit / credit notes total the SELL lines in job currency and convert to base (USD, rate 1 for SHP-3001).
+  const sellTotal = made[0] ? Number(byType.DEBIT_NOTE.total_amount) : 0;
+  assert.ok(sellTotal > 0, 'debit note total derived from sell charges');
+  assert.equal(Number(byType.CREDIT_NOTE.total_amount), sellTotal, 'credit note uses the same SELL total');
+  assert.ok(byType.DEBIT_NOTE.payload.lines.length >= 1, 'note payload lists the included lines');
+  // Document numbers are unique: the same explicit number is refused with 409.
+  await db.tx(async (tx) => {
+    const dup = await generateOutboundDocument(tx, { doc_type: 'ARRIVAL_NOTICE', shipment_id: 'SHP-3001', doc_no: 'AN-2026-0001' }, admin).then(() => null, (e) => e);
+    assert.equal(dup?.status, 409, 'duplicate doc_no must be refused');
+  });
+  // Office scoping: an office-3 manager generates on SHP-3003 (ROT) and cannot generate or read on SHP-3001 (JEA).
+  const rotDoc = await db.tx(async (tx) => generateOutboundDocument(tx, { doc_type: 'DELIVERY_ORDER', shipment_id: 'SHP-3003', release_to: 'EuroMarine GmbH warehouse' }, rop));
+  assert.equal(rotDoc.document.office_id, 3);
+  assert.ok(Buffer.from(rotDoc.document.pdf).toString('latin1').includes('EuroMarine GmbH warehouse'), 'delivery order names the release party');
+  await db.tx(async (tx) => {
+    const blocked = await generateOutboundDocument(tx, { doc_type: 'HOUSE_BL', shipment_id: 'SHP-3001' }, rop).then(() => null, (e) => e);
+    assert.equal(blocked?.status, 403, 'cross-office generation refused');
+    assert.match(blocked.message, /OFFICE_SCOPE/);
+    const blockedRead = await getOutboundDocument(tx, byType.HOUSE_BL.id, rop, { withPdf: true }).then(() => null, (e) => e);
+    assert.equal(blockedRead?.status, 403, 'cross-office PDF download refused');
+  });
+  // List + cancel: office filter, status filter, cancel is one-way.
+  const listJea = await db.tx(async (tx) => listOutboundDocuments(tx, { office_id: 2 }));
+  assert.ok(listJea.length >= 5 && listJea.every((d) => Number(d.office_id) === 2), 'office filter on list');
+  assert.ok(!listJea.some((d) => d.id === rotDoc.document.id), 'other office document not listed');
+  assert.ok(!('pdf' in listJea[0]), 'list rows never carry the PDF bytes');
+  const listedBl = await db.tx(async (tx) => getOutboundDocument(tx, byType.HOUSE_BL.id, admin));
+  assert.equal(listedBl.doc_no, 'HBL-2026-0001');
+  assert.ok(!('pdf' in listedBl), 'metadata read omits the PDF bytes');
+  const cancelled = await db.tx(async (tx) => cancelOutboundDocument(tx, byType.ARRIVAL_NOTICE.id, admin));
+  assert.equal(cancelled.status, 'CANCELLED');
+  await db.tx(async (tx) => {
+    const twice = await cancelOutboundDocument(tx, byType.ARRIVAL_NOTICE.id, admin).then(() => null, (e) => e);
+    assert.equal(twice?.status, 409, 'second cancel refused');
+  });
+  const cancelledList = await db.tx(async (tx) => listOutboundDocuments(tx, { status: 'CANCELLED', office_id: 2 }));
+  assert.ok(cancelledList.some((d) => d.id === byType.ARRIVAL_NOTICE.id));
+  // Unknown types and unknown jobs are rejected.
+  await db.tx(async (tx) => {
+    const badType = await generateOutboundDocument(tx, { doc_type: 'INVOICE_PDF', shipment_id: 'SHP-3001' }, admin).then(() => null, (e) => e);
+    assert.equal(badType?.status, 422);
+    const badJob = await generateOutboundDocument(tx, { doc_type: 'HOUSE_BL', shipment_id: 'NOPE-1' }, admin).then(() => null, (e) => e);
+    assert.equal(badJob?.status, 404);
+  });
+
+  // 2) HTTP level: generate, list, download raw PDF bytes, RBAC (operator JEA cannot download JEA-unrelated doc? operator IS JEA).
+  const port = 3900 + Math.floor(Math.random() * 300);
+  const dbDir = `../../data/pgdb_outdoc_${Date.now()}`;
+  const child = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: ROOT,
+    env: { ...process.env, DEV_DEMO_PASSWORDS: '1', PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverLog = '';
+  child.stdout.on('data', (d) => { serverLog += d.toString(); });
+  child.stderr.on('data', (d) => { serverLog += d.toString(); });
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    let ready = false;
+    for (let i = 0; i < 240; i++) {
+      try { const r = await fetch(`${base}/api/health`); if (r.ok) { ready = true; break; } } catch { /* retry */ }
+      await delay(250);
+    }
+    assert.equal(ready, true, `server did not start: ${serverLog.slice(0, 600)}`);
+    const j = async (r) => { try { return await r.json(); } catch { return {}; } };
+    const auth = (t) => ({ Authorization: `Bearer ${t}` });
+    const get = (p, t) => fetch(`${base}${p}`, { headers: auth(t) });
+    const post = (p, b, t) => fetch(`${base}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth(t) }, body: JSON.stringify(b || {}) });
+    const login = async (u, p, nxt) => {
+      const lr = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: p }) });
+      const r = await j(lr);
+      assert.equal(lr.status, 200, `login ${u}: ${JSON.stringify(r)}`);
+      const c = await post('/api/auth/change-password', { current_password: p, new_password: nxt }, r.token);
+      if (c.status !== 200 && c.status !== 422) assert.equal(c.status, 200);
+      return r;
+    };
+    const adm = await login('admin', 'Admin@2026!', 'OutAdm#2026');
+    const op = await login('operator', 'Operator@2026!', 'OutOp#2026');
+    const jobs = await j(await get('/api/shipments', adm.token));
+    const jeaJob = jobs.shipments.find((s) => Number(s.office_id) === 2);
+    const hqJob = jobs.shipments.find((s) => Number(s.office_id) === 1);
+    const gen = await post('/api/outbound-documents', { doc_type: 'HOUSE_BL', shipment_id: jeaJob.id, notes: 'http test' }, op.token);
+    assert.equal(gen.status, 200, `generate: ${JSON.stringify(await gen.clone().json()).slice(0, 300)}`);
+    const gd = await j(gen);
+    assert.ok(gd.document.doc_no.startsWith('HBL-'), 'auto HBL number');
+    assert.equal(Number(gd.document.office_id), 2, 'document pinned to the operator office');
+    const dl = await get(`/api/outbound-documents/${gd.document.id}/pdf`, op.token);
+    assert.equal(dl.status, 200, 'PDF download 200');
+    assert.match(dl.headers.get('content-type') || '', /application\/pdf/);
+    assert.match(dl.headers.get('content-disposition') || '', /inline/);
+    const bytes = Buffer.from(await dl.arrayBuffer());
+    assert.equal(bytes.slice(0, 8).toString('latin1'), '%PDF-1.4', 'download is raw PDF bytes');
+    assert.equal(bytes.length, Number(gd.document.pdf_size), 'download size matches metadata');
+    const att = await get(`/api/outbound-documents/${gd.document.id}/pdf?disposition=attachment`, adm.token);
+    assert.match(att.headers.get('content-disposition') || '', /attachment/);
+    assert.equal((await get(`/api/outbound-documents`)).status, 401, 'unauthenticated download refused');
+    const list = await j(await get('/api/outbound-documents', op.token));
+    assert.ok(list.documents.some((d) => d.id === gd.document.id));
+    assert.ok(list.documents.every((d) => Number(d.office_id) === 2), 'operator list scoped to office 2');
+    assert.ok(Array.isArray(list.types) && list.types.length === 5);
+    const hqGen = await post('/api/outbound-documents', { doc_type: 'DEBIT_NOTE', shipment_id: hqJob.id, reason: 'fx' }, adm.token);
+    assert.equal(hqGen.status, 200);
+    const hqDoc = (await j(hqGen)).document;
+    assert.equal(Number(hqDoc.office_id), 1, 'admin can generate in HQ');
+    const cross = await get(`/api/outbound-documents/${hqDoc.id}/pdf`, op.token);
+    assert.equal(cross.status, 403, 'operator cannot download another office document');
+    assert.match((await j(cross)).error.message, /OFFICE_SCOPE/);
+    const crossCreate = await post('/api/outbound-documents', { doc_type: 'HOUSE_BL', shipment_id: hqJob.id }, op.token);
+    assert.equal(crossCreate.status, 403, 'operator cannot generate on another office job');
+    const cancel = await post(`/api/outbound-documents/${gd.document.id}/cancel`, {}, op.token);
+    assert.equal(cancel.status, 200);
+    assert.equal((await j(cancel)).status, 'CANCELLED');
+    const afterList = await j(await get('/api/outbound-documents?status=CANCELLED', op.token));
+    assert.ok(afterList.documents.some((d) => d.id === gd.document.id));
+    assert.equal((await get('/api/outbound-documents/999999', adm.token)).status, 404);
   } finally {
     child.kill('SIGTERM');
   }
