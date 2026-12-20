@@ -39,17 +39,18 @@ export const todayIso = () => new Date().toISOString().slice(0, 10);
 async function ownerStatementData(tx, p) {
   const st = await ownerStatement(tx, p);
   const owner = st.owner;
-  const charges = await listOwnerCharges(tx, { owner_id: owner.id, limit: 5000 });
-  const settlements = await tx.q(`SELECT * FROM cntr_owner_settlements WHERE owner_id=$1 ORDER BY settlement_date DESC, id DESC`, [owner.id]);
+  const officeId = p.office_id === undefined || p.office_id === null || p.office_id === '' ? null : Number(p.office_id);
+  const charges = await listOwnerCharges(tx, { owner_id: owner.id, limit: 5000, office_id: officeId });
+  const settlements = await tx.q(`SELECT * FROM cntr_owner_settlements WHERE owner_id=$1 AND ($2::int IS NULL OR office_id=$2) ORDER BY settlement_date DESC, id DESC`, [owner.id, officeId]);
   const containers = await tx.q(
     `SELECT container_no, container_type, status, current_office_id,
             (SELECT code FROM offices o WHERE o.id=c.current_office_id) office_code,
             free_until, owner_stock_since, last_location,
             (SELECT job_no FROM shipments s WHERE s.id=c.shipment_id) job_no
        FROM cntr_containers c
-      WHERE owner_partner_id=$1
+      WHERE owner_partner_id=$1 AND ($2::int IS NULL OR current_office_id=$2)
       ORDER BY container_no`,
-    [owner.partner_id]
+    [owner.partner_id, officeId]
   );
   // Manual settlements recorded on a single charge (charge.settlement_ref) when no settlement header exists.
   const manualSettled = charges.filter((c) => num(c.settled_amount) > 0).length;
@@ -281,12 +282,12 @@ export async function containerRegisterCsv(tx, p) {
       break;
     }
     case 'owner-charges': {
-      const rows = await listOwnerCharges(tx, { owner_id: p.owner_id, direction: p.direction, status: p.status, limit });
+      const rows = await listOwnerCharges(tx, { owner_id: p.owner_id, direction: p.direction, status: p.status, office_id: p.office_id, limit });
       t = table(['charge_date', 'owner_code', 'partner_name', 'container_no', 'job_no', 'office_code', 'charge_type', 'direction', 'amount', 'currency', 'settled_amount', 'status', 'due_date', 'reference_no', 'notes'], rows);
       break;
     }
     default: {
-      const rows = await listPartnerHistory(tx, { container_id: p.container_id, role: p.role, limit });
+      const rows = await listPartnerHistory(tx, { container_id: p.container_id, role: p.role, office_id: p.office_id, limit });
       t = table(['changed_at', 'container_no', 'role', 'from_partner_code', 'to_partner_code', 'movement_type', 'movement_ref', 'notes'], rows);
       break;
     }

@@ -16,6 +16,7 @@ import {
   claimAdmin, adminClaimable,
 } from './core/security.mjs';
 import { checkCredit } from './core/credit.mjs';
+import { officeScoped, assertOffice, scopeOffice } from './core/scope.mjs';
 import { getUser as lookupUser, getShipment } from './core/masters.mjs';
 import {
   createDraftVoucher, getVoucher, submitVoucher, approveVoucher, postVoucher,
@@ -192,8 +193,19 @@ function api(method, url, handler, opts = {}) {
           const allowed = perm === 'self' ? true : can(user.role, perm);
           if (!allowed) fail(403, `FORBIDDEN: role ${user.role} cannot ${method} ${url}`);
         }
-        const body = req.body && typeof req.body === 'object' ? req.body : {};
-        return handler(tx, body, { ...(req.query || {}), ...(req.params || {}) }, user, req, reply);
+        let body = req.body && typeof req.body === 'object' ? req.body : {};
+        // Per-office scoping: non-ADMIN users with an office always read and write their own office.
+        // Reads: the office filter is forced server-side (any client-supplied office_id is ignored).
+        // Writes: creates are pinned to the user's office; UPDATE-style POSTs keep the body as-is.
+        if (!publicRoute && officeScoped(user)) {
+          const own = Number(user.office_id);
+          if ((method === 'POST' || method === 'PUT' || method === 'PATCH') && !(opts.pin === false) && !/\/(submit|approve|reject|post|reverse|cancel|close|waive|apply|status|accept|reconcile|invoice|release-do|events|settle|netting|charge|houses|allocate|master-job)\b/.test(url)) {
+            body = { ...body, office_id: own };
+          }
+        }
+        const q = { ...(req.query || {}), ...(req.params || {}) };
+        if (!publicRoute && officeScoped(user)) q.office_id = Number(user.office_id);
+        return handler(tx, body, q, user, req, reply);
       });
     },
   });
@@ -382,8 +394,8 @@ GET('/api/open-items', async (tx, body, q) => {
 GET('/api/advances', async (tx, body, q) => ({
   advances: await tx.q(
     `SELECT a.*, p.name AS partner_name FROM settlement_advances a JOIN partners p ON p.id=a.partner_id
-      WHERE ($1::int IS NULL OR a.partner_id=$1) AND ($2::text IS NULL OR a.status=$2) ORDER BY a.id`,
-    [num(q.partner_id), q.status || null]
+      WHERE ($1::int IS NULL OR a.partner_id=$1) AND ($2::text IS NULL OR a.status=$2) AND ($3::int IS NULL OR a.office_id=$3) ORDER BY a.id`,
+    [num(q.partner_id), q.status || null, num(q.office_id)]
   ),
 }));
 
@@ -411,9 +423,10 @@ GET('/api/shipments', async (tx, b, q) => ({
      ORDER BY s.id DESC LIMIT $4`, [num(q.office_id), q.status || null, q.q || null, num(q.limit, 200)]
   ),
 }));
-GET('/api/shipments/:id', async (tx, b, q) => {
+GET('/api/shipments/:id', async (tx, b, q, user) => {
   const s = await getShipment(tx, q.id);
   if (!s) fail(404, 'shipment not found');
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const containers = await listContainers(tx, { job_no: s.job_no, limit: 100 });
   const ordered = await listJobContainers(tx, s.id); // first-class list, id ASC (stable editor order)
   return {
@@ -431,9 +444,10 @@ GET('/api/shipments/:id', async (tx, b, q) => {
     open_items: await tx.q(`SELECT * FROM open_items WHERE shipment_id=$1 ORDER BY id`, [s.id]),
   };
 });
-GET('/api/shipments/:id/containers', async (tx, b, q) => {
+GET('/api/shipments/:id/containers', async (tx, b, q, user) => {
   const s = await getShipment(tx, q.id);
   if (!s) fail(404, 'shipment not found');
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const containers = await listJobContainers(tx, s.id);
   return { shipment_id: s.id, job_no: s.job_no, count: containers.length, containers, text: containerListText(containers) };
 });
@@ -450,8 +464,12 @@ GET('/api/rate-cards', async (tx, b, q) => ({
   as_of: q.as_of || today(),
 }));
 POST('/api/rate-cards', async (tx, b, q, user) => createRateCard(tx, b, user));
-GET('/api/rate-cards/:id', async (tx, b, q) => ({ rate_card: await getRateCard(tx, q.id) }));
-POST('/api/rate-cards/:id/cancel', async (tx, b, q) => cancelRateCard(tx, q.id));
+GET('/api/rate-cards/:id', async (tx, b, q, user) => {
+  const card = await getRateCard(tx, q.id);
+  if (officeScoped(user) && card.office_id != null && Number(card.office_id) !== Number(user.office_id)) fail(403, `OFFICE_SCOPE: rate card ${card.card_no} belongs to another office`);
+  return { rate_card: card };
+});
+POST('/api/rate-cards/:id/cancel', async (tx, b, q, user) => cancelRateCard(tx, q.id, user));
 // Price a prospective job payload from the active rate cards (Create Job form preview).
 POST('/api/rate-cards/preview', async (tx, b) => previewRateCards(tx, b));
 // Apply the matched rate cards to an existing job (adds the missing estimated lines; idempotent).
@@ -466,15 +484,15 @@ GET('/api/consolidations', async (tx, b, q) => ({
 }));
 POST('/api/consolidations', async (tx, b, q, user) => createConsolidation(tx, b, user));
 GET('/api/consolidations/house-candidates', async (tx, b, q) => ({ candidates: await listLclHouseCandidates(tx, q) }));
-GET('/api/consolidations/:id', async (tx, b, q) => getConsolidation(tx, q.id));
-GET('/api/consolidations/:id/profitability', async (tx, b, q) => consolidationProfitability(tx, q.id));
+GET('/api/consolidations/:id', async (tx, b, q, user) => getConsolidation(tx, q.id, user));
+GET('/api/consolidations/:id/profitability', async (tx, b, q, user) => consolidationProfitability(tx, q.id, user));
 POST('/api/consolidations/:id/houses', async (tx, b, q, user) => addHouseToConsolidation(tx, q.id, b, user));
 POST('/api/consolidations/:id/houses/:shipment_id', async (tx, b, q, user) => updateHouse(tx, q.id, q.shipment_id, b, user));
 DELETE('/api/consolidations/:id/houses/:shipment_id', async (tx, b, q, user) => removeHouseFromConsolidation(tx, q.id, q.shipment_id, user));
 POST('/api/consolidations/:id/master-job', async (tx, b, q, user) => createMasterJob(tx, q.id, b, user));
 POST('/api/consolidations/:id/allocate', async (tx, b, q, user) => allocateCost(tx, q.id, b, user));
 POST('/api/consolidations/:id/allocate-from-master', async (tx, b, q, user) => allocateMasterCosts(tx, q.id, b, user));
-DELETE('/api/consolidations/:id/allocations/:alloc_id', async (tx, b, q) => deleteAllocation(tx, q.id, q.alloc_id));
+DELETE('/api/consolidations/:id/allocations/:alloc_id', async (tx, b, q, user) => deleteAllocation(tx, q.id, q.alloc_id, user));
 POST('/api/consolidations/:id/post', async (tx, b, q, user) => postAllocations(tx, q.id, b, user));
 POST('/api/consolidations/:id/reverse', async (tx, b, q, user) => reverseAllocations(tx, q.id, b, user));
 POST('/api/consolidations/:id/close', async (tx, b, q, user) => closeConsolidation(tx, q.id, b, user));
@@ -489,7 +507,8 @@ GET('/api/bookings', async (tx, b, q) => ({
        JOIN shipments s ON s.id=b.shipment_id
        JOIN partners p ON p.id=s.customer_id
        LEFT JOIN shipment_booking_details d ON d.shipment_id=s.id
-      ORDER BY b.id DESC LIMIT $1`, [num(q.limit, 100)]
+      WHERE ($2::int IS NULL OR s.office_id=$2)
+      ORDER BY b.id DESC LIMIT $1`, [num(q.limit, 100), num(q.office_id)]
   ),
 }));
 POST('/api/shipments/:id/charges', async (tx, b, q, user) => addShipmentCharge(tx, q.id, b, user));
@@ -498,7 +517,12 @@ POST('/api/shipments/:id/bookings', async (tx, b, q, user) => createBooking(tx, 
 POST('/api/shipments/:id/release-do', async (tx, b, q, user) => releaseDo(tx, q.id, user, b));
 POST('/api/shipments/:id/events', async (tx, b, q, user) => emitEvent(tx, { ...b, shipment_id: q.id, user }));
 POST('/api/events', async (tx, b, q, user) => emitEvent(tx, { ...b, user }));
-GET('/api/shipments/:id/costing', async (tx, b, q) => getJobCosting(tx, (await getShipment(tx, q.id)).id));
+GET('/api/shipments/:id/costing', async (tx, b, q, user) => {
+  const s = await getShipment(tx, q.id);
+  if (!s) fail(404, 'shipment not found');
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
+  return getJobCosting(tx, s.id);
+});
 
 // ---------------------------------------------------------------- GL / VOUCHERS
 GET('/api/vouchers', async (tx, b, q) => ({
@@ -514,13 +538,16 @@ GET('/api/vouchers', async (tx, b, q) => ({
     [q.status || null, q.type || null, num(q.office_id), num(q.shipment_id), q.from || null, q.to || null, num(q.limit, 200)]
   ),
 }));
-GET('/api/vouchers/:id', async (tx, b, q) => {
+GET('/api/vouchers/:id', async (tx, b, q, user) => {
   const v = await getVoucher(tx, q.id);
   if (!v) fail(404, 'voucher not found');
+  assertOffice(user, v.office_id, `voucher ${v.voucher_no}`);
   return v;
 });
 POST('/api/vouchers', async (tx, b, q, user) => {
-  const draft = await createDraftVoucher(tx, { ...b, created_by: user.id }, b.lines || []);
+  // Per-office scoping: scoped users book vouchers only in their own office (lines follow the header office).
+  const pinned = officeScoped(user) ? { ...b, office_id: Number(user.office_id), lines: (b.lines || []).map((l) => ({ ...l, office_id: Number(user.office_id) })) } : b;
+  const draft = await createDraftVoucher(tx, { ...pinned, created_by: user.id }, pinned.lines || []);
   return b.post === true ? postVoucher(tx, draft.id, user) : draft;
 });
 POST('/api/vouchers/:id/submit', async (tx, b, q, user) => submitVoucher(tx, num(q.id), user, b));
@@ -539,32 +566,36 @@ POST('/api/periods/:period/lock', async (tx, b, q, user) => lockPeriod(tx, q.per
 GET('/api/audit', async (tx, b, q) => ({
   entries: await tx.q(`SELECT a.*, u.username FROM voucher_audit_log a LEFT JOIN users u ON u.id=a.user_id
     WHERE ($1::bigint IS NULL OR a.voucher_id=$1) AND ($2::text IS NULL OR a.action=$2)
-    ORDER BY a.id DESC LIMIT $3`, [num(q.voucher_id), q.action || null, num(q.limit, 200)]),
+      AND ($4::int IS NULL OR EXISTS (SELECT 1 FROM journal_vouchers jv WHERE jv.id=a.voucher_id AND jv.office_id=$4))
+    ORDER BY a.id DESC LIMIT $3`, [num(q.voucher_id), q.action || null, num(q.limit, 200), num(q.office_id)]),
 }));
 
 // ---------------------------------------------------------------- SETTLEMENTS
 GET('/api/settlements/matrix', async (tx, b, q) => ({
   open_items: await tx.q(`SELECT oi.*, p.name AS partner_name, s.job_no FROM open_items oi
     JOIN partners p ON p.id=oi.partner_id LEFT JOIN shipments s ON s.id=oi.shipment_id
-    WHERE oi.status <> 'CLOSED' AND ($1::text IS NULL OR oi.item_type=$1) ORDER BY oi.due_date`, [q.type || null]),
+    WHERE oi.status <> 'CLOSED' AND ($1::text IS NULL OR oi.item_type=$1) AND ($2::int IS NULL OR oi.office_id=$2) ORDER BY oi.due_date`, [q.type || null, num(q.office_id)]),
   advances: await tx.q(`SELECT a.*, p.name AS partner_name FROM settlement_advances a JOIN partners p ON p.id=a.partner_id
-    WHERE a.status <> 'CLOSED' ORDER BY a.id`),
-  settlements: await tx.q(`SELECT s.*, p.name AS partner_name FROM settlements s LEFT JOIN partners p ON p.id=s.partner_id ORDER BY s.id DESC LIMIT 50`),
+    WHERE a.status <> 'CLOSED' AND ($1::int IS NULL OR a.office_id=$1) ORDER BY a.id`, [num(q.office_id)]),
+  settlements: await tx.q(`SELECT s.*, p.name AS partner_name FROM settlements s LEFT JOIN partners p ON p.id=s.partner_id
+    WHERE ($1::int IS NULL OR s.office_id=$1) ORDER BY s.id DESC LIMIT 50`, [num(q.office_id)]),
 }));
-POST('/api/settlements/preview', async (tx, b) => previewSettlement(tx, b));
+POST('/api/settlements/preview', async (tx, b, q, user) => previewSettlement(tx, b, user));
 POST('/api/settlements', async (tx, b, q, user) => postSettlement(tx, b, user));
 POST('/api/settlements/:id/approve', async (tx, b, q, user) => {
   const st = await tx.one('SELECT * FROM settlements WHERE id=$1', [num(q.id)]);
   if (!st) fail(404, 'settlement not found');
+  assertOffice(user, st.office_id, `settlement ${st.settlement_no}`);
   const v = await tryApproveParked(tx, st.voucher_id, user);
   if (v.status === 'POSTED') await tx.run(`UPDATE settlements SET status='POSTED', posted_at=now() WHERE id=$1`, [st.id]);
   return { settlement_id: st.id, settlement_no: st.settlement_no, status: v.status === 'POSTED' ? 'POSTED' : st.status, voucher: v.voucher_no };
 });
 POST('/api/advances/:id/apply', async (tx, b, q, user) => applyAdvance(tx, { ...b, advance_id: num(q.id) }, user));
-GET('/api/settlements/:id', async (tx, b, q) => {
+GET('/api/settlements/:id', async (tx, b, q, user) => {
   const st = await tx.one(`SELECT s.*, p.name AS partner_name, o.code AS office_code FROM settlements s
     LEFT JOIN partners p ON p.id=s.partner_id JOIN offices o ON o.id=s.office_id WHERE s.id=$1`, [num(q.id)]);
   if (!st) fail(404, 'settlement not found');
+  assertOffice(user, st.office_id, `settlement ${st.settlement_no}`);
   return { settlement: st, allocations: await tx.q('SELECT * FROM settlement_allocations WHERE settlement_id=$1 ORDER BY id', [st.id]), adjustments: await tx.q('SELECT * FROM settlement_adjustments WHERE settlement_id=$1 ORDER BY id', [st.id]) };
 });
 
@@ -572,9 +603,9 @@ GET('/api/settlements/:id', async (tx, b, q) => {
 POST('/api/interoffice/charge', async (tx, b, q, user) => interOfficeCharge(tx, b, user));
 POST('/api/interoffice/settle', async (tx, b, q, user) => interOfficeSettle(tx, b, user));
 GET('/api/interoffice/reconciliation', async (tx, b, q) => interOfficeReconciliation(tx, q));
-GET('/api/subagents/:id/soa', async (tx, b, q) => subAgentSoa(tx, q.id, q.as_of || today()));
+GET('/api/subagents/:id/soa', async (tx, b, q) => subAgentSoa(tx, q.id, q.as_of || today(), num(q.office_id)));
 POST('/api/subagents/:id/netting', async (tx, b, q, user) => netSubAgentSoa(tx, q.id, user, b));
-GET('/api/subagents/:id/profit-share', async (tx, b, q) => profitShare(tx, num(q.shipment_id), q.id));
+GET('/api/subagents/:id/profit-share', async (tx, b, q, user) => profitShare(tx, num(q.shipment_id), q.id, user));
 GET('/api/subagents', async (tx) => ({
   partners: await tx.q(`SELECT * FROM partners WHERE is_dual_role=TRUE ORDER BY code`),
 }));
@@ -584,14 +615,14 @@ POST('/api/logistics/milestones', async (tx, b, q, user) => postLogisticsMilesto
 POST('/api/logistics/container-operations', async (tx, b, q, user) => postContainerOperation(tx, b, user));
 GET('/api/logistics/container-operations', async (tx, b, q) => ({
   operations: await tx.q(
-    `SELECT o.*, s.job_no FROM wh_operations o JOIN shipments s ON s.id=o.shipment_id ORDER BY o.id DESC LIMIT $1`,
-    [num(q.limit, 100)]
+    `SELECT o.*, s.job_no FROM wh_operations o JOIN shipments s ON s.id=o.shipment_id WHERE ($2::int IS NULL OR s.office_id=$2) ORDER BY o.id DESC LIMIT $1`,
+    [num(q.limit, 100), num(q.office_id)]
   ),
 }));
 POST('/api/logistics/documents', async (tx, b, q, user) => updateShippingDocuments(tx, b, user));
 POST('/api/logistics/trade-documents', async (tx, b, q, user) => createTradeDocument(tx, b, user));
 GET('/api/logistics/trade-documents', async (tx, b, q) => ({
-  documents: await listTradeDocuments(tx, num(q.limit, 100)),
+  documents: await listTradeDocuments(tx, num(q.limit, 100), num(q.office_id)),
 }));
 
 // ---------------------------------------------------------------- CONTAINER MANAGEMENT
@@ -604,7 +635,7 @@ GET('/api/containers/movements', async (tx, b, q) => ({ movements: await listMov
 POST('/api/containers/tasks', async (tx, b, q, user) => createTask(tx, b, user));
 GET('/api/containers/tasks', async (tx, b, q) => ({ tasks: await listTasks(tx, q) }));
 POST('/api/containers/tasks/:id/status', async (tx, b, q, user) => setTaskStatus(tx, q.id, b, user));
-GET('/api/containers/branch-summary', async (tx) => ({ branches: await branchSummary(tx) }));
+GET('/api/containers/branch-summary', async (tx, b, q) => ({ branches: await branchSummary(tx, num(q.office_id)) }));
 
 // ---------------------------------------------------------------- CONTAINER OWNERS / REFUNDS
 POST('/api/containers/owners', async (tx, b, q, user) => registerOwner(tx, b, user));
@@ -634,7 +665,7 @@ app.get('/api/containers/export', async (req, reply) => {
       if (!user) { const e = new Error('AUTH_REQUIRED: sign in to access this resource'); e.status = 401; throw e; }
       const perm = permissionFor('GET', '/api/containers/export');
       if (!can(user.role, perm)) { const e = new Error(`FORBIDDEN: role ${user.role} cannot GET /api/containers/export`); e.status = 403; throw e; }
-      return containerRegisterCsv(tx, q);
+      return containerRegisterCsv(tx, officeScoped(user) ? { ...q, office_id: Number(user.office_id) } : q);
     });
     reply.header('Content-Disposition', `attachment; filename="${out.filename}"`);
     reply.header('Content-Length', Buffer.byteLength(out.csv, 'utf8'));
@@ -655,7 +686,8 @@ app.get('/api/containers/owner-statement/export', async (req, reply) => {
       if (!user) { const e = new Error('AUTH_REQUIRED: sign in to access this resource'); e.status = 401; throw e; }
       const perm = permissionFor('GET', '/api/containers/owner-statement/export');
       if (!can(user.role, perm)) { const e = new Error(`FORBIDDEN: role ${user.role} cannot GET /api/containers/owner-statement/export`); e.status = 403; throw e; }
-      return format === 'csv' ? ownerStatementCsv(tx, q) : ownerStatementHtml(tx, q);
+      const q2 = officeScoped(user) ? { ...q, office_id: Number(user.office_id) } : q;
+      return format === 'csv' ? ownerStatementCsv(tx, q2) : ownerStatementHtml(tx, q2);
     });
     if (format === 'csv') {
       reply.header('Content-Disposition', `attachment; filename="${out.filename}"`);
@@ -673,16 +705,16 @@ app.get('/api/containers/owner-statement/export', async (req, reply) => {
 POST('/api/containers/lease-accrual', async (tx, b, q, user) => postLeaseAccrual(tx, b, user));
 GET('/api/containers/lease-accrual', async (tx, b, q) => previewLeaseAccrual(tx, q));
 GET('/api/containers/lease-accrual/report', async (tx, b, q) => leaseAccrualReport(tx, q));
-GET('/api/containers/agent-stock', async (tx) => ({ agents: await agentStockReport(tx) }));
+GET('/api/containers/agent-stock', async (tx, b, q) => ({ agents: await agentStockReport(tx, num(q.office_id)) }));
 GET('/api/containers/global-stock', async (tx, b, q) => globalStockReport(tx, q));
 GET('/api/containers/booking-projection', async (tx, b, q) => bookingProjection(tx, q));
-GET('/api/containers/movement-status', async (tx) => ({ containers: await movementStatusReport(tx) }));
+GET('/api/containers/movement-status', async (tx, b, q) => ({ containers: await movementStatusReport(tx, num(q.office_id)) }));
 GET('/api/containers/partner-history', async (tx, b, q) => ({ history: await listPartnerHistory(tx, q) }));
 GET('/api/containers/owner-containers', async (tx, b, q) => ({ containers: await listOwnerContainers(tx, q) }));
 POST('/api/containers/attach', async (tx, b, q, user) => attachContainerToJob(tx, b, user));
 POST('/api/containers/backfill', async (tx, b, q, user) => ({ registered: await backfillContainerRegisters(tx, user) }));
 POST('/api/containers/journey/start', async (tx, b, q, user) => startContainerJourney(tx, b, user));
-GET('/api/containers/journey/:id', async (tx, b, q) => containerJourney(tx, q.id));
+GET('/api/containers/journey/:id', async (tx, b, q, user) => containerJourney(tx, q.id, user));
 
 // ---------------------------------------------------------------- ACQUISITION COST POSTING / ONE-WAY DROP-OFF
 GET('/api/containers/acquisition-cost', async (tx, b, q) => acquisitionCostRegister(tx, q));
@@ -697,8 +729,8 @@ POST('/api/containers/damage-repairs', async (tx, b, q, user) => createDamageRep
 POST('/api/containers/damage-repairs/:id/post', async (tx, b, q, user) => postDamageRepair(tx, q.id, b, user));
 POST('/api/containers/damage-repairs/:id/approve', async (tx, b, q, user) => approveDamageRepair(tx, q.id, b, user));
 POST('/api/containers/damage-repairs/:id/reject', async (tx, b, q, user) => rejectDamageRepair(tx, q.id, b, user));
-GET('/api/containers/damage-approvals', async (tx) => ({ pending: await listPendingDamageApprovals(tx), threshold_usd: fmt(await damageApprovalThreshold(tx)) }));
-GET('/api/containers/damage-summary', async (tx) => damageSummaryReport(tx));
+GET('/api/containers/damage-approvals', async (tx, b, q) => ({ pending: await listPendingDamageApprovals(tx, num(q.office_id)), threshold_usd: fmt(await damageApprovalThreshold(tx)) }));
+GET('/api/containers/damage-summary', async (tx, b, q) => damageSummaryReport(tx, num(q.office_id)));
 
 // ---------------------------------------------------------------- DEMURRAGE / DETENTION SLABS
 GET('/api/containers/det-slabs', async (tx, b, q) => ({
@@ -716,24 +748,24 @@ POST('/api/containers/det-applications/:id/invoice', async (tx, b, q, user) => i
 POST('/api/containers/det-applications/:id/waive', async (tx, b, q, user) => requestDetentionWaiver(tx, q.id, b, user));
 POST('/api/containers/det-applications/:id/waive/approve', async (tx, b, q, user) => approveDetentionWaiver(tx, q.id, b, user));
 POST('/api/containers/det-applications/:id/waive/reject', async (tx, b, q, user) => rejectDetentionWaiver(tx, q.id, b, user));
-GET('/api/containers/det-waivers', async (tx, b, q) => ({ pending: await listPendingWaivers(tx), audit: await listWaiverAudit(tx, q) }));
+GET('/api/containers/det-waivers', async (tx, b, q) => ({ pending: await listPendingWaivers(tx, num(q.office_id)), audit: await listWaiverAudit(tx, q) }));
 
 // ---------------------------------------------------------------- WMS / FLEET / PAYROLL / ADJUSTMENTS
 POST('/api/wms/receipts', async (tx, b, q, user) => wmsReceipt(tx, b, user));
-GET('/api/wms/receipts', async (tx, b, q) => ({ receipts: await tx.q(`SELECT r.*, s.job_no FROM wh_receipts r JOIN shipments s ON s.id=r.shipment_id ORDER BY r.id DESC LIMIT $1`, [num(q.limit, 100)]) }));
+GET('/api/wms/receipts', async (tx, b, q) => ({ receipts: await tx.q(`SELECT r.*, s.job_no FROM wh_receipts r JOIN shipments s ON s.id=r.shipment_id WHERE ($2::int IS NULL OR s.office_id=$2) ORDER BY r.id DESC LIMIT $1`, [num(q.limit, 100), num(q.office_id)]) }));
 POST('/api/wms/storage/quote', async (tx, b) => wmsStorageQuote(tx, num(b.receipt_id), b.release_date));
 POST('/api/wms/storage/post', async (tx, b, q, user) => wmsPostStorage(tx, num(b.receipt_id), b.release_date, user, b));
 POST('/api/demurrage/quote', async (tx, b) => demurrageQuote(tx, b));
 POST('/api/fleet/trips', async (tx, b, q, user) => postFleetTrip(tx, b, user));
-GET('/api/fleet/trips', async (tx) => ({ trips: await tx.q('SELECT * FROM fleet_trips ORDER BY id DESC LIMIT 100') }));
+GET('/api/fleet/trips', async (tx, b, q) => ({ trips: await tx.q('SELECT * FROM fleet_trips WHERE ($1::int IS NULL OR office_id=$1) ORDER BY id DESC LIMIT 100', [num(q.office_id)]) }));
 POST('/api/payroll', async (tx, b, q, user) => postPayroll(tx, b, user));
-GET('/api/payroll', async (tx) => ({ runs: await tx.q('SELECT * FROM payroll_runs ORDER BY id DESC LIMIT 100') }));
+GET('/api/payroll', async (tx, b, q) => ({ runs: await tx.q('SELECT * FROM payroll_runs WHERE ($1::int IS NULL OR office_id=$1) ORDER BY id DESC LIMIT 100', [num(q.office_id)]) }));
 POST('/api/credit-notes', async (tx, b, q, user) => postCreditNote(tx, b, user));
 POST('/api/fx-revaluation', async (tx, b, q, user) => fxRevaluation(tx, b, user));
 
 // ---------------------------------------------------------------- BANK RECONCILIATION
 POST('/api/bank/statements', async (tx, b, q, user) => {
-  const office = await tx.one('SELECT * FROM offices WHERE id=$1', [num(b.office_id) || 1]);
+  const office = await tx.one('SELECT * FROM offices WHERE id=$1', [scopeOffice(user) || num(b.office_id) || 1]);
   const st = await tx.one(
     `INSERT INTO bank_statements(statement_no, office_id, bank_account_code, account_number, currency,
        opening_balance, closing_balance, statement_date, status, created_by)
@@ -747,12 +779,14 @@ POST('/api/bank/statements', async (tx, b, q, user) => {
   }
   return st;
 });
-GET('/api/bank/statements', async (tx) => ({ statements: await tx.q('SELECT * FROM bank_statements ORDER BY id DESC LIMIT 100') }));
-GET('/api/bank/statements/:id', async (tx, b, q) => ({
-  statement: await tx.one('SELECT * FROM bank_statements WHERE id=$1', [num(q.id)]),
-  lines: await tx.q('SELECT * FROM bank_statement_lines WHERE statement_id=$1 ORDER BY id', [num(q.id)]),
-}));
-POST('/api/bank/statements/:id/reconcile', async (tx, b, q) => autoReconcile(tx, { statement_id: num(q.id), ...b }));
+GET('/api/bank/statements', async (tx, b, q) => ({ statements: await tx.q('SELECT * FROM bank_statements WHERE ($1::int IS NULL OR office_id=$1) ORDER BY id DESC LIMIT 100', [num(q.office_id)]) }));
+GET('/api/bank/statements/:id', async (tx, b, q, user) => {
+  const st = await tx.one('SELECT * FROM bank_statements WHERE id=$1', [num(q.id)]);
+  if (!st) fail(404, 'bank statement not found');
+  assertOffice(user, st.office_id, `bank statement ${st.statement_no}`);
+  return { statement: st, lines: await tx.q('SELECT * FROM bank_statement_lines WHERE statement_id=$1 ORDER BY id', [st.id]) };
+});
+POST('/api/bank/statements/:id/reconcile', async (tx, b, q, user) => autoReconcile(tx, { ...b, statement_id: num(q.id) }, user));
 POST('/api/bank/parse', async (tx, b) => parseBankStatement(String(b.text || '')));
 
 // ---------------------------------------------------------------- REPORTS / DASHBOARD
@@ -763,16 +797,44 @@ GET('/api/reports/cash-flow', async (tx, b, q) => cashFlow(tx, q));
 GET('/api/reports/shipment-profitability', async (tx, b, q) => shipmentProfitability(tx, q));
 GET('/api/reports/aging', async (tx, b, q) => arApAging(tx, q));
 GET('/api/reports/tax', async (tx, b, q) => taxVatRegister(tx, q));
-GET('/api/reports/consolidation', async (tx, b, q) => consolidation(tx, q));
-GET('/api/anomalies', async (tx) => ({ anomalies: await anomalies(tx) }));
-GET('/api/dashboard', async (tx, b, q) => {
+GET('/api/reports/consolidation', async (tx, b, q, user) => {
+  // Group-consolidated financials span every office: ADMIN (or unscoped accounts) only.
+  if (officeScoped(user)) fail(403, `OFFICE_SCOPE: consolidated group report is restricted to ADMIN (your booked office is ${user.office_id})`);
+  return consolidation(tx, q);
+});
+GET('/api/anomalies', async (tx, b, q) => ({ anomalies: await anomalies(tx, num(q.office_id)) }));
+/** Office-level performance dashboard: one row per office (revenue, GP, margin, open AR, jobs, anomalies). */
+async function officePerformance(tx, f, user) {
+  const own = scopeOffice(user);
+  const offices = own != null
+    ? await tx.q('SELECT id, code, name, base_currency, city, country FROM offices WHERE id=$1', [own])
+    : await tx.q('SELECT id, code, name, base_currency, city, country FROM offices ORDER BY id');
+  const rows = [];
+  for (const o of offices) {
+    const of = { from: f.from, to: f.to, office_id: o.id, currency: o.base_currency || f.currency };
+    const [pl, ar, jobs, flags] = await Promise.all([
+      profitAndLoss(tx, of), arApAging(tx, { ...of, type: 'AR' }), shipmentProfitability(tx, of), anomalies(tx, o.id),
+    ]);
+    const rev = Number(pl.totals.revenue || 0), gp = Number(pl.totals.gross_profit || 0);
+    rows.push({
+      office_id: o.id, office_code: o.code, office_name: o.name, base_currency: o.base_currency, city: o.city, country: o.country,
+      revenue: pl.totals.revenue, cogs: pl.totals.cogs, gross_profit: pl.totals.gross_profit, opex: pl.totals.opex, net_profit: pl.totals.net_profit,
+      gross_margin_pct: rev ? Number(((gp / rev) * 100).toFixed(2)) : null,
+      open_ar: ar.total_usd, shipments_count: (jobs.shipments || []).length,
+      shipment_margin_usd: jobs.totals_usd?.margin_usd ?? '0', anomalies: Array.isArray(flags) ? flags.length : 0,
+    });
+  }
+  return { basis: 'USD', from: f.from || '1900-01-01', to: f.to || today(), scope: own != null ? 'office' : 'group', offices: rows };
+}
+GET('/api/dashboard/offices', async (tx, b, q, user) => officePerformance(tx, { from: q.from, to: q.to }, user));
+GET('/api/dashboard', async (tx, b, q, user) => {
   const f = { from: q.from, to: q.to, office_id: num(q.office_id), shipment_id: num(q.shipment_id), currency: q.currency };
-  const [tb, pl, bs, ar, ap, profit, flags] = await Promise.all([
+  const [tb, pl, bs, ar, ap, profit, flags, perf] = await Promise.all([
     trialBalance(tx, f), profitAndLoss(tx, f), balanceSheet(tx, f),
     arApAging(tx, { ...f, type: 'AR' }), arApAging(tx, { ...f, type: 'AP' }),
-    shipmentProfitability(tx, f), anomalies(tx),
+    shipmentProfitability(tx, f), anomalies(tx, num(q.office_id)), officePerformance(tx, { from: q.from, to: q.to }, user),
   ]);
-  return { trial_balance: tb.totals, profit_and_loss: pl.totals, balance_sheet: bs.totals, ar_aging: ar.buckets, ap_aging: ap.buckets, shipment_profitability: profit.totals_usd, anomalies: flags };
+  return { trial_balance: tb.totals, profit_and_loss: pl.totals, balance_sheet: bs.totals, ar_aging: ar.buckets, ap_aging: ap.buckets, shipment_profitability: profit.totals_usd, anomalies: flags, offices: perf.offices, office_scope: perf.scope };
 });
 
 // ---------------------------------------------------------------- AI LAYER
@@ -804,11 +866,13 @@ app.post('/api/ai/extract', async (req, reply) => {
     return { document_id: doc.id, text_preview: text.slice(0, 4000), ...extracted, fields: await tx.q('SELECT * FROM ai_extractions WHERE document_id=$1 ORDER BY id', [doc.id]) };
   });
 });
-GET('/api/ai/documents', async (tx) => ({ documents: await tx.q('SELECT id, filename, doc_type, status, confidence, created_at FROM ai_documents ORDER BY id DESC LIMIT 100') }));
-GET('/api/ai/documents/:id', async (tx, b, q) => ({
-  document: await tx.one('SELECT * FROM ai_documents WHERE id=$1', [num(q.id)]),
-  fields: await tx.q('SELECT * FROM ai_extractions WHERE document_id=$1 ORDER BY id', [num(q.id)]),
-}));
+GET('/api/ai/documents', async (tx, b, q, user) => ({ documents: await tx.q(`SELECT id, filename, doc_type, status, confidence, created_at FROM ai_documents WHERE ($1::int IS NULL OR created_by=$1) ORDER BY id DESC LIMIT 100`, [officeScoped(user) ? user.id : null]) }));
+GET('/api/ai/documents/:id', async (tx, b, q, user) => {
+  const document = await tx.one('SELECT * FROM ai_documents WHERE id=$1', [num(q.id)]);
+  if (!document) fail(404, 'document not found');
+  if (officeScoped(user) && document.created_by !== user.id) fail(403, 'OFFICE_SCOPE: document was uploaded by another user');
+  return { document, fields: await tx.q('SELECT * FROM ai_extractions WHERE document_id=$1 ORDER BY id', [document.id]) };
+});
 POST('/api/ai/draft', async (tx, b, q, user) => copilot(tx, String(b.text || ''), user));
 POST('/api/ai/confirm', async (tx, b, q, user) => copilotConfirm(tx, b.draft || b, user));
 GET('/api/ai/status', async () => aiStatus(), { public: true });

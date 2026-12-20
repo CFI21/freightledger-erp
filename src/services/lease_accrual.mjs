@@ -10,6 +10,7 @@ import { dec, fmt, today, toIsoDate, addDays, daysBetween } from '../core/dec.mj
 import { fail } from '../core/db.mjs';
 import { getOffice } from '../core/masters.mjs';
 import { createOwnerCharge } from './container_owners.mjs';
+import { officeScoped } from '../core/scope.mjs';
 
 const intOrNull = (v) => (v === '' || v === undefined || v === null ? null : Number(v));
 const upperOr = (v, fallback) => (v ? String(v).toUpperCase() : fallback);
@@ -142,7 +143,7 @@ export async function postLeaseAccrual(tx, p = {}, user) {
   if (bounds.future_month) fail(422, `period ${period} is in the future`);
   const rows = await leasedCandidates(tx, { period, owner_id: p.owner_id, container_id: p.container_id });
   const currency = upperOr(p.currency, null);
-  const office = p.office_id ? await getOffice(tx, p.office_id) : null;
+  const office = officeScoped(user) ? await getOffice(tx, Number(user.office_id)) : (p.office_id ? await getOffice(tx, p.office_id) : null);
   const posted = [];
   const skipped = [];
   for (const r of rows) {
@@ -202,6 +203,7 @@ export async function postLeaseAccrual(tx, p = {}, user) {
 export async function leaseAccrualReport(tx, q = {}) {
   const ownerId = intOrNull(q.owner_id);
   const period = q.period ? normalisePeriod(q.period) : null;
+  const officeId = q.office_id === undefined || q.office_id === null || q.office_id === '' ? null : Number(q.office_id);
   const accruals = await tx.q(
     `SELECT la.*, o.owner_code, c.container_no, s.job_no, p.code agent_code, ch.status charge_status, ch.settled_amount
        FROM cntr_lease_accruals la
@@ -212,8 +214,9 @@ export async function leaseAccrualReport(tx, q = {}) {
        LEFT JOIN cntr_owner_charges ch ON ch.id = la.charge_id
       WHERE ($1::int IS NULL OR la.owner_id = $1)
         AND ($2::text IS NULL OR la.period = $2)
+        AND ($4::int IS NULL OR la.office_id = $4)
       ORDER BY la.period DESC, la.id DESC LIMIT $3`,
-    [ownerId, period, Number(q.limit) || 200]
+    [ownerId, period, Number(q.limit) || 200, officeId]
   );
   const charged = await tx.q(
     `SELECT ch.*, o.owner_code, c.container_no, s.job_no
@@ -223,8 +226,9 @@ export async function leaseAccrualReport(tx, q = {}) {
        LEFT JOIN shipments s ON s.id = ch.shipment_id
       WHERE ch.charge_type = 'LEASE_RENT' AND ch.direction = 'TO_OWNER'
         AND ($1::int IS NULL OR ch.owner_id = $1)
+        AND ($3::int IS NULL OR ch.office_id = $3)
       ORDER BY ch.id DESC LIMIT $2`,
-    [ownerId, Number(q.limit) || 200]
+    [ownerId, Number(q.limit) || 200, officeId]
   );
   const byPeriod = {};
   for (const a of accruals) {
@@ -255,14 +259,15 @@ export async function leaseAccrualReport(tx, q = {}) {
 }
 
 /** Lease accrued vs charged block for the owner statement. */
-export async function leaseSummaryForOwner(tx, ownerId) {
+export async function leaseSummaryForOwner(tx, ownerId, officeId = null) {
+  const only = officeId == null ? null : Number(officeId);
   const accruals = await tx.q(
     `SELECT la.period, COUNT(*)::int containers, COALESCE(SUM(la.days),0)::int days, COALESCE(SUM(la.amount),0) amount,
             COALESCE(SUM(CASE WHEN ch.status IN ('OPEN','PARTIAL') THEN ch.amount - ch.settled_amount ELSE 0 END),0) outstanding,
             COALESCE(SUM(CASE WHEN ch.status='SETTLED' THEN ch.amount ELSE 0 END),0) paid
        FROM cntr_lease_accruals la LEFT JOIN cntr_owner_charges ch ON ch.id = la.charge_id
-      WHERE la.owner_id = $1 GROUP BY la.period ORDER BY la.period DESC`,
-    [ownerId]
+      WHERE la.owner_id = $1 AND ($2::int IS NULL OR la.office_id = $2) GROUP BY la.period ORDER BY la.period DESC`,
+    [ownerId, only]
   );
   const accrued = accruals.reduce((s, r) => s + dec(r.amount), 0n);
   const outstanding = accruals.reduce((s, r) => s + dec(r.outstanding), 0n);
@@ -270,9 +275,9 @@ export async function leaseSummaryForOwner(tx, ownerId) {
   const manual = await tx.one(
     `SELECT COALESCE(SUM(ch.amount),0) amount, COALESCE(SUM(ch.amount - ch.settled_amount),0) outstanding, COUNT(*)::int n
        FROM cntr_owner_charges ch
-      WHERE ch.owner_id=$1 AND ch.charge_type='LEASE_RENT' AND ch.direction='TO_OWNER'
+      WHERE ch.owner_id=$1 AND ch.charge_type='LEASE_RENT' AND ch.direction='TO_OWNER' AND ($2::int IS NULL OR ch.office_id=$2)
         AND NOT EXISTS (SELECT 1 FROM cntr_lease_accruals la WHERE la.charge_id = ch.id)`,
-    [ownerId]
+    [ownerId, only]
   );
   return {
     accrued: fmt(accrued),

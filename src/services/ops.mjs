@@ -7,11 +7,15 @@ import { checkCredit, assertCreditOk, computeCreditExposure } from '../core/cred
 import { emitEvent } from './events.mjs';
 import { attachContainerToJob, parseContainerNumbers, normalizeContainerList, postMovement } from './containers.mjs';
 import { priceJobFromRateCards, estimateAmounts } from './rate_cards.mjs';
+import { officeScoped, assertOffice } from '../core/scope.mjs';
+
+// Per-office scoping: a non-ADMIN user booked to an office always writes into that office.
+const pinOfficeId = (user, requested) => (officeScoped(user) ? Number(user.office_id) : requested);
 
 // ---------------------------------------------------------------- QUOTES
 export async function createQuote(tx, p, user) {
   const customer = await getPartner(tx, p.customer_id);
-  const office = await getOffice(tx, p.office_id || customer.office_id || 1);
+  const office = await getOffice(tx, pinOfficeId(user, p.office_id) || customer.office_id || 1);
   if (!customer.code || !p.service_type) fail(422, 'customer_id and service_type required');
   const exposure = await checkCredit(tx, customer.id, p.est_sell || 0);
   const n = await tx.val(`SELECT COUNT(*)::int FROM quotes`);
@@ -26,6 +30,7 @@ export async function createQuote(tx, p, user) {
 export async function acceptQuote(tx, quoteId, user, opts = {}) {
   const q = await tx.one(`SELECT * FROM quotes WHERE id=$1`, [quoteId]);
   if (!q) fail(404, 'quote not found');
+  assertOffice(user, q.office_id, `quote ${q.quote_no}`);
   if (q.status === 'ACCEPTED') fail(409, 'quote already accepted');
   const customer = await getPartner(tx, q.customer_id);
   const exposure = await checkCredit(tx, customer.id, q.est_sell);
@@ -47,7 +52,7 @@ export async function acceptQuote(tx, quoteId, user, opts = {}) {
 // ---------------------------------------------------------------- SHIPMENT SETUP
 export async function createShipment(tx, p, user) {
   const customer = await getPartner(tx, p.customer_id);
-  const office = await getOffice(tx, p.office_id || customer.office_id || 1);
+  const office = await getOffice(tx, pinOfficeId(user, p.office_id) || customer.office_id || 1);
   const n = await tx.val(`SELECT COUNT(*)::int FROM shipments`);
   const jobNo = p.job_no || `SHP-${3001 + Number(n)}`;
   const s = await tx.one(
@@ -61,6 +66,7 @@ export async function createShipment(tx, p, user) {
 /** Add an Estimated charge line (SELL estimated revenue or COST estimated buy rate). */
 export async function addShipmentCharge(tx, shipmentIdOrJob, c, user) {
   const s = await getShipment(tx, shipmentIdOrJob);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const cc = await tx.one(`SELECT * FROM charge_codes WHERE code=$1`, [c.charge_code]);
   if (!cc) fail(422, `unknown charge_code ${c.charge_code}`);
   const layer = c.layer || 'SELL';
@@ -114,6 +120,7 @@ async function registerJobContainers(tx, shipment, p, user) {
 
 export async function createBooking(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const customer = await getPartner(tx, s.customer_id);
   // exposure includes unbilled WIP of this job (sell estimated) + new quote value if any
   const exposure = await checkCredit(tx, customer.id, p.new_exposure || '0');
@@ -162,7 +169,7 @@ export async function createFreightBooking(tx, p, user) {
   if (mode === 'SEA' && !['OCEAN_FCL', 'OCEAN_LCL'].includes(serviceType)) fail(422, 'sea jobs require OCEAN_FCL or OCEAN_LCL');
 
   const customer = await getPartner(tx, p.customer_id);
-  const office = await getOffice(tx, p.office_id || customer.office_id || 1);
+  const office = await getOffice(tx, pinOfficeId(user, p.office_id) || customer.office_id || 1);
   const carrierId = p.carrier_id || null;
   const bookingDate = p.booking_date || today();
   const ym = String(bookingDate).replace(/-/g, '').slice(0, 6);
@@ -320,6 +327,7 @@ export async function createFreightBooking(tx, p, user) {
 /** Credit gate for Delivery Order release. */
 export async function releaseDo(tx, shipmentIdOrJob, user, opts = {}) {
   const s = await getShipment(tx, shipmentIdOrJob);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const exposure = await checkCredit(tx, s.customer_id, '0');
   if (exposure.exceeded && !(opts.override && ['MANAGER', 'ADMIN'].includes(user?.role))) {
     fail(403, `CREDIT_BLOCK: DO release for ${s.job_no} blocked. Exposure ${exposure.total_exposure} exceeds limit ${exposure.credit_limit}. Manager override required.`, { code: 'CREDIT_BLOCK', credit: exposure });
@@ -333,6 +341,7 @@ export async function releaseDo(tx, shipmentIdOrJob, user, opts = {}) {
 /** WMS: receive cargo, compute storage-days slab billing on release, demurrage/detention slabs. */
 export async function wmsReceipt(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const n = await tx.val(`SELECT COUNT(*)::int FROM wh_receipts`);
   const r = await tx.one(
     `INSERT INTO wh_receipts(receipt_no, shipment_id, warehouse, goods_desc, pallets, cbm, weight_kg, qty_pieces, received_at, free_days, storage_rate)
@@ -367,6 +376,7 @@ export async function wmsStorageQuote(tx, receiptId, releaseDate) {
 export async function wmsPostStorage(tx, receiptId, releaseDate, user, opts = {}) {
   const q = await wmsStorageQuote(tx, receiptId, releaseDate);
   const s = await getShipment(tx, q.shipment_id);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   if (dec(q.total) <= 0n) return { ...q, posted: false, reason: 'within free time' };
   // COGS actual (warehouse handling cost) + SELL billable (storage revenue), both pushed via events
   const voucher = await createPostedVoucher(tx, { voucher_type: 'JOURNAL', voucher_date: releaseDate || today(), office_id: s.office_id, currency: s.currency, fx_rate: fmtRate(s.exchange_rate_cust), description: `WMS storage billing ${q.receipt_no} - ${s.job_no}`, source_module: 'WMS', source_ref: q.receipt_no, shipment_id: s.id, created_by: user?.id }, [
@@ -400,7 +410,8 @@ export async function demurrageQuote(tx, { applies_to = 'DEMURRAGE', units = 1, 
 export async function postFleetTrip(tx, p, user) {
   return idempotent(tx, p.idempotency_key, 'fleet-trip', async () => {
     const s = p.shipment_id ? await getShipment(tx, p.shipment_id) : null;
-    const office = await getOffice(tx, p.office_id || s?.office_id || 1);
+    if (s) assertOffice(user, s.office_id, `job ${s.job_no}`);
+    const office = await getOffice(tx, pinOfficeId(user, p.office_id) || s?.office_id || 1);
     const fuel = dec(p.fuel_cost || 0), toll = dec(p.toll_cost || 0), perDiem = dec(p.per_diem || 0), other = dec(p.other_cost || 0);
     const total = fuel + toll + perDiem + other;
     const ccy = p.currency || office.base_currency || 'AED';
@@ -436,7 +447,7 @@ export async function postFleetTrip(tx, p, user) {
 
 /** Monthly branch payroll run -> Dr Salaries / Cr Net Pay Payable / Cr Deductions (Sub-Office GL). */
 export async function postPayroll(tx, p, user) {
-  const office = await getOffice(tx, p.office_id);
+  const office = await getOffice(tx, pinOfficeId(user, p.office_id));
   const gross = dec(p.gross_salary || 0), allow = dec(p.allowances || 0), ded = dec(p.deductions || 0);
   const net = gross + allow - ded;
   if (gross + allow <= 0n) fail(422, 'payroll amounts required');
@@ -460,11 +471,12 @@ export async function postPayroll(tx, p, user) {
 // ---------------------------------------------------------------- AR CREDIT NOTE & AP DEBIT NOTE
 export async function postCreditNote(tx, p, user) {
   const s = p.shipment_id ? await getShipment(tx, p.shipment_id) : null;
+  if (s) assertOffice(user, s.office_id, `job ${s.job_no}`);
   const amt = dec(p.amount);
   if (amt <= 0n) fail(422, 'amount must be > 0');
   const ccy = p.currency || s?.currency || 'USD';
   const fx = fmtRate(p.fx_rate || s?.exchange_rate_cust || '1');
-  const officeId = p.office_id || s?.office_id || 1;
+  const officeId = pinOfficeId(user, p.office_id) || s?.office_id || 1;
   const lines = [
     { account_code: p.revenue_account || '4190', debit: fmt(amt), credit: '0', partner_id: p.partner_id || s?.customer_id || null, shipment_id: s?.id || null, description: `Credit note - ${p.reason || ''}` },
     { account_code: p.ar_account || '1100', debit: '0', credit: fmt(amt), partner_id: p.partner_id || s?.customer_id || null, shipment_id: s?.id || null, description: `Credit note ${p.cn_no || ''}` },
@@ -481,7 +493,8 @@ export async function postCreditNote(tx, p, user) {
 /** Period-end unrealised FX revaluation on open AR/AP items (per partner/currency). */
 export async function fxRevaluation(tx, { period, closing_rates, office_id }, user) {
   // closing_rates: { USD: 1, AED: 3.6725, ... } foreign units per 1 USD
-  const rows = await tx.q(`SELECT * FROM open_items WHERE status <> 'CLOSED'`);
+  const fOffice = officeScoped(user) ? Number(user.office_id) : (office_id === undefined || office_id === null || office_id === '' ? null : Number(office_id));
+  const rows = await tx.q(`SELECT * FROM open_items WHERE status <> 'CLOSED' AND ($1::int IS NULL OR office_id=$1)`, [fOffice]);
   const byCcy = {};
   for (const r of rows) {
     if (r.currency === 'USD') continue;
@@ -504,14 +517,15 @@ export async function fxRevaluation(tx, { period, closing_rates, office_id }, us
     const lines = net > 0n
       ? [{ account_code: '1100', debit: fmt(totalAbs), credit: '0', description: `Unrealised FX gain on ${ccy} balances` }, { account_code: '8110', debit: '0', credit: fmt(totalAbs), description: `Unrealised FX revaluation ${ccy}` }]
       : [{ account_code: '8110', debit: fmt(totalAbs), credit: '0', description: `Unrealised FX revaluation ${ccy}` }, { account_code: '2100', debit: '0', credit: fmt(totalAbs), description: `Unrealised FX loss on ${ccy} balances` }];
-    const vl = await createPostedVoucher(tx, { voucher_type: 'FX_REVALUATION', voucher_date: `${period}-28`, office_id: office_id || 1, currency: 'USD', fx_rate: '1', description: `Period-end FX revaluation ${period} (${ccy})`, source_module: 'GL', source_ref: period, created_by: user?.id, metadata: { ccy, closing_rate: closing_rates[ccy], components: { ar: fmt(v.ar), ap: fmt(v.ap) } } }, lines, user);
+    const vl = await createPostedVoucher(tx, { voucher_type: 'FX_REVALUATION', voucher_date: `${period}-28`, office_id: fOffice || 1, currency: 'USD', fx_rate: '1', description: `Period-end FX revaluation ${period} (${ccy})`, source_module: 'GL', source_ref: period, created_by: user?.id, metadata: { ccy, closing_rate: closing_rates[ccy], components: { ar: fmt(v.ar), ap: fmt(v.ap) } } }, lines, user);
     vouchers.push({ currency: ccy, voucher_no: vl.voucher_no, status: vl.status, amounts: { ar_fx: fmt(v.ar), ap_fx: fmt(v.ap), net_usd: fmt(net) } });
   }
   return { period, vouchers };
 }
 
 // ---------------------------------------------------------------- ANOMALIES / GUARDRAILS
-export async function anomalies(tx) {
+export async function anomalies(tx, officeId = null) {
+  const only = officeId == null ? null : Number(officeId);
   const out = [];
   // 1. duplicate vendor bills: same vendor + same MBL/AWB/container, >1 ACTUAL cost line from AI_OCR
   const dups = await tx.q(
@@ -519,11 +533,13 @@ export async function anomalies(tx) {
             COUNT(DISTINCT sc.source_ref)::int AS bills, ARRAY_AGG(DISTINCT sc.source_ref) AS refs
        FROM shipment_charges sc JOIN shipments sh ON sh.id=sc.shipment_id LEFT JOIN partners p ON p.id=sc.vendor_id
       WHERE sc.charge_type='ACTUAL' AND sc.layer='COST' AND sc.source_type='AI_OCR' AND sc.source_ref IS NOT NULL
-      GROUP BY 1,2,3,4 HAVING COUNT(DISTINCT sc.source_ref) > 1`
+        AND ($1::int IS NULL OR sh.office_id = $1)
+      GROUP BY 1,2,3,4 HAVING COUNT(DISTINCT sc.source_ref) > 1`,
+    [only]
   );
   for (const d of dups) out.push({ severity: 'HIGH', code: 'DUPLICATE_VENDOR_BILL', message: `${d.vendor_name} appears billed ${d.bills} times on MBL/Container ${d.mbl_no || d.container_no || 'n/a'}`, refs: d.refs });
   // 2. negative margin shipments prior to billing
-  const ships = await tx.q(`SELECT id, job_no, currency, sell_est_total, buy_est_total FROM shipments WHERE status NOT IN ('QUOTE','CANCELLED','CLOSED')`);
+  const ships = await tx.q(`SELECT id, job_no, currency, sell_est_total, buy_est_total FROM shipments WHERE status NOT IN ('QUOTE','CANCELLED','CLOSED') AND ($1::int IS NULL OR office_id = $1)`, [only]);
   for (const s of ships) {
     const { getJobCosting } = await import('./events.mjs');
     const c = await getJobCosting(tx, s.id);
@@ -535,11 +551,13 @@ export async function anomalies(tx) {
   const oldOutlays = await tx.q(
     `SELECT sc.*, sh.job_no FROM shipment_charges sc JOIN shipments sh ON sh.id=sc.shipment_id
       WHERE sc.layer='COST' AND sc.charge_type='ACTUAL' AND sc.charge_code IN ('DUTY','PORT') AND (CURRENT_DATE - sc.created_at::date) > 7
-        AND NOT EXISTS (SELECT 1 FROM shipment_charges x WHERE x.accrual_charge_id=sc.id AND x.layer='SELL')`
+        AND ($1::int IS NULL OR sh.office_id = $1)
+        AND NOT EXISTS (SELECT 1 FROM shipment_charges x WHERE x.accrual_charge_id=sc.id AND x.layer='SELL')`,
+    [only]
   );
   for (const o of oldOutlays) out.push({ severity: 'MEDIUM', code: 'UNBILLED_OUTLAY_7D', message: `Unbilled pass-through outlay on ${o.job_no}: ${o.description} ${o.amount} ${o.currency} (${o.source_type}) is >7 days old` });
   // 4. credit breaches
-  const partners = await tx.q(`SELECT id FROM partners WHERE credit_limit > 0 AND partner_type IN ('CUSTOMER','SUB_AGENT','OVERSEAS_PARTNER','VENDOR')`);
+  const partners = await tx.q(`SELECT id FROM partners WHERE credit_limit > 0 AND partner_type IN ('CUSTOMER','SUB_AGENT','OVERSEAS_PARTNER','VENDOR') AND ($1::int IS NULL OR office_id = $1)`, [only]);
   for (const p of partners) {
     const ex = await computeCreditExposure(tx, p.id, '0');
     if (ex.exceeded) out.push({ severity: 'HIGH', code: 'CREDIT_BREACH', message: `${ex.partner_name}: exposure ${ex.total_exposure} > limit ${ex.credit_limit} (${ex.utilization_pct}%)` });
@@ -547,7 +565,7 @@ export async function anomalies(tx) {
   // 5. free-time expiry: containers overdue or due within 7 days, by estimated DEM/DET exposure (highest first)
   try {
     const { freeTimeExposure } = await import('./detention_demurrage.mjs');
-    const ft = await freeTimeExposure(tx, { within_days: 7 });
+    const ft = await freeTimeExposure(tx, { within_days: 7, office_id: only });
     for (const c of ft.containers) {
       if (c.bucket === 'OVERDUE') {
         out.push({ severity: 'HIGH', code: 'DET_EXPOSURE_OVERDUE', message: `${c.container_no} (${c.container_type}${c.job_no ? `, ${c.job_no}` : ''}) is ${c.overdue_days} day(s) past free time since ${c.free_until}; estimated DEM/DET exposure ${c.estimated_exposure_usd} USD${c.pricing_note ? ` (${c.pricing_note})` : ''}`, container_id: c.container_id, exposure_usd: c.estimated_exposure_usd });
@@ -559,7 +577,7 @@ export async function anomalies(tx) {
   // 6. one-way lease drop-off: containers that passed their return_office_id drop-off branch deadline
   try {
     const { oneWayDropOffAlerts } = await import('./container_acquisition.mjs');
-    const ow = await oneWayDropOffAlerts(tx, { within_days: 7 });
+    const ow = await oneWayDropOffAlerts(tx, { within_days: 7, office_id: only });
     for (const c of ow.containers) {
       if (c.bucket === 'OVERDUE') {
         out.push({ severity: 'HIGH', code: 'ONE_WAY_DROPOFF_OVERDUE', message: `${c.container_no} (${c.container_type}) is ${c.overdue_days} day(s) past the one-way drop-off deadline ${c.dropoff_due_date} at ${c.return_office_code || 'return branch'}${c.current_office_code ? ` — still at ${c.current_office_code}` : ''}`, container_id: c.container_id, overdue_days: c.overdue_days, dropoff_due_date: c.dropoff_due_date, return_office_code: c.return_office_code });
@@ -571,7 +589,7 @@ export async function anomalies(tx) {
   // 7. DEM/DET waiver requests waiting for a manager decision (maker-checker)
   try {
     const { listPendingWaivers } = await import('./detention_demurrage.mjs');
-    const wv = await listPendingWaivers(tx);
+    const wv = await listPendingWaivers(tx, only);
     for (const w of wv) {
       out.push({ severity: w.waiver_mode === 'FULL' ? 'HIGH' : 'MEDIUM', code: 'DET_WAIVER_PENDING', message: `Waiver ${w.waiver_mode} of ${w.waiver_requested_amount} ${w.currency} on ${w.applied_no} (${w.container_no}, ${w.charge_type}) requested by ${w.requested_by_name || 'user'} is awaiting manager approval: ${w.waiver_reason || ''}`.trim(), application_id: w.id, applied_no: w.applied_no, container_id: w.container_id });
     }
@@ -579,7 +597,7 @@ export async function anomalies(tx) {
   // 8. damage / repair records waiting for manager approval before posting
   try {
     const { listPendingDamageApprovals } = await import('./container_damage.mjs');
-    const da = await listPendingDamageApprovals(tx);
+    const da = await listPendingDamageApprovals(tx, only);
     for (const d of da) {
       out.push({ severity: 'MEDIUM', code: 'DAMAGE_APPROVAL_PENDING', message: `${d.record_no} on ${d.container_no} (${String(d.damage_type).replace(/_/g, ' ')}): repair cost ${d.cost_amount} ${d.currency} (≈${d.approval_amount_usd} USD) is awaiting manager approval before posting`, record_id: d.id, record_no: d.record_no, container_id: d.container_id, approval_amount_usd: d.approval_amount_usd });
     }
@@ -620,11 +638,13 @@ function bestOpenItems(amount, sign, items, desc) {
   }).sort((x, y) => y.score - x.score).slice(0, 6);
 }
 
-export async function autoReconcile(tx, doc) {
-  const sl = await tx.q(`SELECT * FROM bank_statement_lines WHERE statement_id=$1 ORDER BY id`, [doc.statement_id]);
-  const items = await tx.q(`SELECT oi.*, p.name AS partner_name FROM open_items oi JOIN partners p ON p.id=oi.partner_id WHERE oi.status <> 'CLOSED'`);
-  const settlements = await tx.q(`SELECT s.*, p.name AS partner_name FROM settlements s LEFT JOIN partners p ON p.id=s.partner_id WHERE s.status='POSTED'`);
+export async function autoReconcile(tx, doc, user = null) {
   const stmt = await tx.one(`SELECT * FROM bank_statements WHERE id=$1`, [doc.statement_id]);
+  if (!stmt) fail(404, 'bank statement not found');
+  assertOffice(user, stmt.office_id, `bank statement ${stmt.statement_no}`);
+  const sl = await tx.q(`SELECT * FROM bank_statement_lines WHERE statement_id=$1 ORDER BY id`, [doc.statement_id]);
+  const items = await tx.q(`SELECT oi.*, p.name AS partner_name FROM open_items oi JOIN partners p ON p.id=oi.partner_id WHERE oi.status <> 'CLOSED' AND ($1::int IS NULL OR oi.office_id=$1)`, [stmt.office_id == null ? null : Number(stmt.office_id)]);
+  const settlements = await tx.q(`SELECT s.*, p.name AS partner_name FROM settlements s LEFT JOIN partners p ON p.id=s.partner_id WHERE s.status='POSTED' AND ($1::int IS NULL OR s.office_id=$1)`, [stmt.office_id == null ? null : Number(stmt.office_id)]);
   const stmtCcy = stmt?.currency || 'USD';
   const results = [];
   for (const line of sl) {
@@ -713,6 +733,7 @@ const LOGISTICS_STATUS = {
 /** Post a logistics milestone. Departure/uplift reuse the GL event engine; DO release reuses the credit gate. */
 export async function postLogisticsMilestone(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const code = String(p.event_type || '').toUpperCase();
   const status = LOGISTICS_STATUS[code];
   if (!status) fail(422, `unsupported logistics event ${code}`);
@@ -739,6 +760,7 @@ export async function postLogisticsMilestone(tx, p, user) {
 /** Container stuffing / destuffing with billable handling charge pushed to the Job ID. */
 export async function postContainerOperation(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const opType = String(p.op_type || '').toUpperCase();
   if (!['STUFFING', 'DESTUFFING'].includes(opType)) fail(422, 'op_type must be STUFFING or DESTUFFING');
   const containers = Number(p.containers || 1);
@@ -786,6 +808,7 @@ export async function postContainerOperation(tx, p, user) {
 /** Update BL/AWB/vessel/container and routing references on a booked job. */
 export async function updateShippingDocuments(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const fields = ['mbl_no', 'hbl_no', 'awb_no', 'vessel', 'container_no', 'container_type', 'pol', 'pod', 'etd', 'eta', 'incoterm'];
   const sets = [];
   const vals = [s.id];
@@ -829,6 +852,7 @@ const docNumber = (v) => (v === '' || v === undefined || v === null ? null : Num
 /** Issue a customs declaration / packing list / manifest / delivery order against one Job ID. */
 export async function createTradeDocument(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const type = String(p.doc_type || '').toUpperCase();
   const meta = TRADE_DOC_TYPES[type];
   if (!meta) fail(422, `doc_type must be one of ${Object.keys(TRADE_DOC_TYPES).join(', ')}`);
@@ -896,11 +920,13 @@ export async function createTradeDocument(tx, p, user) {
   };
 }
 
-export async function listTradeDocuments(tx, limit = 100) {
+export async function listTradeDocuments(tx, limit = 100, officeId = null) {
+  const fOffice = officeId === undefined || officeId === null || officeId === '' ? null : Number(officeId);
   return tx.q(
     `SELECT d.*, s.job_no FROM logistics_trade_documents d
        JOIN shipments s ON s.id=d.shipment_id
+      WHERE ($2::int IS NULL OR s.office_id=$2)
       ORDER BY d.id DESC LIMIT $1`,
-    [limit]
+    [limit, fOffice]
   );
 }

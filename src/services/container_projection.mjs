@@ -54,6 +54,7 @@ export async function bookingProjection(tx, q = {}) {
   const leaseMinDays = Math.max(0, Math.round(numOrNull(q.lease_min_days) ?? 30));
   const oneWayDays = Math.max(1, Math.round(numOrNull(q.one_way_days) ?? 14));
   const rentPremiumPct = Math.max(0, numOrNull(q.rent_premium_pct) ?? 25);
+  const fOffice = q.office_id === undefined || q.office_id === null || q.office_id === "" ? null : Number(q.office_id);
 
   // ---- supply: available stock now + containers expected to be released when their job's ETA falls in the window
   const availRows = await tx.q(
@@ -185,6 +186,7 @@ export async function bookingProjection(tx, q = {}) {
     return groups.get(key);
   };
   for (const j of jobs) {
+    if (fOffice != null && Number(j.office_id) !== fOffice) continue;
     for (const [t, n] of Object.entries(j.by_type)) {
       const g = ensureGroup(j.office_id, t, j);
       g.required += n;
@@ -194,11 +196,13 @@ export async function bookingProjection(tx, q = {}) {
     }
   }
   for (const a of availRows) {
+    if (fOffice != null && Number(a.office_id) !== fOffice) continue;
     const g = ensureGroup(a.office_id, a.container_type, a);
     g.available += 1;
     if (a.owner_stock_since) g.in_owner_stock += 1;
   }
   for (const r of releaseRows) {
+    if (fOffice != null && Number(r.office_id) !== fOffice) continue;
     const g = ensureGroup(r.office_id, r.container_type, r);
     g.expected_releases += 1;
   }

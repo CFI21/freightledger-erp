@@ -9,6 +9,7 @@
 import { dec, fmt, fmtRate, sum, today, toIsoDate, rate, divRound, mulRate } from '../core/dec.mjs';
 import { fail, json } from '../core/db.mjs';
 import { getPartner, getShipment } from '../core/masters.mjs';
+import { assertOffice } from '../core/scope.mjs';
 import { addShipmentCharge, createShipment } from './ops.mjs';
 import { createPostedVoucher } from '../core/gl.mjs';
 
@@ -120,7 +121,8 @@ function normConsolType(v) {
 
 /** Create an empty consolidation (header only). */
 export async function createConsolidation(tx, p, user) {
-  let officeId = p.office_id || null;
+  // scoped users always create consolidations for their own office
+  let officeId = (user?.role !== 'ADMIN' && user?.office_id != null) ? Number(user.office_id) : (p.office_id || null);
   let carrierId = null;
   if (p.carrier_id) carrierId = (await getPartner(tx, p.carrier_id)).id;
   if (!officeId) {
@@ -159,10 +161,12 @@ export async function createConsolidation(tx, p, user) {
 export async function addHouseToConsolidation(tx, consolId, p, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   if (!p || p.shipment_id === undefined || p.shipment_id === null || p.shipment_id === '') fail(422, 'shipment_id is required');
   const s = await getShipment(tx, p.shipment_id);
   if (!s) fail(422, `shipment ${p.shipment_id} not found`);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   if (s.service_type !== 'OCEAN_LCL') fail(422, `job ${s.job_no} is ${s.service_type}: only OCEAN_LCL house jobs can go into an LCL consolidation`);
   if (['CANCELLED', 'CLOSED'].includes(s.status)) fail(409, `job ${s.job_no} is ${s.status}`);
   if (c.master_shipment_id && Number(c.master_shipment_id) === Number(s.id)) fail(422, `job ${s.job_no} is the consolidation's own master job; it cannot be added as a house`);
@@ -204,9 +208,11 @@ export async function addHouseToConsolidation(tx, consolId, p, user) {
 export async function removeHouseFromConsolidation(tx, consolId, shipmentId, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   const s = await getShipment(tx, shipmentId);
   if (!s) fail(404, `shipment ${shipmentId} not found`);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const h = await tx.one(`SELECT * FROM lcl_consol_houses WHERE consol_id=$1 AND shipment_id=$2`, [c.id, s.id]);
   if (!h) fail(404, `job ${s.job_no} is not in consolidation ${c.consol_no}`);
   const posted = await tx.one(`SELECT COUNT(*)::int n FROM lcl_consol_cost_alloc WHERE consol_id=$1 AND status='POSTED'`, [c.id]);
@@ -222,8 +228,10 @@ export async function removeHouseFromConsolidation(tx, consolId, shipmentId, use
 export async function updateHouse(tx, consolId, shipmentId, p, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   const s = await getShipment(tx, shipmentId);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const h = await tx.one(`SELECT * FROM lcl_consol_houses WHERE consol_id=$1 AND shipment_id=$2`, [c.id, s.id]);
   if (!h) fail(404, `job ${s.job_no} is not in consolidation ${c.consol_no}`);
   const posted = await tx.one(`SELECT COUNT(*)::int n FROM lcl_consol_cost_alloc WHERE consol_id=$1 AND status='POSTED'`, [c.id]);
@@ -248,6 +256,7 @@ export async function updateHouse(tx, consolId, shipmentId, p, user) {
 export async function createMasterJob(tx, consolId, p = {}, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   if (c.master_shipment_id) fail(409, `consolidation ${c.consol_no} already has master job ${c.master_job_no}`);
   const houses = await houseRows(tx, c.id);
@@ -285,12 +294,13 @@ export async function createMasterJob(tx, consolId, p = {}, user) {
 
 // ---------------------------------------------------------------- read
 /** Full picture of one consolidation: header, houses with W/M shares, cost lines, totals, utilization. */
-export async function getConsolidation(tx, idOrNo) {
+export async function getConsolidation(tx, idOrNo, user = null) {
   const c = await tx.one(
     `SELECT cl.*, p.name AS carrier_name, p.code AS carrier_code, o.code AS office_code, o.name AS office_name
        FROM lcl_consol_jobs cl JOIN offices o ON o.id = cl.office_id LEFT JOIN partners p ON p.id = cl.carrier_id
       WHERE cl.id = $1 OR cl.consol_no = $2`, [Number(idOrNo) || -1, String(idOrNo)]);
   if (!c) fail(404, `consolidation ${idOrNo} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   const rows = await houseRows(tx, c.id);
   const houses = rows.map(formatHouse);
   const totalWm = houses.reduce((a, h) => a + dec(h.wm), 0n);
@@ -381,7 +391,8 @@ export async function listLclHouseCandidates(tx, q = {}) {
         AND NOT EXISTS (SELECT 1 FROM lcl_consol_houses h WHERE h.shipment_id = s.id)
         AND NOT EXISTS (SELECT 1 FROM lcl_consol_jobs c WHERE c.master_shipment_id = s.id)
         AND ($1::text IS NULL OR s.pol ILIKE $1 OR s.origin ILIKE $1 OR s.pod ILIKE $1 OR s.destination ILIKE $1)
-      ORDER BY s.id DESC LIMIT $2`, [q.lane ? `%${q.lane}%` : null, Number(q.limit) || 200]);
+        AND ($3::int IS NULL OR s.office_id = $3)
+      ORDER BY s.id DESC LIMIT $2`, [q.lane ? `%${q.lane}%` : null, Number(q.limit) || 200, q.office_id ? Number(q.office_id) : null]);
   return rows.map((r) => ({ id: Number(r.id), job_no: r.job_no, status: r.status, hbl_no: r.hbl_no, pol: r.pol || r.origin, pod: r.pod || r.destination,
     customer_id: r.customer_id, customer_name: r.customer_name, volume_cbm: r.volume_cbm == null ? null : fmt(r.volume_cbm),
     gross_weight: r.gross_weight == null ? null : fmt(r.gross_weight), packages: r.packages ?? null, cargo_desc: r.cargo_desc, booking_date: iso(r.booking_date) }));
@@ -397,6 +408,7 @@ export async function listLclHouseCandidates(tx, q = {}) {
 export async function allocateCost(tx, consolId, p = {}, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   const cc = await tx.one(`SELECT * FROM charge_codes WHERE code=$1`, [String(p.charge_code || '').toUpperCase()]);
   if (!cc) fail(422, `unknown charge_code ${p.charge_code || '(empty)'}`);
@@ -457,6 +469,7 @@ export async function allocateCost(tx, consolId, p = {}, user) {
 export async function allocateMasterCosts(tx, consolId, opts = {}, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   if (!c.master_shipment_id) fail(422, `consolidation ${c.consol_no} has no master job yet — create it first`);
   const basis = String(opts.basis || 'W_M').toUpperCase();
@@ -481,7 +494,9 @@ export async function allocateMasterCosts(tx, consolId, opts = {}, user) {
 }
 
 /** Delete an ALLOCATED (not yet posted) cost line. */
-export async function deleteAllocation(tx, consolId, allocId) {
+export async function deleteAllocation(tx, consolId, allocId, user = null) {
+  const owner = await tx.one(`SELECT consol_no, office_id FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
+  assertOffice(user, owner?.office_id, `consolidation ${owner?.consol_no || consolId}`);
   const a = await tx.one(`SELECT * FROM lcl_consol_cost_alloc WHERE id=$1 AND (consol_id=$2 OR consol_id=(SELECT id FROM lcl_consol_jobs WHERE consol_no=$3))`, [Number(allocId) || -1, Number(consolId) || -1, String(consolId)]);
   if (!a) fail(404, `allocation ${allocId} not found in consolidation ${consolId}`);
   if (a.status === 'POSTED') fail(409, 'a posted allocation cannot be deleted — reverse it first');
@@ -500,6 +515,7 @@ export async function deleteAllocation(tx, consolId, allocId) {
 export async function postAllocations(tx, consolId, p = {}, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   const allocs = await tx.q(
     `SELECT * FROM lcl_consol_cost_alloc WHERE consol_id=$1 AND status='ALLOCATED' AND ($2::bigint IS NULL OR id=$2::bigint) ORDER BY CASE layer WHEN 'SELL' THEN 0 ELSE 1 END, id`,
@@ -580,6 +596,7 @@ async function postOneAllocation(tx, c, a, user) {
 export async function reverseAllocations(tx, consolId, p = {}, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   const allocs = await tx.q(`SELECT * FROM lcl_consol_cost_alloc WHERE consol_id=$1 AND status='POSTED' AND ($2::bigint IS NULL OR id=$2::bigint) ORDER BY id DESC`,
     [c.id, p.alloc_id ? Number(p.alloc_id) : null]);
@@ -614,6 +631,7 @@ export async function reverseAllocations(tx, consolId, p = {}, user) {
 export async function closeConsolidation(tx, consolId, opts = {}, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is already ${c.status}`);
   const houses = await houseRows(tx, c.id);
   if (!houses.length) fail(422, 'cannot close a consolidation without house jobs');
@@ -662,6 +680,7 @@ export async function closeConsolidation(tx, consolId, opts = {}, user) {
 export async function cancelConsolidation(tx, consolId, p = {}, user) {
   const c = await tx.one(`SELECT * FROM lcl_consol_jobs WHERE id=$1 OR consol_no=$2`, [Number(consolId) || -1, String(consolId)]);
   if (!c) fail(404, `consolidation ${consolId} not found`);
+  assertOffice(user, c.office_id, `consolidation ${c.consol_no}`);
   if (c.status !== 'OPEN') fail(409, `consolidation ${c.consol_no} is ${c.status}`);
   const posted = await tx.one(`SELECT COUNT(*)::int n FROM lcl_consol_cost_alloc WHERE consol_id=$1 AND status='POSTED'`, [c.id]);
   if (Number(posted.n) > 0) fail(409, `consolidation ${c.consol_no} has posted cost allocations — reverse them before cancelling`);
@@ -673,8 +692,8 @@ export async function cancelConsolidation(tx, consolId, p = {}, user) {
 }
 
 /** Profit view per house: its consol allocation vs. its own customer sell (estimated) — for the consol screen. */
-export async function consolidationProfitability(tx, consolId) {
-  const g = await getConsolidation(tx, consolId);
+export async function consolidationProfitability(tx, consolId, user = null) {
+  const g = await getConsolidation(tx, consolId, user);
   const rows = [];
   for (const h of g.houses) {
     const cost = await tx.val(`SELECT COALESCE(SUM(amount),0) FROM shipment_charges WHERE shipment_id=$1 AND layer='COST' AND status <> 'CANCELLED' AND source_type='CONSOL' AND source_ref LIKE $2`, [h.shipment_id, `CONSOL:${g.consol_no}:%`]);

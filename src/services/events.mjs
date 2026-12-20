@@ -3,6 +3,7 @@ import { dec, fmt, fmtRate, today, periodOf, mulRate, sum } from '../core/dec.mj
 import { fail, json } from '../core/db.mjs';
 import { createPostedVoucher, createDraftVoucher, submitVoucher, tryApproveParked } from '../core/gl.mjs';
 import { getOffice, getShipment } from '../core/masters.mjs';
+import { assertOffice } from '../core/scope.mjs';
 
 /** Emit an event inside the current DB transaction; it is processed immediately (atomic outbox). */
 export async function emitEvent(tx, event) {
@@ -244,6 +245,7 @@ const HANDLERS = {
 // ---------------------------------------------------------------------------------------------
 export async function invoiceShipment(tx, shipmentIdOrJob, user, opts = {}) {
   const s = await getShipment(tx, shipmentIdOrJob);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const date = opts.invoice_date || today();
   const fx = fmtRate(s.exchange_rate_cust);
   const customer = await tx.one(`SELECT * FROM partners WHERE id=$1`, [s.customer_id]);

@@ -3,6 +3,7 @@
 import { dec, fmt } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
 import { getOffice, getPartner, getShipment } from '../core/masters.mjs';
+import { officeScoped, assertOffice } from '../core/scope.mjs';
 import { addShipmentCharge } from './ops.mjs';
 
 const CONTAINER_TYPES = ['20GP', '40GP', '40HC', '45HC', '20RF', '40RF', 'LCL', 'OTHER'];
@@ -235,6 +236,7 @@ export async function listJobContainers(tx, shipmentIdOrJob) {
  */
 export async function setJobContainers(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id || p.job_no);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const input = p.containers !== undefined ? p.containers : p.container_no;
   const wanted = normalizeContainerList(input);
   const carrierRow = await tx.one(
@@ -282,6 +284,7 @@ export async function setJobContainers(tx, p, user) {
 /** Remove one container from a Job ID (detach only — the container stays in the master). */
 export async function detachContainerFromJob(tx, p, user) {
   const s = await getShipment(tx, p.shipment_id || p.job_no);
+  assertOffice(user, s.office_id, `job ${s.job_no}`);
   const no = String(p.container_no || '').trim().toUpperCase();
   if (!no) fail(422, 'container_no is required');
   const row = await tx.one(`SELECT id, shipment_id, container_no FROM cntr_containers WHERE container_no=$1`, [no]);
@@ -346,7 +349,7 @@ export async function listDepots(tx, q = {}) {
 }
 
 export async function createDepot(tx, p, user) {
-  const office = await getOffice(tx, p.office_id);
+  const office = await getOffice(tx, officeScoped(user) ? Number(user.office_id) : p.office_id);
   const code = String(p.code || '').trim().toUpperCase();
   const name = String(p.name || '').trim();
   if (!code || !name) fail(422, 'depot code and name are required');
@@ -391,8 +394,10 @@ export async function registerContainer(tx, p, user) {
   if (dup) fail(409, `container ${no} already registered`);
 
   const shipment = p.shipment_id || p.job_no ? await getShipment(tx, p.shipment_id || p.job_no) : null;
+  if (shipment) assertOffice(user, shipment.office_id, `job ${shipment.job_no}`);
   let office = null;
-  if (p.current_office_id) office = await getOffice(tx, p.current_office_id);
+  if (officeScoped(user)) office = await getOffice(tx, Number(user.office_id));
+  else if (p.current_office_id) office = await getOffice(tx, p.current_office_id);
   else if (shipment) office = await getOffice(tx, shipment.office_id);
   const depot = p.current_depot_id ? await tx.one(`SELECT * FROM cntr_depots WHERE id=$1`, [Number(p.current_depot_id)]) : null;
   if (p.current_depot_id && !depot) fail(404, 'depot not found');
@@ -554,7 +559,7 @@ export async function createTask(tx, p, user) {
   if (!TASK_TYPES.includes(type)) fail(422, `task_type must be one of ${TASK_TYPES.join(', ')}`);
   const status = upperOr(p.status, 'OPEN');
   if (!TASK_STATUSES.includes(status)) fail(422, `invalid task status ${status}`);
-  const office = p.office_id ? await getOffice(tx, p.office_id) : (c.current_office_id ? await getOffice(tx, c.current_office_id) : null);
+  const office = officeScoped(user) ? await getOffice(tx, Number(user.office_id)) : (p.office_id ? await getOffice(tx, p.office_id) : (c.current_office_id ? await getOffice(tx, c.current_office_id) : null));
   if (!office) fail(422, 'task office_id is required (container has no branch)');
   const shipment = p.shipment_id || p.job_no ? await getShipment(tx, p.shipment_id || p.job_no) : null;
   const n = await tx.val(`SELECT COUNT(*)::int FROM cntr_agent_tasks`);
@@ -575,6 +580,7 @@ export async function createTask(tx, p, user) {
 export async function setTaskStatus(tx, id, p, user) {
   const t = await tx.one(`SELECT * FROM cntr_agent_tasks WHERE id=$1`, [Number(id)]);
   if (!t) fail(404, 'agent task not found');
+  assertOffice(user, t.office_id, 'agent task');
   const status = upperOr(p.status, '');
   if (!TASK_STATUSES.includes(status)) fail(422, `invalid task status ${status}`);
   let charge = null;
@@ -604,8 +610,11 @@ export async function setTaskStatus(tx, id, p, user) {
 }
 
 // ---------------------------------------------------------------- BRANCH SUMMARY
-export async function branchSummary(tx) {
-  const offices = await tx.q(`SELECT id, code, name, kind FROM offices ORDER BY id`);
+export async function branchSummary(tx, officeId = null) {
+  const only = officeId == null ? null : Number(officeId);
+  const offices = only
+    ? await tx.q(`SELECT id, code, name, kind FROM offices WHERE id=$1 ORDER BY id`, [only])
+    : await tx.q(`SELECT id, code, name, kind FROM offices ORDER BY id`);
   const containers = await tx.q(
     `SELECT current_office_id office_id, status, COUNT(*)::int n
        FROM cntr_containers WHERE current_office_id IS NOT NULL
@@ -645,7 +654,7 @@ export async function branchSummary(tx) {
 }
 
 /** Per-agent container stock: who is holding what, in which branch, in which status. */
-export async function agentStockReport(tx) {
+export async function agentStockReport(tx, officeId = null) {
   const rows = await tx.q(
     `SELECT p.id agent_id, p.code agent_code, p.name agent_name,
             o.id office_id, o.code office_code, c.status,
@@ -653,8 +662,10 @@ export async function agentStockReport(tx) {
        FROM cntr_containers c
        JOIN partners p ON p.id=c.current_agent_id
        LEFT JOIN offices o ON o.id=c.current_office_id
+      WHERE ($1::int IS NULL OR c.current_office_id=$1)
       GROUP BY p.id, p.code, p.name, o.id, o.code, c.status
-      ORDER BY p.code, o.code, c.status`
+      ORDER BY p.code, o.code, c.status`,
+    [officeId == null ? null : Number(officeId)]
   );
   const byAgent = new Map();
   for (const r of rows) {
@@ -671,7 +682,7 @@ export async function agentStockReport(tx) {
 }
 
 /** Live container status with its latest movement for a movement-status report. */
-export async function movementStatusReport(tx) {
+export async function movementStatusReport(tx, officeId = null) {
   return tx.q(
     `SELECT c.id, c.container_no, c.container_type, c.status, c.owner_type,
             c.current_office_id, c.current_depot_id, c.current_agent_id, c.shipment_id,
@@ -700,7 +711,9 @@ export async function movementStatusReport(tx) {
            LEFT JOIN offices tfo ON tfo.id=m.to_office_id
           WHERE m.container_id=c.id ORDER BY m.id DESC LIMIT 1
        ) lm ON TRUE
-      ORDER BY c.id DESC`
+      WHERE ($1::int IS NULL OR c.current_office_id=$1)
+      ORDER BY c.id DESC`,
+    [officeId == null ? null : Number(officeId)]
   );
 }
 
@@ -822,8 +835,9 @@ export async function listPartnerHistory(tx, q = {}) {
        LEFT JOIN partners tp ON tp.id=h.to_partner_id
       WHERE ($1::bigint IS NULL OR h.container_id=$1)
         AND ($2::text IS NULL OR h.role=$2)
+        AND ($4::int IS NULL OR c.current_office_id=$4)
       ORDER BY h.id DESC LIMIT $3`,
-    [intOrNull(q.container_id), nullIf(q.role), Number(q.limit) || 100]
+    [intOrNull(q.container_id), nullIf(q.role), Number(q.limit) || 100, intOrNull(q.office_id)]
   );
 }
 
@@ -928,7 +942,7 @@ export async function startContainerJourney(tx, p, user) {
 }
 
 /** Full container journey: acquisition origin + movements, partner changes, owner charges, DEM/DET, damage and current state. */
-export async function containerJourney(tx, ref) {
+export async function containerJourney(tx, ref, user = null) {
   const key = String(ref ?? '').trim();
   if (!key) fail(422, 'container id or number is required');
   const baseSql = `SELECT c.*, o.code office_code, o.name office_name, d.code depot_code,
@@ -954,6 +968,7 @@ export async function containerJourney(tx, ref) {
     ? await tx.one(`${baseSql} WHERE c.id=$1`, [Number(key)])
     : await tx.one(`${baseSql} WHERE c.container_no=$1`, [key.toUpperCase()]);
   if (!c) fail(404, `container ${key} not found`);
+  assertOffice(user, c.current_office_id, `container ${c.container_no}`);
 
   const postStatus = c.acquisition_posting_status || 'UNPOSTED';
   const postingNote = postStatus === 'POSTED'

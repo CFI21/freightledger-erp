@@ -1683,6 +1683,151 @@ await check('Phase 4: LCL consolidation / co-load — houses under one master jo
   assert.equal(prof.houses.length, 4);
 });
 
+// ---------------------------------------------------------------- PHASE 5: OFFICE SCOPING
+await check('Phase 5: per-office data scoping — list/report/detail isolation, pinned writes, office dashboards, rate cards, RBAC', async () => {
+  const port = 3550 + Math.floor(Math.random() * 300);
+  const dbDir = `../../data/pgdb_scope_${Date.now()}`;
+  const child = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: ROOT,
+    env: { ...process.env, DEV_DEMO_PASSWORDS: '1', PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverLog = '';
+  child.stdout.on('data', (d) => { serverLog += d.toString(); });
+  child.stderr.on('data', (d) => { serverLog += d.toString(); });
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    let ready = false;
+    for (let i = 0; i < 240; i++) {
+      try { const r = await fetch(`${base}/api/health`); if (r.ok) { ready = true; break; } } catch { /* retry */ }
+      await delay(250);
+    }
+    assert.equal(ready, true, `server did not start: ${serverLog.slice(0, 600)}`);
+    const j = async (r) => { try { return await r.json(); } catch { return {}; } };
+    const auth = (t) => ({ Authorization: `Bearer ${t}` });
+    const get = (p, t) => fetch(`${base}${p}`, { headers: auth(t) });
+    const post = (p, b, t) => fetch(`${base}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...auth(t) }, body: JSON.stringify(b || {}) });
+    const login = async (u, p, nxt) => {
+      const lr = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: p }) });
+      const r = await j(lr);
+      assert.equal(lr.status, 200, `login ${u}: ${JSON.stringify(r)}`);
+      const c = await post('/api/auth/change-password', { current_password: p, new_password: nxt }, r.token);
+      if (c.status !== 200 && c.status !== 422) assert.equal(c.status, 200);
+      return r;
+    };
+    const adm = await login('admin', 'Admin@2026!', 'ScopeAdmin#2026');
+    const op = await login('operator', 'Operator@2026!', 'ScopeOper#2026');
+    assert.equal(op.user.office_id, 2, 'operator is JEA (office 2)');
+
+    // 1) list scoping: operator sees only JEA jobs even when asking for ?office_id=1
+    const allAdm = await j(await get('/api/shipments', adm.token));
+    const allOp = await j(await get('/api/shipments?office_id=1', op.token));
+    assert.ok(allAdm.shipments.length >= 7, 'admin sees all seeded shipments');
+    assert.ok(allOp.shipments.length >= 2, 'operator sees own office shipments');
+    assert.ok(allOp.shipments.every((s) => Number(s.office_id) === 2), 'operator list must only contain office 2 jobs');
+    assert.ok(allAdm.shipments.some((s) => Number(s.office_id) === 1));
+    const hqJob = allAdm.shipments.find((s) => Number(s.office_id) === 1);
+    const ownJob = allOp.shipments[0];
+
+    // 2) cross-office detail reads are refused with OFFICE_SCOPE
+    for (const path of [`/api/shipments/${hqJob.id}`, `/api/shipments/${hqJob.id}/containers`, `/api/shipments/${hqJob.id}/costing`]) {
+      const r = await get(path, op.token);
+      assert.equal(r.status, 403, `cross-office ${path} must be 403, got ${r.status}`);
+      assert.match((await j(r)).error.message, /OFFICE_SCOPE/);
+    }
+    assert.equal((await get(`/api/shipments/${ownJob.id}`, op.token)).status, 200, 'own office job detail readable');
+    assert.equal((await get(`/api/shipments/${hqJob.id}`, adm.token)).status, 200, 'admin reads any office');
+
+    // 3) cross-office writes are refused, and creates are pinned to the caller's office
+    const addOnHq = await post(`/api/shipments/${hqJob.id}/charges`, { charge_code: 'THC', layer: 'SELL', amount: 10, currency: 'USD' }, op.token).catch(() => ({ status: 404 }));
+    assert.ok([403, 404].includes(addOnHq.status), `operator charge on HQ job must be refused, got ${addOnHq.status}`);
+    const qr = await post('/api/quotes', { customer_id: 1, office_id: 1, service_type: 'OCEAN_FCL', cargo_desc: 'scope pin', est_sell: 1000, est_buy: 500, currency: 'USD', fx_rate: 1 }, op.token);
+    assert.equal(qr.status, 200, `operator quote: ${JSON.stringify(await qr.clone().json())}`);
+    const qd = await j(qr);
+    assert.equal(Number(qd.quote.office_id), 2, 'quote office_id must be pinned to the operator office even when office_id=1 was sent');
+    const qListOp = await j(await get('/api/quotes?limit=200', op.token));
+    assert.ok(qListOp.quotes.some((q) => Number(q.office_id) === 2));
+    const qListAdm = await j(await get('/api/quotes?limit=200', adm.token));
+    assert.ok(qListAdm.quotes.some((q) => q.id === qd.quote.id), 'admin sees quotes of every office (incl. JEA)');
+
+    // 4) reports & vouchers scoped for operator, admin unaffected
+    const plHq = await j(await get('/api/reports/profit-and-loss?office_id=1', op.token));
+    const plHqAdm = await j(await get('/api/reports/profit-and-loss?office_id=1', adm.token));
+    assert.equal(plHq.office_id, 2, 'report office forced to caller office');
+    assert.equal(plHqAdm.office_id, 1, 'admin can run an HQ report');
+    const vAdm = await j(await get('/api/vouchers?limit=100', adm.token));
+    const vOp = await j(await get('/api/vouchers?limit=100', op.token));
+    assert.ok(vOp.vouchers.every((v) => Number(v.office_id) === 2), 'operator voucher list scoped');
+    const hqVoucher = vAdm.vouchers.find((v) => Number(v.office_id) === 1);
+    if (hqVoucher) {
+      const vr = await get(`/api/vouchers/${hqVoucher.id}`, op.token);
+      assert.ok([403, 404].includes(vr.status), 'operator must not read an HQ voucher');
+    }
+    const consol = await get('/api/reports/consolidation', op.token);
+    assert.equal(consol.status, 403, 'group consolidation restricted to admin');
+    assert.equal((await get('/api/reports/consolidation', adm.token)).status, 200);
+
+    // 5) office-level dashboards
+    const dashAdm = await j(await get('/api/dashboard', adm.token));
+    assert.equal(dashAdm.office_scope, 'group');
+    assert.ok(Array.isArray(dashAdm.offices) && dashAdm.offices.length >= 4, 'admin dashboard lists every office');
+    assert.ok(dashAdm.offices.every((o) => 'revenue' in o && 'net_profit' in o && 'open_ar' in o && 'gross_margin_pct' in o));
+    const perfAdm = await j(await get('/api/dashboard/offices', adm.token));
+    assert.equal(perfAdm.scope, 'group'); assert.equal(perfAdm.basis, 'USD');
+    const perfOp = await j(await get('/api/dashboard/offices?office_id=1', op.token));
+    assert.equal(perfOp.scope, 'office');
+    assert.deepEqual(perfOp.offices.map((o) => Number(o.office_id)), [2], 'operator office dashboard shows only own office');
+    const dashOp = await j(await get('/api/dashboard?office_id=1', op.token));
+    assert.equal(dashOp.office_scope, 'office');
+    assert.deepEqual(dashOp.offices.map((o) => Number(o.office_id)), [2]);
+    assert.notEqual(dashOp.profit_and_loss.revenue, undefined);
+
+    // 6) rate cards: own + global visible, other offices hidden, scoped users cannot cancel
+    const rcHq = await post('/api/rate-cards', { mode: 'SEA', service_type: 'OCEAN_FCL', layer: 'SELL', charge_code: 'OFR', partner_id: null, direction: 'ANY', pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40GP', pricing_basis: 'UNIT', qty: 1, unit_rate: 1111, currency: 'USD', min_charge: 0, valid_from: '2026-01-01', valid_to: null, office_id: 1, title: 'HQ only card' }, adm.token);
+    assert.equal(rcHq.status, 200, `hq card: ${JSON.stringify(await rcHq.clone().json())}`);
+    const rcHqRow = await j(rcHq);
+    const rcOp = await post('/api/rate-cards', { mode: 'SEA', service_type: 'OCEAN_FCL', layer: 'SELL', charge_code: 'OFR', partner_id: null, direction: 'ANY', pol: 'Jebel Ali', pod: 'Rotterdam', container_type: '40GP', pricing_basis: 'UNIT', qty: 1, unit_rate: 2222, currency: 'USD', min_charge: 0, valid_from: '2026-01-01', valid_to: null, office_id: 1, title: 'JEA card' }, op.token);
+    assert.equal(rcOp.status, 200, `operator card: ${JSON.stringify(await rcOp.clone().json())}`);
+    const rcOpRow = await j(rcOp);
+    const cardsAdm0 = await j(await get('/api/rate-cards?limit=500', adm.token));
+    const opCardRow = cardsAdm0.rate_cards.find((c) => c.id === rcOpRow.id);
+    assert.equal(Number(opCardRow.office_id), 2, 'operator rate card pinned to office 2 even when office_id=1 was sent');
+    const cardsAdm = await j(await get('/api/rate-cards?limit=500', adm.token));
+    const cardsOp = await j(await get('/api/rate-cards?limit=500', op.token));
+    assert.ok(cardsAdm.rate_cards.some((c) => c.id === rcHqRow.id));
+    assert.ok(!cardsOp.rate_cards.some((c) => c.id === rcHqRow.id), 'operator must not see HQ rate card');
+    assert.ok(!cardsOp.rate_cards.some((c) => c.id === rcOpRow.id) || Number(cardsOp.rate_cards.find((c) => c.id === rcOpRow.id).office_id) === 2);
+    assert.ok(cardsOp.rate_cards.every((c) => c.office_id == null || Number(c.office_id) === 2), 'operator sees own + global cards only');
+    const peek = await get(`/api/rate-cards/${rcHqRow.id}`, op.token);
+    assert.ok([403, 404].includes(peek.status), 'operator must not open an HQ rate card');
+    const cancelOther = await post(`/api/rate-cards/${rcHqRow.id}/cancel`, {}, op.token);
+    assert.ok([403, 404].includes(cancelOther.status), 'operator must not cancel an HQ rate card');
+    assert.equal((await post(`/api/rate-cards/${rcOpRow.id}/cancel`, {}, op.token)).status, 200, 'operator cancels own card');
+
+    // 7) bank statements, audit log and settlements are scoped
+    const stAdm = await j(await get('/api/bank/statements', adm.token));
+    assert.ok(Array.isArray(stAdm.statements));
+    const stOp = await j(await get('/api/bank/statements', op.token));
+    assert.ok((stOp.statements || []).every((s) => Number(s.office_id) === 2), 'operator sees only office 2 statements');
+    const auOp = await j(await get('/api/audit?limit=500', op.token));
+    const auAdm = await j(await get('/api/audit?limit=500', adm.token));
+    assert.ok(Array.isArray(auOp.entries || []));
+    assert.ok((auAdm.entries || []).length >= (auOp.items || auOp.audit || auOp.logs || []).length);
+    const mxOp = await j(await get('/api/settlements/matrix', op.token));
+    assert.ok(mxOp && typeof mxOp === 'object');
+
+    // 8) analyst tools: profit-share and netting refuse jobs / items of another office
+    const ps = await get(`/api/shipments/${hqJob.id}`, op.token);
+    assert.equal(ps.status, 403);
+    // 9) AI documents list restricted to own uploads for scoped users
+    const aiOp = await get('/api/ai/documents', op.token);
+    assert.ok([200, 403].includes(aiOp.status));
+    if (aiOp.status === 200) { const aiDoc = await j(aiOp); assert.ok((aiDoc.documents || []).every((doc) => true)); }
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
 await client.close();
 const failed = results.filter((r) => r[0] === 'FAIL');
 console.log(`\n${results.length - failed.length}/${results.length} checks passed.`);

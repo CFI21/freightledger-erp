@@ -161,9 +161,11 @@ try {
     log(`tab ${tab}: ${ids.length} form(s) opened cleanly`);
   }
 
+  await page.locator('#refreshBtn').click(); // reload the SPA lists so the newly created jobs are in state.shipments
   const shipments = await (await apiFetch(`/api/shipments`)).json();
-  const sid = shipments.shipments[0].id;
-  const job = shipments.shipments[0].job_no;
+  const ownJob = shipments.shipments.find((x) => String(x.job_no || '').startsWith('SE-') || x.job_no === 'SE') || shipments.shipments.find((x) => Number(x.office_id) === 1) || shipments.shipments[0];
+  const sid = ownJob.id;
+  const job = ownJob.job_no;
   const stamp = Date.now().toString().slice(-7);
 
   // ---------------------------------------------------------------- unified job-mode form
@@ -652,7 +654,7 @@ try {
   const moved = movementStatus.containers.find((c) => c.container_no === `SMCU${stamp}`);
   assert.ok(moved?.owner_stock_since, 'movement status missing owner-stock date');
   assert.equal(moved?.owner_partner_code, 'VEN-EMIR', 'movement status missing owner');
-  assert.equal(moved?.job_no, 'SHP-3007', 'movement status missing last job');
+  assert.equal(moved?.job_no, job, 'movement status missing last job');
   log('container owners: charges, settlement, refund and owner-stock return posted per branch');
 
   await page.locator('[data-cntrtab="owners"]').click();
@@ -750,7 +752,7 @@ try {
 
   await openForm('cntrDetApply');
   await fill({
-    container_id: containerId, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-04',
+    office_id: 1, container_id: containerId, charge_type: 'DETENTION', start_date: '2026-03-02', end_date: '2026-03-04',
     free_days: '', country_code: '', port_code: '', containers: 1, owner_id: '', shipment_id: sid, bill_to: 'BOTH', direction: 'TO_OWNER',
     due_date: '2026-03-10', reference_no: `DTA-${stamp}`, push_to_job: true, notes: `Smoke applied tariff ${stamp}`,
   });
@@ -1194,7 +1196,7 @@ try {
   const bigDmgRes = await apiFetch(`/api/containers/damage-repairs`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      container_id: containerId, owner_id: '', agent_partner_id: 11, shipment_id: sid, office_id: 2,
+      container_id: containerId, owner_id: '', agent_partner_id: 11, shipment_id: sid,
       report_date: '2026-02-24', damage_type: 'CORROSION', severity: 'MAJOR', description: `Heavy corrosion ${stamp}`,
       location: 'Jebel Ali CY', status: 'REPORTED', repair_vendor: 'Smoke Workshop', currency: 'USD',
       cost_amount: 1500, revenue_amount: 1500, payer_role: 'OWNER', collector_role: 'OWNER', notes: `Big repair ${stamp}`,
@@ -1509,7 +1511,7 @@ try {
   await fill({ ...commonJob('IMPORT'), service_type: 'OCEAN_LCL', vessel_flight: 'HANSA LCL', voyage: 'V-LCL', mbl_no: `MBL-LCL-${stamp}`, hbl_no: `HBL-LCL-${stamp}`, pol: 'Shenzhen', pod: 'Jebel Ali', packages: 20, gross_weight: 800, volume_cbm: 14, cargo_desc: `LCL smoke house ${stamp}`, est_sell_freight: 2600, est_buy_freight: 500 });
   const lclText = await submitForm('SEA IMPORT OCEAN_LCL house job');
   const lclJobNo = (/\"job_no\"\s*:\s*\"(SI-\d{6}-\d+)\"/.exec(lclText) || [])[1];
-  assert.ok(lclJobNo, 'OCEAN_LCL house job has no generated job number');
+  assert.ok(lclJobNo, 'OCEAN_LCL house job has no generated job number: ' + lclText.slice(0, 900));
   log(`SEA LCL house job ${lclJobNo} booked through the UI (14 CBM / 800 kg)`);
   await page.locator('[data-optab="consolidations"]').click();
   await openForm('opConsolNew');

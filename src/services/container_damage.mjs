@@ -5,6 +5,7 @@
 import { dec, fmt, divRound, mulRate, today } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
 import { getOffice, getShipment } from '../core/masters.mjs';
+import { assertOffice } from '../core/scope.mjs';
 import { fxRate } from '../core/gl.mjs';
 import { addShipmentCharge } from './ops.mjs';
 import { createOwnerCharge } from './container_owners.mjs';
@@ -69,8 +70,9 @@ export async function listDamageRepairs(tx, q = {}) {
         AND ($3::text IS NULL OR d.payer_role=$3)
         AND ($4::text IS NULL OR d.collector_role=$4)
         AND ($6::text IS NULL OR d.approval_status=$6)
+        AND ($7::int IS NULL OR d.office_id=$7)
       ORDER BY d.id DESC LIMIT $5`,
-    [intOrNull(q.container_id), nullIf(q.status), nullIf(q.payer_role), nullIf(q.collector_role), Number(q.limit) || 100, nullIf(q.approval_status)]
+    [intOrNull(q.container_id), nullIf(q.status), nullIf(q.payer_role), nullIf(q.collector_role), Number(q.limit) || 100, nullIf(q.approval_status), intOrNull(q.office_id)]
   );
 }
 
@@ -95,7 +97,11 @@ export async function createDamageRepair(tx, p, user) {
   if (p.agent_partner_id && !agent) fail(404, 'agent partner not found');
 
   const shipment = p.shipment_id || p.job_no ? await getShipment(tx, p.shipment_id || p.job_no) : null;
-  const office = p.office_id ? await getOffice(tx, p.office_id) : null;
+  // Scoped users always record damage repairs for their own office; admins use the explicit office,
+  // else the job office, else the container's current office.
+  const reqOffice = user?.role !== 'ADMIN' && user?.office_id != null ? user.office_id : p.office_id;
+  const pinnedOffice = reqOffice || shipment?.office_id || c.current_office_id || (user?.office_id != null ? Number(user.office_id) : null);
+  const office = pinnedOffice ? await getOffice(tx, pinnedOffice) : null;
 
   const payerRole = upperOr(p.payer_role, '');
   const collectorRole = upperOr(p.collector_role, '');
@@ -119,7 +125,7 @@ export async function createDamageRepair(tx, p, user) {
   const threshold = await damageApprovalThreshold(tx);
   const usdBase = await damageUsdBase(tx, cost, revenue, currency, reportDate);
   const approvalStatus = needsApproval(usdBase, threshold) ? 'PENDING' : 'NOT_REQUIRED';
-
+  const recOffice = pinnedOffice ? (await getOffice(tx, pinnedOffice)).id : (c.current_office_id || null);
   const record = await tx.one(
     `INSERT INTO cntr_damage_repairs(
        record_no, container_id, owner_id, agent_partner_id, shipment_id, office_id,
@@ -131,7 +137,7 @@ export async function createDamageRepair(tx, p, user) {
        $24,$25,$26,$27,$28)
      RETURNING *`,
     [
-      recordNo, c.id, owner?.id || null, agent?.id || null, shipment?.id || c.shipment_id || null, office?.id || c.current_office_id || null,
+      recordNo, c.id, owner?.id || null, agent?.id || null, shipment?.id || c.shipment_id || null, recOffice,
       nullIf(p.report_date), damageType, severity, description, nullIf(p.location), status, nullIf(p.repair_vendor), nullIf(p.repaired_at),
       currency, fmt(cost), fmt(revenue), payerRole, collectorRole,
       partnerFor(payerRole), partnerFor(collectorRole), nullIf(p.notes), user?.id || null,
@@ -148,6 +154,7 @@ export async function createDamageRepair(tx, p, user) {
 export async function decideDamageApproval(tx, id, p, user, approve = true) {
   const d = await tx.one(`SELECT * FROM cntr_damage_repairs WHERE id=$1`, [Number(id)]);
   if (!d) fail(404, 'damage record not found');
+  assertOffice(user, d.office_id, 'damage record');
   if (d.approval_status === 'NOT_REQUIRED') fail(409, `damage record ${d.record_no} does not need approval`);
   if (d.approval_status !== 'PENDING') fail(409, `damage record ${d.record_no} approval is already ${d.approval_status}`);
   if (d.status === 'SETTLED' || d.status === 'WAIVED') fail(409, `damage record ${d.record_no} is already ${d.status}`);
@@ -171,6 +178,7 @@ export const rejectDamageRepair = (tx, id, p, user) => decideDamageApproval(tx, 
 export async function postDamageRepair(tx, id, p, user) {
   const d = await tx.one(`SELECT * FROM cntr_damage_repairs WHERE id=$1`, [Number(id)]);
   if (!d) fail(404, 'damage record not found');
+  assertOffice(user, d.office_id, 'damage record');
   if (d.status === 'SETTLED') fail(409, `damage record ${d.record_no} is already posted`);
   if (d.status === 'WAIVED') fail(409, `damage record ${d.record_no} is waived`);
   if (d.approval_status === 'PENDING') fail(409, `damage record ${d.record_no} is awaiting manager approval before posting`);
@@ -275,7 +283,7 @@ export async function postDamageRepair(tx, id, p, user) {
 }
 
 /** Pending damage approvals (the manager approval queue) with record + container context. */
-export async function listPendingDamageApprovals(tx) {
+export async function listPendingDamageApprovals(tx, officeId = null) {
   return tx.q(
     `SELECT d.*, c.container_no, c.container_type, o.owner_code, op.code owner_partner_code, op.name owner_name,
             ap.code agent_code, s.job_no, fo.code office_code,
@@ -288,13 +296,14 @@ export async function listPendingDamageApprovals(tx) {
        LEFT JOIN shipments s ON s.id=d.shipment_id
        LEFT JOIN offices fo ON fo.id=d.office_id
        LEFT JOIN users ub ON ub.id=d.approval_requested_by
-      WHERE d.approval_status='PENDING'
-      ORDER BY d.id DESC`
+      WHERE d.approval_status='PENDING' AND ($1::int IS NULL OR d.office_id=$1)
+      ORDER BY d.id DESC`,
+    [officeId == null ? null : Number(officeId)]
   );
 }
 
 /** Cost & revenue split per owner and per agent across all damage/repair records. */
-export async function damageSummaryReport(tx) {
+export async function damageSummaryReport(tx, officeId = null) {
   const rows = await tx.q(
     `SELECT d.id, d.owner_id, d.agent_partner_id, d.cost_amount, d.revenue_amount, d.payer_role, d.collector_role,
             o.owner_code, op.code owner_partner_code, op.name owner_name,
@@ -303,7 +312,9 @@ export async function damageSummaryReport(tx) {
        LEFT JOIN cntr_owners o ON o.id=d.owner_id
        LEFT JOIN partners op ON op.id=o.partner_id
        LEFT JOIN partners ap ON ap.id=d.agent_partner_id
-      ORDER BY d.id`
+      WHERE ($1::int IS NULL OR d.office_id=$1)
+      ORDER BY d.id`,
+    [officeId == null ? null : Number(officeId)]
   );
   const owners = new Map();
   const agents = new Map();

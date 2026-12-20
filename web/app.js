@@ -166,7 +166,7 @@ function formFieldsHtml(fields) {
   return `<div class="form-row">${fields.map((f) => {
     const id = `f_${f.id}`;
     if (f.type === 'checkbox') return `<label class="checkline"><input id="${id}" type="checkbox" ${f.value ? 'checked' : ''}> ${esc(f.label)}</label>`;
-    if (f.type === 'select') return `<label class="field">${esc(f.label)}<select id="${id}">${(f.options || []).map(([v, l]) => `<option value="${esc(v)}" ${String(f.value ?? '') === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
+    if (f.type === 'select') return `<label class="field">${esc(f.label)}<select id="${id}" ${f.disabled ? 'disabled' : ''}>${(f.options || []).map(([v, l]) => `<option value="${esc(v)}" ${String(f.value ?? '') === String(v) ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>`;
     if (f.type === 'textarea') return `<label class="field" style="flex:1;min-width:260px">${esc(f.label)}<textarea id="${id}" rows="3" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}>${esc(f.value || '')}</textarea></label>`;
     return `<label class="field">${esc(f.label)}<input id="${id}" type="${f.type || 'text'}" step="${f.step || 'any'}" value="${esc(f.value ?? '')}" ${f.placeholder ? `placeholder="${esc(f.placeholder)}"` : ''}></label>`;
   }).join('')}</div>`;
@@ -295,8 +295,20 @@ async function afterLogin() {
     return;
   }
   state.meta = await get('/api/meta');
-  $('#officeFilter').innerHTML = '<option value="">All offices</option>' + state.meta.offices.map((o) => `<option value="${o.id}">${esc(o.code)} — ${esc(o.name)}</option>`).join('');
-  $('#whoami').innerHTML = `${esc(state.me.full_name)} <small>${esc(state.me.role)}</small>`;
+  if (officeScoped()) {
+    state.office = String(state.me.office_id);
+    const o = myOffice();
+    $('#officeFilter').innerHTML = `<option value="${esc(String(state.me.office_id))}">${esc(o ? `${o.code} — ${o.name}` : 'My office')}</option>`;
+    $('#officeFilter').value = state.office;
+    $('#officeFilter').disabled = true;
+    $('#officeFilter').title = 'Your account is scoped to your own office';
+  } else {
+    state.office = '';
+    $('#officeFilter').disabled = false; $('#officeFilter').title = '';
+    $('#officeFilter').innerHTML = '<option value="">All offices</option><option value="1">HQ</option>' + state.meta.offices.filter((o) => Number(o.id) !== 1).map((o) => `<option value="${o.id}">${o.code} — ${o.name.replace(/[&<>"]/g, '')}</option>`).join('');
+  }
+  const myO = myOffice();
+  $('#whoami').innerHTML = `${esc(state.me.full_name)} <small>${esc(state.me.role)}${myO ? ` · ${esc(myO.code)}` : ''}</small>`;
   $('#login-card').classList.add('hidden');
   document.body.classList.remove('pre-auth');
   state.authenticated = true;
@@ -427,6 +439,7 @@ async function refresh() {
   render();
 }
 function setView(view) {
+  if (state.view === view) return; // re-clicking the active tab must not re-issue requests (text inputs would lose focus)
   state.view = view;
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
   $$('.view').forEach((v) => v.classList.toggle('hidden', v.id !== `view-${view}`));
@@ -438,7 +451,7 @@ $('#nav').addEventListener('click', (e) => {
   if (b) setView(b.dataset.view);
 });
 $('#refreshBtn').onclick = () => refresh();
-$('#officeFilter').onchange = (e) => { state.office = e.target.value; refresh(); };
+$('#officeFilter').onchange = (e) => { if (officeScoped()) { e.target.value = String(state.me.office_id); return; } state.office = e.target.value; refresh(); };
 $('#currencyFilter').onchange = (e) => { state.currency = e.target.value; refresh(); };
 $('#logoutBtn').onclick = async () => {
   try { await post('/api/auth/logout', {}); } catch { /* ignore */ }
@@ -472,7 +485,7 @@ function renderDashboard() {
     ['Free-time alerts', String(exp.count), `Overdue ${exp.overdue_count} · due soon ${exp.due_soon_count} · exposure ${money(exp.total_exposure_usd)} USD`],
   ];
   $('#view-dashboard').innerHTML = `
-    <div class="page-head"><div><h1>Financial Command Center</h1><p>HQ consolidated · base currency USD · as of ${new Date().toLocaleDateString()}</p></div>
+    <div class="page-head"><div><h1>Financial Command Center</h1><p>${d.office_scope === 'office' ? `Office ${esc((state.meta.offices.find((o) => Number(o.id) === Number(state.me.office_id)) || {}).code || state.me.office_id)} ${esc((state.meta.offices.find((o) => Number(o.id) === Number(state.me.office_id)) || {}).name || '')} — data scoped to your office` : 'HQ consolidated — all offices'} · base currency USD · as of ${new Date().toLocaleDateString()}</p></div>
       <div class="actions"><button class="btn" data-go="shipments">Open Shipment Sheet</button><button class="btn quiet" data-go="reports">View Reports</button></div></div>
     <div class="grid cards">${cards.map(([l, v, s]) => `<div class="card"><div class="metric-label">${esc(l)}</div><div class="metric">${esc(v)}</div><div class="delta">${esc(s)}</div></div>`).join('')}</div>
     <div class="grid two">
@@ -496,6 +509,11 @@ function renderDashboard() {
         ${(exp.containers || []).slice(0, 15).map((x) => `<tr><td><b>${esc(x.container_no)}</b></td><td>${esc(x.container_type)}</td><td>${esc(String(x.status).replace(/_/g, ' '))}</td><td>${esc(x.free_until)}</td><td class="num">${x.days_left < 0 ? '—' : x.days_left}</td><td class="num">${x.overdue_days || 0}</td><td><span class="pill ${x.overdue ? 'HIGH' : 'MEDIUM'}">${esc(x.bucket.replace('_', ' '))}</span></td><td>${esc(x.job_no || '—')}</td><td>${esc(x.office_code || '—')}</td><td>${esc((x.legs || []).map((l) => `${l.country_code}/${l.port_code}`).filter((v, i, a) => a.indexOf(v) === i).join(' ') || '—')}</td><td class="num"><b>${esc(money(x.estimated_exposure_usd))}</b></td><td class="delta">${esc(x.pricing_note || (x.legs || []).map((l) => `${l.charge_type.slice(0, 3)} ${esc(l.chargeable_days)}d × tier = ${esc(money(l.amount))} ${esc(l.currency)}`).join(' · ') || '—')}</td></tr>`).join('') || '<tr><td colspan="12">No containers are overdue or approaching free-time expiry.</td></tr>'}
       </tbody></table></div>
       <p class="delta" style="margin-top:8px"><button class="btn quiet" data-go="containers">Open Containers → DEM/DET</button></p></div>
+    <div class="card" id="officePerfCard" style="margin-top:14px"><h2>Office performance <span class="pill">${d.office_scope === 'office' ? 'my office' : 'all offices'}</span></h2>
+      <p class="delta">Per-office P&L (USD), open AR, shipment margin and anomaly count. ${d.office_scope === 'office' ? 'Scoped users only see their own office.' : 'Click an office to filter the whole dashboard.'}</p>
+      <div class="scroll"><table><thead><tr><th>Office</th><th>City</th><th>Base ccy</th><th class="num">Revenue</th><th class="num">COGS</th><th class="num">Gross profit</th><th class="num">Margin %</th><th class="num">Opex</th><th class="num">Net profit</th><th class="num">Open AR (USD)</th><th class="num">Shipments</th><th class="num">Job margin (USD)</th><th class="num">Anomalies</th></tr></thead><tbody>
+        ${(d.offices || []).map((o) => `<tr data-office="${esc(String(o.office_id))}" style="${d.office_scope === 'office' ? '' : 'cursor:pointer'}"><td><b>${esc(o.office_code)}</b> ${esc(o.office_name)}</td><td>${esc(o.city || '—')}</td><td>${esc(o.base_currency)}</td><td class="num">${esc(money(o.revenue))}</td><td class="num">${esc(money(o.cogs))}</td><td class="num ${Number(o.gross_profit) < 0 ? 'neg' : 'pos'}">${esc(money(o.gross_profit))}</td><td class="num">${esc(pct(o.gross_margin_pct))}</td><td class="num">${esc(money(o.opex))}</td><td class="num ${Number(o.net_profit) < 0 ? 'neg' : 'pos'}"><b>${esc(money(o.net_profit))}</b></td><td class="num">${esc(money(o.open_ar))}</td><td class="num">${esc(String(o.shipments_count ?? 0))}</td><td class="num">${esc(money(o.shipment_margin_usd))}</td><td class="num">${o.anomalies ? `<span class="pill HIGH">${esc(String(o.anomalies))}</span>` : '0'}</td></tr>`).join('') || '<tr><td colspan="13">No offices</td></tr>'}
+      </tbody></table></div></div>
     <div class="card" id="oneWayDropoffCard" style="margin-top:14px"><h2>One-way container drop-off alerts <span class="pill ${state.cntrDropOff?.overdue_count ? 'HIGH' : (state.cntrDropOff?.count ? 'MEDIUM' : '')}">${state.cntrDropOff?.count ?? 0} container(s)</span></h2>
       <p class="delta">${(() => {
         const ow = state.cntrDropOff;
@@ -513,6 +531,11 @@ function renderDashboard() {
     setView(go === 'oneway' ? 'containers' : go);
   });
   $$('[data-job]').forEach((tr) => tr.onclick = () => { state.selectedShipment = tr.dataset.job; setView('shipments'); });
+  if (d.office_scope !== 'office') $$('#officePerfCard [data-office]').forEach((tr) => tr.onclick = () => {
+    state.office = state.office === tr.dataset.office ? '' : tr.dataset.office;
+    $('#officeFilter').value = state.office;
+    refresh();
+  });
 }
 
 // ---------------------------------------------------------------- SHIPMENTS
@@ -852,20 +875,22 @@ const REPORTS = [
 function renderReports() {
   $('#view-reports').innerHTML = `
     <div class="page-head"><div><h1>Financial Reports</h1><p>Filter by HQ consolidated, sub-office, shipment ID and currency</p></div></div>
-    <div class="card"><div class="tabs">${REPORTS.map(([k, l]) => `<button class="tab ${state.report === k ? 'active' : ''}" data-report="${k}">${esc(l)}</button>`).join('')}</div>
+    <div class="card"><div class="tabs">${REPORTS.filter(([k]) => !(k === 'consolidation' && officeScoped())).map(([k, l]) => `<button class="tab ${state.report === k ? 'active' : ''}" data-report="${k}">${esc(l)}</button>`).join('')}</div>
       <div class="form-row" style="margin:12px 0">
         <label class="field">From<input id="repFrom" type="date" value="${esc(state.from)}"></label>
         <label class="field">To<input id="repTo" type="date" value="${esc(state.to)}"></label>
-        <label class="field">Office<select id="repOffice"><option value="">Consolidated</option>${state.meta.offices.map((o) => `<option value="${o.id}" ${String(state.office) === String(o.id) ? 'selected' : ''}>${esc(o.code)}</option>`).join('')}</select></label>
+        <label class="field">Office<select id="repOffice" ${officeScoped() ? 'disabled' : ''}>${officeScoped() ? '' : '<option value="">Consolidated</option>'}${(officeScoped() ? state.meta.offices.filter((o) => Number(o.id) === Number(state.me.office_id)) : state.meta.offices).map((o) => `<option value="${o.id}" ${String(state.office) === String(o.id) ? 'selected' : ''}>${esc(o.code)}</option>`).join('')}</select></label>
         <label class="field">Currency<select id="repCur"><option value="">All</option><option>USD</option><option>EUR</option><option>AED</option></select></label>
         <button class="btn" id="repRun">Run report</button>
       </div>
       <div id="repBody" class="scroll">${state.reportData ? reportTable(state.reportData) : '<p class="delta">Choose a report and run it.</p>'}</div>
     </div>`;
+  if (state.report === 'consolidation' && officeScoped()) { state.report = 'profit-and-loss'; state.reportData = null; }
   $$('[data-report]').forEach((b) => b.onclick = () => { state.report = b.dataset.report; state.reportData = null; renderReports(); runReport(); });
   $('#repRun').onclick = () => {
-    state.from = $('#repFrom').value; state.to = $('#repTo').value; state.office = $('#repOffice').value; state.currency = $('#repCur').value;
-    $('#officeFilter').value = state.office; $('#currencyFilter').value = state.currency;
+    state.from = $('#repFrom').value; state.to = $('#repTo').value; state.currency = $('#repCur').value;
+    if (!officeScoped()) { state.office = $('#repOffice').value; $('#officeFilter').value = state.office; }
+    $('#currencyFilter').value = state.currency;
     runReport();
   };
   if (!state.reportData) runReport();
@@ -976,7 +1001,19 @@ function renderGovernance() {
 
 // ---------------------------------------------------------------- OPERATIONS FORMS
 const TODAY = () => new Date().toISOString().slice(0, 10);
-const officeOpts = () => state.meta.offices.map((o) => [o.id, `${o.code} — ${o.name}`]);
+/** Non-admin users with an office are locked to that office; admins / unscoped users can pick any office. */
+const officeScoped = (me = state.me) => !!(me && me.role !== 'ADMIN' && me.office_id != null);
+const officeOpts = () => {
+  const list = officeScoped() ? state.meta.offices.filter((o) => Number(o.id) === Number(state.me.office_id)) : state.meta.offices;
+  return list.map((o) => [o.id, `${o.code} — ${o.name}`]);
+};
+const myOffice = () => state.meta.offices.find((o) => Number(o.id) === Number(state.me?.office_id));
+const officeField = () => {
+  const scoped = officeScoped();
+  const o = myOffice();
+  return { id: 'office_id', label: scoped ? `Office (locked to ${o ? o.code : 'own office'})` : 'Office', type: 'select', value: scoped ? Number(state.me.office_id) : undefined,
+    options: scoped ? officeOpts() : [['', '— HQ (group) —'], ...officeOpts()], disabled: scoped };
+};
 const customerOpts = () => state.meta.partners.filter((p) => p.partner_type === 'CUSTOMER').map((p) => [p.id, `${p.code} — ${p.name}`]);
 const vendorOpts = () => state.meta.partners.filter((p) => p.partner_type !== 'CUSTOMER').map((p) => [p.id, `${p.code} — ${p.name}`]);
 const agentOpts = () => state.meta.partners.filter((p) => p.is_dual_role).map((p) => [p.id, `${p.code} — ${p.name}`]);
@@ -1130,6 +1167,7 @@ const RATE_CARD_SERVICES = {
 /** Fields of the rate card form for one job mode (mode switches the service list). */
 function rateCardFields(mode) {
   return [
+    officeField(),
     { id: 'service_type', label: 'Service', type: 'select', options: RATE_CARD_SERVICES[mode] || RATE_CARD_SERVICES.SEA },
     { id: 'layer', label: 'Layer', type: 'select', options: [['SELL', 'SELL — what we charge the customer'], ['COST', 'COST — what the carrier / agent charges us']] },
     { id: 'partner_id', label: 'Carrier / agent (blank = generic market card)', type: 'select', options: [['', '— generic (any partner) —'], ...vendorOpts()] },
@@ -1164,6 +1202,7 @@ function rateCardForm() {
       if (body.pricing_basis === 'UNIT') body.qty = 1;
       if (body.valid_to === '') body.valid_to = null;
       if (body.partner_id === '') body.partner_id = null;
+      body.office_id = body.office_id === '' || body.office_id == null ? null : Number(body.office_id);
       try {
         const r = await post('/api/rate-cards', { ...body, mode });
         closeModal(); await refresh(); resultModal(`Rate card ${r.card_no}`, r);
@@ -1214,7 +1253,7 @@ async function jobRateCardPreview(mode, direction) {
 async function consolNewForm() {
   formModal('New LCL consolidation', [
     { id: 'title', label: 'Title (e.g. JEA-SIN week 20)' },
-    { id: 'office_id', label: 'Office', type: 'select', options: officeOpts() },
+    officeField(),
     { id: 'carrier_id', label: 'Carrier / co-loader', type: 'select', options: [['', '— none —'], ...agentOpts(), ...state.meta.partners.filter((p) => p.partner_type !== 'CUSTOMER' && !p.is_dual_role).map((p) => [p.id, `${p.code} — ${p.name}`])] },
     { id: 'container_type', label: 'Container type', type: 'select', options: [['40HC', '40HC'], ['40GP', '40GP'], ['20GP', '20GP'], ['45HC', '45HC'], ['OTHER', 'OTHER']] },
     { id: 'capacity_cbm', label: 'Capacity CBM (0 = unlimited)', type: 'number', value: 60 },
@@ -1231,6 +1270,7 @@ async function consolNewForm() {
     { id: 'notes', label: 'Notes', type: 'textarea' },
   ], async (b) => {
     if (b.carrier_id === '') b.carrier_id = null;
+    b.office_id = b.office_id === '' || b.office_id == null ? null : Number(b.office_id);
     for (const k of ['etd', 'eta']) if (!b[k]) delete b[k];
     const r = await post('/api/consolidations', b);
     await refresh();
@@ -1745,7 +1785,7 @@ const cntrDepotOpts = () => [['', '— none —'], ...state.cntrDepots.map((d) =
 const cntrAgentOpts = () => [['', '— none —'], ...state.meta.partners.filter((p) => p.partner_type !== 'CUSTOMER').map((p) => [p.id, `${p.code} — ${p.name}`])];
 const ownerOpts = () => state.cntrOwners.map((o) => [o.id, `${o.owner_code} · ${o.partner_name}`]);
 const cntrChargeOpts = () => [['', '— none —'], ...state.meta.charge_codes.map((c) => [c.code, `${c.code} — ${c.description}`])];
-const shipmentWithNone = () => [['', '— unlinked —'], ...shipmentOpts()];
+const shipmentWithNone = () => { const list = officeScoped() ? state.shipments.filter((x) => Number(x.office_id ?? state.me.office_id) === Number(state.me.office_id)) : state.shipments; return [['', '— unlinked —'], ...list.map((x) => [x.id, `${x.job_no} · ${x.customer_name}`])]; };
 const detCountryOpts = () => [...new Map(state.cntrDetLocations.map((l) => [l.country_code, `${l.country_code} — ${l.country_name}`])).entries()];
 const detPortOpts = () => [...new Map(state.cntrDetLocations.map((l) => [l.port_code, `${l.port_code} — ${l.port_name}`])).entries()];
 const detSlabFields = (extra = []) => [
@@ -2222,6 +2262,7 @@ function renderContainers() {
 
   if (t === 'det') {
     bind('cntrDetApply', () => formModal('Apply DEM/DET tariff to container', [
+      ...(officeScoped() ? [] : [{ id: 'office_id', label: 'Office (blank = container office)', type: 'select', options: [['', '— container / job office —'], ...officeOpts()] }]),
       { id: 'container_id', label: 'Container', type: 'select', options: cntrOpts() },
       { id: 'charge_type', label: 'Charge type', type: 'select', options: [['DETENTION', 'Detention'], ['DEMURRAGE', 'Demurrage']] },
       { id: 'start_date', label: 'Start date (blank = container free-until)', type: 'date' },
@@ -2359,7 +2400,7 @@ function renderContainers() {
       { id: 'owner_id', label: 'Owner (blank = from container)', type: 'select', options: [['', '— from container —'], ...ownerOpts()] },
       { id: 'agent_partner_id', label: 'Agent (blank = current holder)', type: 'select', options: cntrAgentOpts() },
       { id: 'shipment_id', label: 'Job', type: 'select', options: shipmentWithNone() },
-      { id: 'office_id', label: 'Branch', type: 'select', options: officeOpts() },
+      ...(officeScoped() ? [] : [{ id: 'office_id', label: 'Branch (blank = job / container branch)', type: 'select', options: [['', '— job / container branch —'], ...officeOpts()] }]),
       { id: 'report_date', label: 'Report date', type: 'date', value: TODAY() },
       { id: 'damage_type', label: 'Damage type', type: 'select', options: ['DENT', 'CRACK', 'HOLE', 'CORROSION', 'LEAK', 'BROKEN_DOOR', 'BROKEN_LOCK', 'FLOOR_DAMAGE', 'CLEANING', 'LOST_SEAL', 'OTHER'].map((v) => [v, v.replace(/_/g, ' ')]) },
       { id: 'severity', label: 'Severity', type: 'select', options: ['MINOR', 'MAJOR', 'TOTAL_LOSS'].map((v) => [v, v.replace(/_/g, ' ')]) },

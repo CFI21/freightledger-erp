@@ -8,7 +8,7 @@
 // (tagged source_type = 'RATE_CARD', source_ref = 'RATE_CARD:<card_no>:<SELL|COST>').
 import { dec, fmt, fmtRate, mulRate, divRate, divRound, rate, invRate, toIsoDate, today } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
-import { getPartner, getShipment } from '../core/masters.mjs';
+import { getOffice, getPartner, getShipment } from '../core/masters.mjs';
 import { addShipmentCharge } from './ops.mjs';
 
 export const RATE_MODES = ['SEA', 'AIR', 'LOGISTICS', 'WM', 'CUSTOMS'];
@@ -83,24 +83,36 @@ export async function createRateCard(tx, p, user) {
   const description = String(p.description || '').trim() || cc.description;
   const pol = String(p.pol || '').trim() || null;
   const pod = String(p.pod || '').trim() || null;
+  // Phase 5: scoped (non-ADMIN) users always register cards for their own office; ADMIN may target any office or
+  // leave office_id blank for a group-wide (all offices) card.
+  let officeId = null;
+  if (user?.role !== 'ADMIN' && user?.office_id != null) {
+    officeId = Number(user.office_id);
+  } else if (p.office_id !== undefined && p.office_id !== null && p.office_id !== '') {
+    officeId = (await getOffice(tx, p.office_id)).id;
+  }
   const n = await tx.val(`SELECT COUNT(*)::int FROM rate_cards`);
   const cardNo = `RC-${new Date().getFullYear()}-${String(Number(n) + 1).padStart(4, '0')}`;
   const row = await tx.one(
     `INSERT INTO rate_cards(card_no, title, mode, service_type, direction, layer, partner_id, pol, pod, container_type,
-        charge_code, description, pricing_basis, qty, unit_rate, currency, min_charge, valid_from, valid_to, status, notes, created_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,'ACTIVE',$20,$21) RETURNING *`,
+        charge_code, description, pricing_basis, qty, unit_rate, currency, min_charge, valid_from, valid_to, status, notes, created_by, office_id)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,'ACTIVE',$20,$21,$22) RETURNING *`,
     [cardNo, title, mode, serviceType, direction, layer, partnerId, pol, pod, containerType,
      chargeCode, description, basis, fmt(qty), fmt(unitRate), currency, fmt(minCharge), validFrom, validTo,
-     p.notes || null, user?.id || null]
+     p.notes || null, user?.id || null, officeId]
   );
   // the card is written for its valid_from window: its status is read as of valid_from (not today)
   return { ...formatCard(row, iso(row.valid_from)), card: formatCard(row, iso(row.valid_from)) };
 }
 
 /** Cancel (soft-disable) a rate card. Cancelled cards are never matched again. */
-export async function cancelRateCard(tx, idOrCardNo) {
+export async function cancelRateCard(tx, idOrCardNo, user = null) {
   const cur = await tx.one(`SELECT * FROM rate_cards WHERE id = $1 OR card_no = $2`, [Number(idOrCardNo) || -1, String(idOrCardNo)]);
   if (!cur) fail(404, `rate card ${idOrCardNo} not found`);
+  // Per-office scoping: a scoped user cannot cancel rates owned by another office (group-wide cards included unless ADMIN).
+  if (user && user.role !== 'ADMIN' && user.office_id != null && (cur.office_id == null || Number(cur.office_id) !== Number(user.office_id))) {
+    fail(403, `OFFICE_SCOPE: rate card ${cur.card_no} belongs to another office`);
+  }
   if (cur.status === 'CANCELLED') fail(409, `rate card ${cur.card_no} is already cancelled`);
   const row = await tx.one(`UPDATE rate_cards SET status='CANCELLED', updated_at=now() WHERE id=$1 RETURNING *`, [cur.id]);
   return { ...formatCard(row), card: formatCard(row) };
@@ -125,6 +137,7 @@ export async function listRateCards(tx, q = {}) {
         AND ($6::boolean IS NOT TRUE OR (rc.status = 'ACTIVE' AND rc.valid_from <= $8::date AND (rc.valid_to IS NULL OR rc.valid_to >= $8::date)))
         AND ($7::text IS NULL OR rc.card_no ILIKE '%' || $7 || '%' OR rc.title ILIKE '%' || $7 || '%' OR rc.charge_code ILIKE '%' || $7 || '%'
              OR p.name ILIKE '%' || $7 || '%' OR rc.pol ILIKE '%' || $7 || '%' OR rc.pod ILIKE '%' || $7 || '%')
+        AND ($10::int IS NULL OR rc.office_id IS NULL OR rc.office_id = $10)
       ORDER BY rc.mode, rc.service_type, rc.direction, rc.layer, rc.pol NULLS FIRST, rc.pod NULLS FIRST, rc.valid_from DESC, rc.id DESC
       LIMIT $9`,
     [
@@ -137,6 +150,7 @@ export async function listRateCards(tx, q = {}) {
       q.q || null,
       asOf,
       Number(q.limit) || 300,
+      q.office_id === undefined || q.office_id === null || q.office_id === '' ? null : Number(q.office_id),
     ]
   );
   return rows.map((r) => formatCard(r, asOf));
@@ -159,6 +173,7 @@ function formatCard(r, asOf = today()) {
     id: Number(r.id), card_no: r.card_no, title: r.title,
     mode: r.mode, service_type: r.service_type, direction: r.direction, layer: r.layer,
     partner_id: r.partner_id, partner_name: r.partner_name || null, partner_code: r.partner_code || null,
+    office_id: r.office_id == null ? null : Number(r.office_id),
     pol: r.pol, pod: r.pod, container_type: r.container_type,
     charge_code: r.charge_code, description: r.description,
     pricing_basis: r.pricing_basis, qty: fmt(r.qty), unit_rate: fmt(r.unit_rate), currency: r.currency, min_charge: fmt(r.min_charge),
@@ -175,6 +190,7 @@ export function jobContext(p = {}) {
     service_type: String(p.service_type || (mode ? SERVICE_BY_MODE[mode] : '') || '').toUpperCase() || null,
     direction: String(p.direction || 'EXPORT').toUpperCase(),
     partner_id: p.carrier_id || p.partner_id || null,
+    office_id: p.office_id === undefined || p.office_id === null || p.office_id === '' ? null : Number(p.office_id) || null,
     pol: p.pol || p.origin || null,
     pod: p.pod || p.destination || null,
     container_type: p.container_type ? String(p.container_type).toUpperCase() : null,
@@ -248,10 +264,11 @@ export async function matchRateCards(tx, p = {}, opts = {}) {
       WHERE rc.status = 'ACTIVE'
         AND rc.mode = $1 AND rc.service_type = $2
         AND (rc.direction = $3 OR rc.direction = 'ANY')
-        AND rc.valid_from <= $4::date AND (rc.valid_to IS NULL OR rc.valid_to >= $4::date)
+        AND (rc.valid_to IS NULL OR rc.valid_to >= $4::date)
         AND (rc.partner_id = $5 OR rc.partner_id IS NULL)
+        AND ($6::int IS NULL OR rc.office_id IS NULL OR rc.office_id = $6::int)
       ORDER BY rc.id`,
-    [job.mode, job.service_type, job.direction, asOf, job.partner_id]
+    [job.mode, job.service_type, job.direction, asOf, job.partner_id, job.office_id]
   );
   base.cards_considered = cards.length;
   const freightCode = FREIGHT_BY_MODE[job.mode];
@@ -262,6 +279,11 @@ export async function matchRateCards(tx, p = {}, opts = {}) {
     if (!portFits(card.pol, job.pol) || !portFits(card.pod, job.pod)) continue;
     if (!containerFits(card.container_type, job.container_type)) continue;
     if (!isUnitCardForJob(card, job)) continue;
+    // Validity window: a card that has not started yet (valid_from > as-of) is listed as a reference only.
+    if (card.valid_from && String(card.valid_from).slice(0, 10) > String(asOf).slice(0, 10)) {
+      (base.scheduled || (base.scheduled = [])).push({ card_no: card.card_no, title: card.title, valid_from: card.valid_from, layer: card.layer, charge_code: card.charge_code, unit_rate: card.unit_rate, currency: card.currency, partner_id: card.partner_id, partner_name: card.partner_name || null, office_id: card.office_id });
+      continue;
+    }
     const isFreightCard = card.charge_code === FREIGHT_BY_MODE[job.mode];
     if (quantify(card, job, isFreightCard) <= 0) continue; // job lacks the measure the card is priced on
     if (isWeightCard(card) && !weightJob) continue;
@@ -379,7 +401,10 @@ export function estimateAmounts(lines) {
 /** Preview for a prospective job payload (Create Job form): matched lines + the four estimate totals. */
 export async function previewRateCards(tx, p = {}) {
   const priced = await priceJobFromRateCards(tx, p);
-  return { ...priced, estimates: estimateAmounts(priced.lines) };
+  // SCHEDULED cards (valid_from in the future) are surfaced only as a non-binding reference: they are
+  // never applied to a quote / booking, and the estimates below only include binding lines.
+  const future = (priced.scheduled || []).map((l) => ({ ...l, binding: false }));
+  return { ...priced, future_lines: future, estimates: estimateAmounts(priced.lines) };
 }
 
 /** Context of a persisted job for rate-card matching (shipment + booking details + container list count). */
@@ -389,6 +414,7 @@ async function jobInputFromShipment(tx, s, p = {}) {
   return {
     mode: d?.mode, service_type: s.service_type, direction: d?.direction || 'EXPORT',
     carrier_id: p.carrier_id ?? d?.carrier_id ?? null,
+    office_id: s.office_id ?? null,
     pol: p.pol ?? s.pol ?? s.origin, pod: p.pod ?? s.pod ?? s.destination,
     container_type: p.container_type ?? s.container_type ?? d?.container_type,
     containers, chargeable_weight: d?.chargeable_weight, gross_weight: d?.gross_weight, volume_cbm: d?.volume_cbm,

@@ -125,9 +125,11 @@ export async function createDraftVoucher(tx, v, lines) {
   return inserted;
 }
 
-export async function getVoucher(tx, id) {
+export async function getVoucher(tx, id, user = null) {
   const v = await tx.one(`SELECT * FROM journal_vouchers WHERE id = $1`, [id]);
   if (!v) return null;
+  // Per-office scoping: a non-ADMIN user with an office may only read vouchers booked in that office.
+  if (user && user.role !== 'ADMIN' && user.office_id != null && Number(v.office_id) !== Number(user.office_id)) return null;
   v.lines = await tx.q(
     `SELECT l.*, c.name AS account_name, c.account_type FROM journal_lines l JOIN chart_of_accounts c ON c.account_code = l.account_code WHERE l.voucher_id = $1 ORDER BY l.line_no`,
     [id]
@@ -147,7 +149,7 @@ export async function approvalRuleFor(tx, voucherType, officeId, totalBase) {
 }
 
 export async function submitVoucher(tx, id, user, opts = {}) {
-  const v = await getVoucher(tx, id);
+  const v = await getVoucher(tx, id, user);
   if (!v) fail(404, 'voucher not found');
   if (v.status !== 'DRAFT') fail(409, `voucher is ${v.status}, cannot submit`);
   const totalBase = sum(v.lines.map((l) => l.debit_base));
@@ -162,7 +164,7 @@ export async function submitVoucher(tx, id, user, opts = {}) {
 }
 
 export async function approveVoucher(tx, id, user, approve = true, note) {
-  const v = await getVoucher(tx, id);
+  const v = await getVoucher(tx, id, user);
   if (!v) fail(404, 'voucher not found');
   if (v.status !== 'PENDING_APPROVAL') fail(409, `voucher is ${v.status}, not PENDING_APPROVAL`);
   if (!approve) {
@@ -180,6 +182,8 @@ export async function approveVoucher(tx, id, user, approve = true, note) {
 export async function postVoucher(tx, id, user, opts = {}) {
   const v = await tx.one(`SELECT * FROM journal_vouchers WHERE id = $1`, [id]);
   if (!v) fail(404, 'voucher not found');
+  // Per-office scoping: users booked to an office cannot post vouchers of another office.
+  if (user && user.role !== 'ADMIN' && user.office_id != null && opts.allowOtherOffice !== true && Number(v.office_id) !== Number(user.office_id)) fail(403, 'OFFICE_SCOPE: voucher belongs to another office');
   if (v.status === 'POSTED') return v;
   if (!['DRAFT', 'PENDING_APPROVAL'].includes(v.status)) fail(409, `voucher is ${v.status}, cannot post`);
   const p = await tx.one(`SELECT status FROM fiscal_periods WHERE period = $1`, [v.period]);
@@ -218,7 +222,7 @@ export async function createPostedVoucher(tx, v, lines, user, opts = {}) {
     // Approved + re-issued: post the SAME voucher number (no second draft), inheriting the approver's stamp.
     const raisedLines = await tx.q(`SELECT * FROM journal_lines WHERE voucher_id = $1`, [existing.id]);
     if (raisedLines.length !== lines.length && raisedLines.length !== 0) { /* keep original lines */ }
-    await postVoucher(tx, existing.id, user, { via: 'APPROVAL_RELEASED' });
+    await postVoucher(tx, existing.id, user, { via: 'APPROVAL_RELEASED', allowOtherOffice: true });
     return getVoucher(tx, existing.id);
   }
   const draft = await createDraftVoucher(tx, { ...v, idempotency_key: opts.idempotency_key || null }, lines);
@@ -228,7 +232,7 @@ export async function createPostedVoucher(tx, v, lines, user, opts = {}) {
     await audit(tx, draft.id, 'SUBMIT_FOR_APPROVAL', user?.id, { status: 'DRAFT' }, { status: 'PENDING_APPROVAL', rule_id: rule.id }, 'Auto-routed to approval matrix');
     return { ...(await getVoucher(tx, draft.id)) };
   }
-  await postVoucher(tx, draft.id, user, { via: 'EVENT_ENGINE' });
+  await postVoucher(tx, draft.id, user, { via: 'EVENT_ENGINE', allowOtherOffice: true });
   return getVoucher(tx, draft.id);
 }
 
@@ -246,12 +250,12 @@ export async function tryApproveParked(tx, id, approver) {
     fail(403, 'Maker-checker: the user who submitted the voucher cannot approve it');
   }
   await tx.run(`UPDATE journal_vouchers SET approved_by=$2, approved_at=now() WHERE id=$1`, [id, approver?.id || null]);
-  return postVoucher(tx, id, approver, { via: 'APPROVAL' });
+  return postVoucher(tx, id, approver, { via: 'APPROVAL', allowOtherOffice: true });
 }
 
 /** Immutable correction: exact mirror reversal. */
 export async function reverseVoucher(tx, id, user, opts = {}) {
-  const v = await getVoucher(tx, id);
+  const v = await getVoucher(tx, id, user);
   if (!v) fail(404, 'voucher not found');
   if (v.status !== 'POSTED') fail(409, `voucher is ${v.status}, only POSTED vouchers can be reversed`);
   if (v.reversed_by_voucher_id) fail(409, `voucher already reversed by ${v.reversed_by_voucher_id}`);
@@ -268,7 +272,7 @@ export async function reverseVoucher(tx, id, user, opts = {}) {
     source_module: v.source_module, source_ref: v.source_ref, shipment_id: v.shipment_id, partner_id: v.partner_id,
     reverses_voucher_id: v.id, created_by: user?.id,
   }, lines);
-  await postVoucher(tx, rev.id, user, { via: 'REVERSAL' });
+  await postVoucher(tx, rev.id, user, { via: 'REVERSAL', allowOtherOffice: true });
   // Immutable ledger design: the original row stays POSTED (never mutated); the one-time
   // reversed_by_voucher_id back-link marks it as reversed and points at the posted mirror.
   await tx.run(`UPDATE journal_vouchers SET reversed_by_voucher_id = $2 WHERE id = $1`, [id, rev.id]);

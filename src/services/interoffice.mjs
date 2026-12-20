@@ -3,6 +3,7 @@ import { dec, fmt, today, mulRate, sum } from '../core/dec.mjs';
 import { fail, json } from '../core/db.mjs';
 import { createPostedVoucher } from '../core/gl.mjs';
 import { getOffice, getPartner } from '../core/masters.mjs';
+import { officeScoped, assertOffice } from '../core/scope.mjs';
 
 /**
  * One branch bills / pays on behalf of another.
@@ -19,6 +20,10 @@ export async function interOfficeCharge(tx, doc, user) {
   const billing = await getOffice(tx, doc.billing_office);
   const performing = await getOffice(tx, doc.performing_office);
   if (billing.id === performing.id) fail(422, 'billing and performing office must differ');
+  // Per-office scoping: a user booked to an office cannot invoice on behalf of another branch pair.
+  if (officeScoped(user) && ![billing.id, performing.id].map(Number).includes(Number(user.office_id))) {
+    fail(403, `OFFICE_SCOPE: inter-office charge must involve your office ${user.office_id}`);
+  }
   const amount = dec(doc.amount);
   if (amount <= 0n) fail(422, 'amount must be > 0');
   // Two-pass: the counterpart id is a FK to the other voucher, so insert vA (no counterpart), then vB pointing at vA.
@@ -48,12 +53,15 @@ export async function interOfficeCharge(tx, doc, user) {
 
 /** Inter-office reconciliation: net due-to / due-from per office pair incl. settlement vouchers. */
 export async function interOfficeReconciliation(tx, filter = {}) {
+  const fOffice = filter.office_id === undefined || filter.office_id === null || filter.office_id === '' ? null : Number(filter.office_id);
   const rows = await tx.q(
     `SELECT v.office_id AS office_id, o.code AS office_code, o.name AS office_name, v.counterpart_office_id AS counterpart_id,
             SUM(l.debit_base - l.credit_base) AS net_due_from_base
        FROM journal_lines l JOIN journal_vouchers v ON v.id=l.voucher_id JOIN offices o ON o.id=v.office_id
       WHERE v.status='POSTED' AND l.account_code IN ('1160','2160') AND v.counterpart_office_id IS NOT NULL
-      GROUP BY 1,2,3,4 ORDER BY 1,4`
+        AND ($1::int IS NULL OR v.office_id=$1 OR v.counterpart_office_id=$1)
+      GROUP BY 1,2,3,4 ORDER BY 1,4`,
+    [fOffice]
   );
   const out = [];
   for (const r of rows) {
@@ -69,6 +77,9 @@ export async function interOfficeReconciliation(tx, filter = {}) {
 export async function interOfficeSettle(tx, doc, user) {
   const paying = await getOffice(tx, doc.paying_office);
   const receiving = await getOffice(tx, doc.receiving_office);
+  if (officeScoped(user) && ![paying.id, receiving.id].map(Number).includes(Number(user.office_id))) {
+    fail(403, `OFFICE_SCOPE: inter-office settlement must involve your office ${user.office_id}`);
+  }
   const amount = dec(doc.amount);
   if (amount <= 0n) fail(422, 'amount > 0 required');
   const date = doc.date || today();
@@ -93,19 +104,20 @@ export async function interOfficeSettle(tx, doc, user) {
 // ---------------------------------------------------------------------------------------------
 // SUB-AGENT STATEMENT OF ACCOUNT (SOA)
 // ---------------------------------------------------------------------------------------------
-export async function subAgentSoa(tx, partnerIdOrCode, asOf) {
+export async function subAgentSoa(tx, partnerIdOrCode, asOf, officeId = null) {
   const p = await getPartner(tx, partnerIdOrCode);
   const date = asOf || today();
+  const fOffice = officeId === undefined || officeId === null || officeId === '' ? null : Number(officeId);
   const items = await tx.q(
     `SELECT oi.*, v.voucher_no, v.voucher_date, s.job_no FROM open_items oi JOIN journal_vouchers v ON v.id=oi.voucher_id LEFT JOIN shipments s ON s.id=oi.shipment_id
-      WHERE oi.partner_id=$1 AND oi.status <> 'CLOSED' ORDER BY v.voucher_date, oi.id`, [p.id]
+      WHERE oi.partner_id=$1 AND oi.status <> 'CLOSED' AND ($2::int IS NULL OR oi.office_id=$2) ORDER BY v.voucher_date, oi.id`, [p.id, fOffice]
   );
   const receivable = items.filter((i) => i.item_type === 'AR').map((i) => ({ id: i.id, type: 'AR', document_no: i.document_no, voucher_no: i.voucher_no, date: i.voucher_date, currency: i.currency, amount: fmt(i.amount), settled: fmt(i.settled_amount), outstanding: fmt(dec(i.amount) - dec(i.settled_amount) - dec(i.disputed_amount)), fx_rate_usd: i.fx_rate, job_no: i.job_no }));
   const payable = items.filter((i) => i.item_type === 'AP').map((i) => ({ id: i.id, type: 'AP', document_no: i.document_no, voucher_no: i.voucher_no, date: i.voucher_date, currency: i.currency, amount: fmt(i.amount), settled: fmt(i.settled_amount), outstanding: fmt(dec(i.amount) - dec(i.settled_amount) - dec(i.disputed_amount)), fx_rate_usd: i.fx_rate, job_no: i.job_no }));
   const dueToUs = sum(receivable.map((r) => mulRate(r.outstanding, r.fx_rate_usd)));
   const dueFromUs = sum(payable.map((r) => mulRate(r.outstanding, r.fx_rate_usd)));
   const net = dueToUs - dueFromUs;
-  const adv = await tx.q(`SELECT direction, currency, remaining_amount, fx_rate_to_base FROM settlement_advances WHERE partner_id=$1 AND status <> 'CLOSED'`, [p.id]);
+  const adv = await tx.q(`SELECT direction, currency, remaining_amount, fx_rate_to_base FROM settlement_advances WHERE partner_id=$1 AND status <> 'CLOSED' AND ($2::int IS NULL OR office_id=$2)`, [p.id, fOffice]);
   return {
     partner: { id: p.id, code: p.code, name: p.name, type: p.partner_type, is_dual_role: p.is_dual_role, country: p.country, profit_share_pct: Number(p.profit_share_pct) },
     as_of: date, receivable_items: receivable, payable_items: payable,
@@ -116,9 +128,13 @@ export async function subAgentSoa(tx, partnerIdOrCode, asOf) {
 }
 
 /** Profit share split for a shipment with a sub-agent: e.g. 50/50 origin/destination. */
-export async function profitShare(tx, shipmentId, partnerId) {
+export async function profitShare(tx, shipmentId, partnerId, user = null) {
   const { getJobCosting } = await import('./events.mjs');
   const c = await getJobCosting(tx, shipmentId);
+  if (user) {
+    const job = await tx.one(`SELECT job_no, office_id FROM shipments WHERE id=$1`, [Number(c.shipment_id)]);
+    assertOffice(user, job?.office_id, `job ${job?.job_no || shipmentId}`);
+  }
   const p = await getPartner(tx, partnerId);
   const margin = dec(c.margin);
   const partnerShare = (margin * dec(p.profit_share_pct)) / 100n;
@@ -128,7 +144,9 @@ export async function profitShare(tx, shipmentId, partnerId) {
 /** Generate a Sub-Agent SOA settlement: net open AR vs AP in one voucher (dual-role partner). */
 export async function netSubAgentSoa(tx, partnerIdOrCode, user, opts = {}) {
   const p = await getPartner(tx, partnerIdOrCode);
-  const items = await tx.q(`SELECT * FROM open_items WHERE partner_id=$1 AND status NOT IN ('CLOSED') ORDER BY id`, [p.id]);
+  const scopeOffice = officeScoped(user) ? Number(user.office_id) : (opts.office_id === undefined || opts.office_id === null || opts.office_id === '' ? null : Number(opts.office_id));
+  if (scopeOffice != null) await getOffice(tx, scopeOffice);
+  const items = await tx.q(`SELECT * FROM open_items WHERE partner_id=$1 AND status NOT IN ('CLOSED') AND ($2::int IS NULL OR office_id=$2) ORDER BY id`, [p.id, scopeOffice]);
   const ar = items.filter((i) => i.item_type === 'AR' && i.currency === (opts.currency || i.currency));
   const cc = opts.currency || (ar[0]?.currency) || (items[0]?.currency) || 'USD';
   const arItems = items.filter((i) => i.item_type === 'AR' && i.currency === cc);
@@ -137,5 +155,5 @@ export async function netSubAgentSoa(tx, partnerIdOrCode, user, opts = {}) {
   const allocations = arItems.map((i) => ({ open_item_id: i.id, allocated_amount: fmt(dec(i.amount) - dec(i.settled_amount) - dec(i.disputed_amount)), fx_rate_doc_to_settle: '1' }));
   const payments = apItems.map((i) => ({ open_item_id: i.id, amount: fmt(dec(i.amount) - dec(i.settled_amount) - dec(i.disputed_amount)), fx_rate_doc_to_settle: '1' }));
   const { postSettlement } = await import('./settlement.mjs');
-  return postSettlement(tx, { kind: 'NETTING', settlement_date: opts.date || today(), office_id: opts.office_id || p.office_id || 1, partner_id: p.id, settlement_currency: cc, settlement_fx_rate: opts.fx_rate || '1', allocations, payments, notes: `Sub-agent SOA netting - ${p.name}`, idempotency_key: opts.idempotency_key }, user);
+  return postSettlement(tx, { kind: 'NETTING', settlement_date: opts.date || today(), office_id: scopeOffice || p.office_id || 1, partner_id: p.id, settlement_currency: cc, settlement_fx_rate: opts.fx_rate || '1', allocations, payments, notes: `Sub-agent SOA netting - ${p.name}`, idempotency_key: opts.idempotency_key }, user);
 }

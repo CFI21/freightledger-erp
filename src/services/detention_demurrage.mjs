@@ -4,6 +4,7 @@
 import { dec, fmt, fmtRate, mulRate, divRate, rate, divRound, RATE_SCALE } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
 import { getShipment } from '../core/masters.mjs';
+import { assertOffice } from '../core/scope.mjs';
 import { fxRate, createPostedVoucher } from '../core/gl.mjs';
 import { addShipmentCharge } from './ops.mjs';
 import { createOwnerCharge } from './container_owners.mjs';
@@ -259,6 +260,9 @@ async function convertTariffForJob(tx, tariffCurrency, tariffTotal, jobCurrency,
 /** Apply the container's applicable DEM/DET tariff, record it and bill the owner, the customer or both. */
 export async function applyDetentionDemurrageTariff(tx, p, user) {
   const ctx = await containerTariffContext(tx, p);
+  ctx.quote; // resolved before insert
+  // Scoped users work on their own office's register: the application is recorded against the job office,
+  // the explicit office_id, the container's current office or (last resort) the user's own office.
   const c = ctx.container;
   const quote = ctx.quote;
   const billTo = upperOr(p.bill_to, 'OWNER');
@@ -287,6 +291,7 @@ export async function applyDetentionDemurrageTariff(tx, p, user) {
   const n = await tx.val(`SELECT COUNT(*)::int FROM cntr_det_applications`);
   const appliedNo = `DTA-${new Date().getFullYear()}-${String(Number(n) + 1).padStart(5, '0')}`;
   const customerAmount = billCustomer ? conversion.amount : '0';
+  const tariffOffice = p.office_id || shipment?.office_id || c.current_office_id || (user && user.office_id != null ? Number(user.office_id) : null);
   const application = await tx.one(
     `INSERT INTO cntr_det_applications(
        applied_no, container_id, owner_id, shipment_id, office_id, charge_type, country_code, port_code,
@@ -296,7 +301,7 @@ export async function applyDetentionDemurrageTariff(tx, p, user) {
      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,'QUOTED',$19,$20,$21,$22,$23,$24,
        $25,$26,$27) RETURNING *`,
     [
-      appliedNo, c.id, owner?.id || null, shipmentId, p.office_id || c.current_office_id || null,
+      appliedNo, c.id, owner?.id || null, shipmentId, tariffOffice,
       quote.charge_type, quote.country_code, quote.port_code, quote.container_type, quote.free_days,
       ctx.dates.start_date, ctx.dates.end_date, quote.total_days, quote.chargeable_days, quote.containers,
       quote.currency, quote.total, JSON.stringify(quote.slabs_used), p.notes ? String(p.notes) : null, user?.id || null,
@@ -344,7 +349,7 @@ export async function applyDetentionDemurrageTariff(tx, p, user) {
       owner_id: owner.id,
       container_id: c.id,
       shipment_id: shipmentId,
-      office_id: p.office_id || c.current_office_id,
+      office_id: tariffOffice,
       charge_type: quote.charge_type,
       direction,
       amount: quote.total,
@@ -373,6 +378,7 @@ export async function applyDetentionDemurrageTariff(tx, p, user) {
 /** Issue the AR invoice for the customer leg of an applied DEM/DET tariff (only that charge is billed). */
 export async function invoiceDetentionApplication(tx, id, p, user) {
   const app = await tx.one(`SELECT * FROM cntr_det_applications WHERE id=$1`, [Number(id)]);
+  assertOffice(user, app?.office_id, 'detention application');
   if (!app) fail(404, 'tariff application not found');
   if (!app.customer_charge_id) fail(422, `application ${app.applied_no} has no customer charge (bill_to=${app.bill_to || 'OWNER'})`);
   if (!app.shipment_id) fail(422, `application ${app.applied_no} is not linked to a Job ID`);
@@ -414,8 +420,9 @@ export async function listApplications(tx, q = {}) {
        LEFT JOIN shipment_charges sc ON sc.id=a.customer_charge_id
       WHERE ($1::bigint IS NULL OR a.container_id=$1)
         AND ($2::text IS NULL OR a.status=$2)
+        AND ($4::int IS NULL OR a.office_id=$4)
       ORDER BY a.id DESC LIMIT $3`,
-    [intOrNull(q.container_id), nullIf(q.status), Number(q.limit) || 100]
+    [intOrNull(q.container_id), nullIf(q.status), Number(q.limit) || 100, intOrNull(q.office_id)]
   );
 }
 
@@ -436,6 +443,7 @@ const openBalance = (amount, settled) => dec(amount) - dec(settled || 0);
 /** Request waiving (full) or reducing (partial) an applied DEM/DET tariff. route: POST /api/containers/det-applications/:id/waive. */
 export async function requestDetentionWaiver(tx, id, p, user) {
   const app = await tx.one(`SELECT * FROM cntr_det_applications WHERE id=$1`, [Number(id)]);
+  assertOffice(user, app?.office_id, 'detention application');
   if (!app) fail(404, 'tariff application not found');
   if (app.status !== 'POSTED') fail(422, `application ${app.applied_no} is ${app.status}; only POSTED applications can be waived`);
   if (!app.charge_id) fail(422, `application ${app.applied_no} has no owner charge to waive`);
@@ -479,6 +487,7 @@ export async function requestDetentionWaiver(tx, id, p, user) {
  */
 export async function decideDetentionWaiver(tx, id, p, user, approve = true) {
   const app = await tx.one(`SELECT * FROM cntr_det_applications WHERE id=$1`, [Number(id)]);
+  assertOffice(user, app?.office_id, 'detention application');
   if (!app) fail(404, 'tariff application not found');
   if (app.waiver_status !== 'REQUESTED') fail(409, `application ${app.applied_no} has no waiver request awaiting approval (status ${app.waiver_status || 'NONE'})`);
   if (app.waiver_requested_by && user?.id && app.waiver_requested_by === user.id) fail(403, 'Maker-checker: the user who requested the waiver cannot decide on it');
@@ -638,13 +647,17 @@ export async function listWaiverAudit(tx, q = {}) {
        FROM voucher_audit_log l LEFT JOIN users u ON u.id=l.user_id
       WHERE l.voucher_id IS NULL AND l.action LIKE 'DET_WAIVER_%'
         AND ($1::text IS NULL OR l.note LIKE $1)
+        AND ($3::int IS NULL OR EXISTS (
+              SELECT 1 FROM cntr_det_applications a
+               WHERE a.office_id = $3
+                 AND (l.note LIKE a.applied_no || ' %' OR l.note = a.applied_no)))
       ORDER BY l.id DESC LIMIT $2`,
-    [q.applied_no ? `${q.applied_no} %` : null, Number(q.limit) || 100]
+    [q.applied_no ? `${q.applied_no} %` : null, Number(q.limit) || 100, intOrNull(q.office_id)]
   );
 }
 
 /** Pending waiver requests (manager queue) with container + amount context. */
-export async function listPendingWaivers(tx) {
+export async function listPendingWaivers(tx, officeId = null) {
   return tx.q(
     `SELECT a.*, c.container_no, o.owner_code, s.job_no, fo.code office_code, ur.username requested_by_name
        FROM cntr_det_applications a
@@ -653,8 +666,9 @@ export async function listPendingWaivers(tx) {
        LEFT JOIN shipments s ON s.id=a.shipment_id
        LEFT JOIN offices fo ON fo.id=a.office_id
        LEFT JOIN users ur ON ur.id=a.waiver_requested_by
-      WHERE a.waiver_status='REQUESTED'
-      ORDER BY a.waiver_requested_at DESC NULLS LAST, a.id DESC`
+      WHERE a.waiver_status='REQUESTED' AND ($1::int IS NULL OR a.office_id=$1)
+      ORDER BY a.waiver_requested_at DESC NULLS LAST, a.id DESC`,
+    [officeId == null ? null : Number(officeId)]
   );
 }
 

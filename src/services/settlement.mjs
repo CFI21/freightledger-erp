@@ -4,6 +4,7 @@ import { dec, fmt, fmtRate, rate, today, mulRate, divRate, sum } from '../core/d
 import { fail, json } from '../core/db.mjs';
 import { createPostedVoucher, submitVoucher, audit, tryApproveParked } from '../core/gl.mjs';
 import { getOffice, idempotent } from '../core/masters.mjs';
+import { officeScoped, assertOffice } from '../core/scope.mjs';
 
 async function nextNo(tx, kind, date) {
   const prefix = { RECEIPT: 'RCP', PAYMENT: 'PAY', CONTRA: 'CNT', NETTING: 'NET' }[kind] || 'STL';
@@ -15,7 +16,7 @@ async function nextNo(tx, kind, date) {
 const rateOrNull = (a, item, cur) => a.fx_rate_doc_to_settle || (item.currency === cur ? '1' : null);
 
 /** Preview a settlement without writing: FX gain/loss, remaining balances, deductions. */
-export async function previewSettlement(tx, doc) {
+export async function previewSettlement(tx, doc, user = null) {
   const cur = doc.settlement_currency || 'USD';
   const fxS = fmtRate(doc.settlement_fx_rate || '1');
   const out = { kind: doc.kind || 'RECEIPT', settlement_currency: cur, settlement_fx_rate: fxS, allocations: [], payments: [], errors: [] };
@@ -23,6 +24,7 @@ export async function previewSettlement(tx, doc) {
   for (const a of doc.allocations || []) {
     const item = await tx.one(`SELECT * FROM open_items WHERE id=$1`, [a.open_item_id]);
     if (!item) { out.errors.push(`open item ${a.open_item_id} not found`); continue; }
+    if (officeScoped(user) && Number(item.office_id) !== Number(user.office_id)) { out.errors.push(`${item.document_no} belongs to another office`); continue; }
     if (item.status === 'CLOSED') { out.errors.push(`${item.document_no} already closed`); continue; }
     const r = rateOrNull(a, item, cur);
     if (!r) { out.errors.push(`fx_rate_doc_to_settle required for ${item.document_no} (${item.currency} -> ${cur})`); continue; }
@@ -39,6 +41,7 @@ export async function previewSettlement(tx, doc) {
   for (const p of doc.payments || []) {
     const item = await tx.one(`SELECT * FROM open_items WHERE id=$1`, [p.open_item_id]);
     if (!item) { out.errors.push(`open item ${p.open_item_id} not found`); continue; }
+    if (officeScoped(user) && Number(item.office_id) !== Number(user.office_id)) { out.errors.push(`${item.document_no} belongs to another office`); continue; }
     if (item.status === 'CLOSED') { out.errors.push(`${item.document_no} already closed`); continue; }
     const r = rateOrNull(p, item, cur);
     if (!r) { out.errors.push(`fx_rate_doc_to_settle required for ${item.document_no}`); continue; }
@@ -68,6 +71,7 @@ export async function postSettlement(tx, doc, user) {
     // first attempt. Post the SAME voucher, flip the settlement row to POSTED and return the stored result.
     const parked = await tx.one(`SELECT * FROM settlements WHERE voucher_id=$1 ORDER BY id LIMIT 1`, [doc.approved_voucher_id]);
     if (!parked) fail(404, `parked settlement for voucher ${doc.approved_voucher_id} not found`);
+    assertOffice(user, parked.office_id, `settlement ${parked.settlement_no}`);
     let vStatus = 'PENDING_APPROVAL';
     if (parked.status !== 'POSTED') {
       const v = await tx.one(`SELECT * FROM journal_vouchers WHERE id=$1`, [parked.voucher_id]);
@@ -109,7 +113,7 @@ async function doPostSettlement(tx, doc, user) {
   const fxS = fmtRate(doc.settlement_fx_rate || '1');
   const kind = doc.kind || 'RECEIPT';
   if (rate(fxS) <= 0n) fail(422, 'settlement_fx_rate must be > 0');
-  const office = await getOffice(tx, doc.office_id);
+  const office = await getOffice(tx, officeScoped(user) ? Number(user.office_id) : doc.office_id);
   const officeId = office.id;
   const partnerId = doc.partner_id || null;
   const partner = partnerId ? await tx.one(`SELECT * FROM partners WHERE id=$1`, [partnerId]) : null;
@@ -129,6 +133,7 @@ async function doPostSettlement(tx, doc, user) {
   for (const a of doc.allocations || []) {
     const item = await tx.one(`SELECT * FROM open_items WHERE id=$1`, [a.open_item_id]);
     if (!item) fail(404, `open item ${a.open_item_id} not found`);
+    assertOffice(user, item.office_id, `open item ${item.document_no}`);
     if (item.item_type !== 'AR') fail(422, `${item.document_no} is not an AR item`);
     if (item.status === 'CLOSED') fail(409, `${item.document_no} already closed`);
     const rDocSettle = rateOrNull(a, item, cur);
@@ -166,6 +171,7 @@ async function doPostSettlement(tx, doc, user) {
   for (const p of doc.payments || []) {
     const item = await tx.one(`SELECT * FROM open_items WHERE id=$1`, [p.open_item_id]);
     if (!item) fail(404, `open item ${p.open_item_id} not found`);
+    assertOffice(user, item.office_id, `open item ${item.document_no}`);
     if (item.item_type !== 'AP') fail(422, `${item.document_no} is not an AP item`);
     if (item.status === 'CLOSED') fail(409, `${item.document_no} already closed`);
     const rate = rateOrNull(p, item, cur);
@@ -292,9 +298,11 @@ export async function applyAdvance(tx, payload, user) {
   return idempotent(tx, payload.idempotency_key, 'apply-advance', async () => {
     const adv = await tx.one(`SELECT * FROM settlement_advances WHERE id=$1`, [payload.advance_id]);
     if (!adv) fail(404, 'advance not found');
+    assertOffice(user, adv.office_id, 'advance');
     if (adv.status === 'CLOSED') fail(409, 'advance fully applied');
     const item = await tx.one(`SELECT * FROM open_items WHERE id=$1`, [payload.open_item_id]);
     if (!item) fail(404, 'open item not found');
+    assertOffice(user, item.office_id, `open item ${item.document_no}`);
     if (item.partner_id !== adv.partner_id) fail(422, 'advance and open item belong to different partners');
     if (item.status === 'CLOSED') fail(409, 'open item already closed');
     const amtDoc = dec(payload.amount);

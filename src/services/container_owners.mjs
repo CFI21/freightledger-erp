@@ -2,6 +2,7 @@
 // Owner charges can be pushed to the Job ID as BUY (payable to owner) or SELL (refund from owner) lines.
 import { dec, fmt } from '../core/dec.mjs';
 import { fail } from '../core/db.mjs';
+import { officeScoped, assertOffice } from '../core/scope.mjs';
 import { getOffice, getPartner, getShipment } from '../core/masters.mjs';
 import { addShipmentCharge } from './ops.mjs';
 
@@ -84,8 +85,9 @@ export async function listOwnerCharges(tx, q = {}) {
       WHERE ($1::int IS NULL OR ch.owner_id=$1)
         AND ($2::text IS NULL OR ch.direction=$2)
         AND ($3::text IS NULL OR ch.status=$3)
+        AND ($5::int IS NULL OR ch.office_id=$5)
       ORDER BY ch.id DESC LIMIT $4`,
-    [intOrNull(q.owner_id), nullIf(q.direction), nullIf(q.status), Number(q.limit) || 100]
+    [intOrNull(q.owner_id), nullIf(q.direction), nullIf(q.status), Number(q.limit) || 100, intOrNull(q.office_id)]
   );
 }
 
@@ -100,7 +102,9 @@ export async function createOwnerCharge(tx, p, user) {
   let container = null;
   if (p.container_id) container = await tx.one(`SELECT * FROM cntr_containers WHERE id=$1`, [Number(p.container_id)]);
   const shipment = p.shipment_id || p.job_no ? await getShipment(tx, p.shipment_id || p.job_no) : null;
-  const office = p.office_id ? await getOffice(tx, p.office_id) : null;
+  if (shipment) assertOffice(user, shipment.office_id, `job ${shipment.job_no}`);
+  if (container && container.shipment_id) { const cjob = await getShipment(tx, container.shipment_id); if (cjob) assertOffice(user, cjob.office_id, `job ${cjob.job_no}`); }
+  const office = officeScoped(user) ? await getOffice(tx, Number(user.office_id)) : (p.office_id ? await getOffice(tx, p.office_id) : null);
   const chargeCode = upperOr(p.charge_code, CHARGE_BY_TYPE[type]);
 
   let jobCharge = null;
@@ -153,7 +157,7 @@ export async function settleOwnerCharges(tx, p, user) {
 
   const n = await tx.val(`SELECT COUNT(*)::int FROM cntr_owner_settlements`);
   const settlementNo = `OS-${new Date().getFullYear()}-${String(Number(n) + 1).padStart(5, '0')}`;
-  const office = p.office_id ? await getOffice(tx, p.office_id) : null;
+  const office = officeScoped(user) ? await getOffice(tx, Number(user.office_id)) : (p.office_id ? await getOffice(tx, p.office_id) : null);
   const settlement = await tx.one(
     `INSERT INTO cntr_owner_settlements(settlement_no, owner_id, office_id, settlement_date, direction, amount, currency, fx_rate, reference_no, notes, created_by)
      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
@@ -200,7 +204,8 @@ export async function returnToOwnerStock(tx, p, user) {
   if (amount < 0n) fail(422, 'amount cannot be negative');
   const depot = p.depot_id ? await tx.one(`SELECT * FROM cntr_depots WHERE id=$1`, [Number(p.depot_id)]) : null;
   if (p.depot_id && !depot) fail(404, 'depot not found');
-  const office = p.office_id ? await getOffice(tx, p.office_id) : null;
+  if (officeScoped(user)) assertOffice(user, c.current_office_id, `container ${c.container_no}`);
+  const office = officeScoped(user) ? await getOffice(tx, Number(user.office_id)) : (p.office_id ? await getOffice(tx, p.office_id) : null);
   const returnDate = p.return_date || null;
 
   let jobCharge = null;
@@ -260,24 +265,25 @@ export async function returnToOwnerStock(tx, p, user) {
 // ---------------------------------------------------------------- STATEMENT
 export async function ownerStatement(tx, p) {
   const owner = await ownerBy(tx, p);
+  const officeId = intOrNull(p.office_id);
   const stock = await tx.q(
-    `SELECT status, COUNT(*)::int n FROM cntr_containers WHERE owner_partner_id=$1 GROUP BY status ORDER BY status`,
-    [owner.partner_id]
+    `SELECT status, COUNT(*)::int n FROM cntr_containers WHERE owner_partner_id=$1 AND ($2::int IS NULL OR current_office_id=$2) GROUP BY status ORDER BY status`,
+    [owner.partner_id, officeId]
   );
   const balances = await tx.q(
     `SELECT direction, status, SUM(amount - settled_amount) balance, COUNT(*)::int n
-       FROM cntr_owner_charges WHERE owner_id=$1 AND status IN ('OPEN','PARTIAL')
+       FROM cntr_owner_charges WHERE owner_id=$1 AND status IN ('OPEN','PARTIAL') AND ($2::int IS NULL OR office_id=$2)
       GROUP BY direction, status ORDER BY direction`,
-    [owner.id]
+    [owner.id, officeId]
   );
-  const charges = await listOwnerCharges(tx, { owner_id: owner.id, limit: 50 });
+  const charges = await listOwnerCharges(tx, { owner_id: owner.id, limit: 50, office_id: officeId });
   const settlements = await tx.q(
-    `SELECT * FROM cntr_owner_settlements WHERE owner_id=$1 ORDER BY id DESC LIMIT 50`, [owner.id]
+    `SELECT * FROM cntr_owner_settlements WHERE owner_id=$1 AND ($2::int IS NULL OR office_id=$2) ORDER BY id DESC LIMIT 50`, [owner.id, officeId]
   );
   let lease = null;
   try {
     const { leaseSummaryForOwner } = await import('./lease_accrual.mjs');
-    lease = await leaseSummaryForOwner(tx, owner.id);
+    lease = await leaseSummaryForOwner(tx, owner.id, officeId);
   } catch { lease = null; } // pre-migration database: lease accrual table may not exist until next boot
   return {
     owner,
