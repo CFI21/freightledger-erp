@@ -414,7 +414,7 @@ await check('Playwright E2E: dashboard, shipment sheet and settlement matrix ren
       await page.locator('#pwdNew').fill('E2eAdmin#12345');
       await page.locator('#pwdNew2').fill('E2eAdmin#12345');
       await page.locator('#modal-card [data-act="0"]').click();
-      await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
+      await page.locator('#modal.hidden').waitFor({ state: 'attached' });
       await page.locator('#view-dashboard').waitFor({ state: 'visible' });
       await page.waitForFunction(() => /Financial Command Center/.test(document.querySelector('#view-dashboard')?.innerText || ''), null, { timeout: 20000 });
       assert.match(await page.locator('#view-dashboard').innerText(), /Financial Command Center/);

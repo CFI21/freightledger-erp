@@ -54,7 +54,7 @@ try {
   await page.locator('#pwdNew').fill(NEW_PW);
   await page.locator('#pwdNew2').fill(NEW_PW);
   await page.locator('#modal-card [data-act="0"]').click();
-  await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
+  await page.locator('#modal.hidden').waitFor({ state: 'attached' });
   await page.locator('#officeFilter option').first().waitFor({ state: 'attached' });
   await page.locator('#health .dot.ok').waitFor();
   // Once the admin password is set the claim must be refused and disappear from the sign-in screen.
@@ -70,7 +70,7 @@ try {
   await page.locator('#loginPass').fill(NEW_PW);
   await page.locator('#loginBtn').click();
   await page.locator('#login-card.hidden').waitFor({ state: 'hidden' });
-  await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
+  await page.locator('#modal.hidden').waitFor({ state: 'attached' });
   await page.locator('#health .dot.ok').waitFor();
 
   // Session token for API calls made outside the browser (the cookie is HttpOnly, so take the token from login).
@@ -82,7 +82,7 @@ try {
   const closeModal = async () => {
     if (await page.locator('#modal.hidden').count()) return;
     await page.locator('#modal-card [data-act="0"]').first().click();
-    await page.locator('#modal:not(.hidden)').waitFor({ state: 'hidden' });
+    await page.locator('#modal.hidden').waitFor({ state: 'attached' });
   };
   const openForm = async (id) => {
     await page.locator(`#${id}`).click();
@@ -337,6 +337,9 @@ try {
   const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
   assert.equal(pdfBuf.subarray(0, 8).toString('latin1'), '%PDF-1.4', 'downloaded file is not a PDF');
   assert.ok(pdfBuf.length > 2000, 'PDF too small');
+  // back on the register (the PDF tab took the page away): the cancel click happens on the register view
+  await page.locator('[data-optab="logistics"]').click(); // the register lives on the Logistics tab
+  await page.locator(`.outboundCancel[data-id="${outId}"]`).waitFor({ state: 'visible' });
   await clearToast();
   await page.locator(`.outboundCancel[data-id="${outId}"]`).click();
   try {

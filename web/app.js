@@ -228,18 +228,27 @@ function formModal(title, fields, onSubmit, submitLabel = 'Submit', onResult = n
       const dialog = modal.seq; // the dialog token this submit belongs to
       try {
         const r = await onSubmit(body);
+        if (modal.seq !== dialog) { // the dialog was closed or replaced while the request was in flight
+          if (r !== undefined) refreshAndPaint().catch(() => {}); // the server side happened: bring the lists up to date (paint skipped while a dialog holds the screen)
+          return;
+        }
         // An onSubmit that already opened its own view (e.g. the printable owner statement) returns undefined: keep that view open.
         if (r === undefined) { if (onSubmit.length < 2) await refresh(); return; }
-        if (modal.seq !== dialog) return; // the dialog was closed or replaced while the request was in flight
         // Lists first (render skipped), then swap the form for its result: when the operator closes the result the
         // screen is already up to date, and no late refresh can replace the result or a dialog opened meanwhile.
         await refresh().catch(() => {});
         if (modal.seq !== dialog) return;
-        withDialog(() => modal(`${title} — result`, `<pre>${esc(JSON.stringify(r, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]));
+        // Lists are loaded: hold renders until the result dialog is on screen, then render the loaded state
+        render.suppress++;
+        modal(`${title} — result`, `<pre>${esc(JSON.stringify(r, null, 2))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]);
+        render.suppress--;
+        render();
         // Per-form follow-up after the "result" modal is dismissed (e.g. re-open the consolidation detail view).
         if (onResult) onResult(await whenModalDismissed(), r);
       }
-      catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+      catch (e) {
+        if (modal.seq === dialog) toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error');
+      }
     } },
   ]);
 }
@@ -305,26 +314,30 @@ function claimAdminModal() {
     <div id="claimErr" class="login-error hidden"></div>`, [
     { label: 'Cancel', class: 'quiet', run: closeModal },
     { label: 'Set admin password', run: async () => {
+      const dialogSeq = modal.seq; // the setup dialog this click belongs to
       const err = $('#claimErr');
       try {
         if ($('#claimPw').value !== $('#claimPw2').value) throw new Error('Passwords do not match');
         await post('/api/auth/claim-admin', { new_password: $('#claimPw').value });
+        if (modal.seq !== dialogSeq) return; // closed / replaced meanwhile
         closeModal();
         showLogin('');
         const userEl = $('#loginUser'); if (userEl) userEl.value = 'admin';
         const passEl = $('#loginPass'); if (passEl) { passEl.value = ''; passEl.focus(); }
         const le = $('#loginError'); le.textContent = 'Admin password set. Sign in as admin with your new password.'; le.classList.remove('hidden');
-      } catch (ex) { err.textContent = ex.message; err.classList.remove('hidden'); }
+      } catch (ex) { if (modal.seq === dialogSeq) { err.textContent = ex.message; err.classList.remove('hidden'); } }
     } },
   ]);
 }
 
-/** Load everything after a successful sign-in. */
-async function afterLogin() {
+/** Load everything after a successful sign-in. `overSeq`: the dialog token that must still be the newest one for this
+ * sign-in to take over the screen (a dialog opened meanwhile — e.g. the first-run setup — keeps the screen). */
+async function afterLogin(overSeq) {
   // Forced first-login password change: show the (non-dismissable) modal right away. The server refuses data calls
   // with 428 until the password is changed, so skip the data load; refresh() runs again after the password update.
   if (state.me?.must_change_password) {
     state.mustChangePending = true;
+    if (overSeq !== undefined && modal.seq !== overSeq) return; // another dialog took over meanwhile: it reports the outcome
     $('#login-card').classList.add('hidden');
     document.body.classList.remove('pre-auth');
     state.authenticated = true;
@@ -349,8 +362,12 @@ async function afterLogin() {
   $('#login-card').classList.add('hidden');
   document.body.classList.remove('pre-auth');
   state.authenticated = true;
+  // A forced password change (or a first-run setup dialog) owns the screen: the first data load runs once it is done
+  // (pwdModal(true) / the setup dialog call afterLogin() again), so a refresh that resolves late cannot replace it.
+  if (state.mustChangePending) return;
   try {
-    await refresh();
+    const paint = await refresh();
+    paint(); // sign-in has no dialog to wait for: paint the loaded state now (skipped if a dialog took over meanwhile)
   } catch (e) { toast(e.message, 'error'); }
   $('#health').innerHTML = '<span class="dot ok"></span> Connected to PostgreSQL';
 }
@@ -378,11 +395,12 @@ $('#login-form').addEventListener('submit', async (e) => {
   err.classList.add('hidden');
   try {
     const r = await post('/api/auth/login', { username: $('#loginUser').value.trim(), password: $('#loginPass').value });
+    const loginSeq = modal.seq; // the sign-in screen as it was when the credentials were sent: a dialog opened meanwhile (e.g. first-run setup) wins
     state.me = r.user;
     state.mustChangePending = !!r.user.must_change_password;
     $('#loginPass').value = '';
-    await afterLogin();
-    if (r.user.must_change_password) toast(`Signed in as ${r.user.username}. Set a new password before continuing (first login).`, 'error');
+    await afterLogin(loginSeq);
+    if (r.user.must_change_password && modal.seq === loginSeq) toast(`Signed in as ${r.user.username}. Set a new password before continuing (first login).`, 'error');
   } catch (ex) {
     err.textContent = ex.message;
     err.classList.remove('hidden');
@@ -399,15 +417,17 @@ function pwdModal(forced = false) {
     <div id="pwdErr" class="login-error hidden"></div>`, [
     ...(forced ? [] : [{ label: 'Cancel', class: 'quiet', run: closeModal }]),
     { label: forced ? 'Save password' : 'Update password', run: async () => {
+      const dialogSeq = modal.seq; // the dialog this click belongs to (the operator cannot leave it, but the setup modal may take over)
       try {
         if ($('#pwdNew').value !== $('#pwdNew2').value) throw new Error('New passwords do not match');
         await post('/api/auth/change-password', { current_password: $('#pwdCur').value, new_password: $('#pwdNew').value });
         state.me.must_change_password = false;
         state.mustChangePending = false;
-        closeModal();
+        if (modal.seq === dialogSeq) closeModal();
         toast('Password updated');
         if (forced) await afterLogin();
       } catch (ex) {
+        if (modal.seq !== dialogSeq) return; // the dialog was replaced meanwhile (e.g. setup): the error is not shown on another dialog
         if (forced) { const el = $('#pwdErr'); el.textContent = ex.message; el.classList.remove('hidden'); } else { $('#pwdErr').textContent = ex.message; $('#pwdErr').classList.remove('hidden'); toast(ex.message, 'error'); }
       }
     } },
@@ -433,6 +453,11 @@ function dropOffQuery() {
   const s = q.toString();
   return s ? `?${s}` : '';
 }
+/** Reload every list. The lists are loaded into `state` and a paint closure is RETURNED: `paint()` renders when no
+ * dialog owner is holding the screen (`render.suppress === 0`); while a dialog is open the hold skips the paint, so a
+ * background reload never pulls the dialog off the screen. Callers that change what is on screen right away invoke
+ * the closure (`(await refresh())()` / `refresh().then((paint) => paint())`); callers that are about to open a dialog
+ * leave rendering to it. */
 async function refresh() {
   let jobs = [ // (re-assigned below: Promise.all result)
     get('/api/dashboard' + filterQuery()).then((d) => state.dashboard = d),
@@ -475,20 +500,38 @@ async function refresh() {
   if (state.view === 'governance') jobs.push(get('/api/auth/users').then((d) => state.authUsers = d.users).catch(() => { state.authUsers = []; }));
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
   if (state.view === 'bank') jobs.push(get('/api/bank/statements').then((d) => state.statements = d.statements));
-  jobs = await Promise.all(jobs); // wait for every list first: no render() while some list is still loading (and calls the old render)
-  refresh.seq = (refresh.seq || 0) + 1;
-  if (render.suppress) return; // an action handler is about to show its own dialog after this refresh; let it render
-  render();
+  jobs = await Promise.all(jobs).then(() => {}); // wait for every list first: no render() while some list is still loading (and calls the old render)
+  // Reconciling render: the lists became newer state; paint only when the caller did not take over rendering (a
+  // refresh that was suppressed while the lists loaded does not paint either: its caller shows a dialog and renders).
+  return () => {
+    refresh.seq = (refresh.seq || 0) + 1;
+    if (render.suppress === 0) render();
+  };
 }
-/** Show an action's result dialog and refresh the lists behind it. The dialog is opened at once (the operator sees the
- * outcome immediately) and the lists are refreshed afterwards while dialog ownership is held, so the refresh's render
- * (and any other refresh finishing late) cannot pull the dialog — or a dialog opened meanwhile — off the screen. */
+/** Reload every list and then paint — the common "something changed on the server, show it" call. While a dialog holds
+ * the screen (`render.suppress > 0`) the paint is skipped, exactly like the closure refresh() returns. */
+const refreshAndPaint = () => refresh().then((paint) => paint());
+/** Reload every list in the background: the paint is held back while a dialog is on screen and applied once it closes
+ * (so a list row changed by an action inside a dialog is current when the operator gets back to the list).
+ * If no dialog is open the lists are painted as soon as they arrive. */
+function refreshWhenClosed() {
+  return refresh().then((paint) => {
+    if (render.suppress === 0) return paint();
+    // a dialog holds the screen: paint the loaded lists once it is gone (dismissed or replaced; the newer dialog, if
+    // any, owns the screen and keeps the paint held through render.suppress — then the paint is a no-op)
+    whenModalDismissed().then(() => { if (render.suppress === 0 || $('#modal').classList.contains('hidden')) paint(); });
+  }).catch(() => {});
+}
+/** Show an action's result dialog, refresh the lists behind it and render once they are in.
+ * `refresh.suppress` (a counter) is raised for the whole load so that no refresh's render (this one's or one that
+ * finishes late) can pull the dialog — or a dialog opened meanwhile — off the screen. */
 function withDialog(open) {
   open();
-  const prev = render.suppress;
-  render.suppress = true;
+  render.suppress++;
   return refresh().catch(() => {}).finally(() => {
-    render.suppress = prev;
+    // The refresh's own render was skipped (suppressed); render the loaded lists now unless another dialog's refresh
+    // is still current (inside its dialog, render.suppress > 0): the open dialog stays on the screen either way.
+    render.suppress--;
     render();
   });
 }
@@ -498,15 +541,18 @@ function setView(view) {
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
   $$('.view').forEach((v) => v.classList.toggle('hidden', v.id !== `view-${view}`));
   render();
-  refresh().catch((e) => toast(e.message, 'error'));
+  // the view is painted above from the state already loaded; the lists the new view needs (e.g. the settlement matrix)
+  // come in with the reload, whose paint is the reconcile step. A dialog that is on screen meanwhile (render.suppress > 0)
+  // keeps the screen as it is.
+  refresh().then((paint) => paint()).catch((e) => toast(e.message, 'error'));
 }
 $('#nav').addEventListener('click', (e) => {
   const b = e.target.closest('[data-view]');
   if (b) setView(b.dataset.view);
 });
-$('#refreshBtn').onclick = () => refresh();
-$('#officeFilter').onchange = (e) => { if (officeScoped()) { e.target.value = String(state.me.office_id); return; } state.office = e.target.value; refresh(); };
-$('#currencyFilter').onchange = (e) => { state.currency = e.target.value; refresh(); };
+$('#refreshBtn').onclick = () => refresh().then((paint) => paint()).catch((e) => toast(e.message, 'error'));
+$('#officeFilter').onchange = (e) => { if (officeScoped()) { e.target.value = String(state.me.office_id); return; } state.office = e.target.value; refresh().then((paint) => paint()).catch((e) => toast(e.message, 'error')); };
+$('#currencyFilter').onchange = (e) => { state.currency = e.target.value; refresh().then((paint) => paint()).catch((e) => toast(e.message, 'error')); };
 $('#logoutBtn').onclick = async () => {
   try { await post('/api/auth/logout', {}); } catch { /* ignore */ }
   // reset the session state completely: a stale must_change_password from the previous user must not lock the
@@ -522,6 +568,9 @@ function render() {
      bank: renderBank, reports: renderReports, governance: renderGovernance, operations: renderOperations,
      containers: renderContainers }[state.view] || (() => {}))();
 }
+// How many dialog owners are currently suppressing paints (0 = none). Must be a number: withDialog/formModal raise it
+// around a dialog's refresh and the paint gate below compares it to 0.
+render.suppress = 0;
 
 // ---------------------------------------------------------------- DASHBOARD
 function renderDashboard() {
@@ -588,7 +637,7 @@ function renderDashboard() {
   if (d.office_scope !== 'office') $$('#officePerfCard [data-office]').forEach((tr) => tr.onclick = () => {
     state.office = state.office === tr.dataset.office ? '' : tr.dataset.office;
     $('#officeFilter').value = state.office;
-    refresh();
+    refresh().then((paint) => paint()).catch((e) => toast(e.message, 'error'));
   });
 }
 
@@ -684,7 +733,7 @@ async function loadShipment(idOrJob) {
         try {
           const r = await post(`/api/shipments/${encodeURIComponent(d.shipment.id)}/containers`, { containers: $('#jobContainerListInput').value });
           toast(`Container list saved: ${r.count} container(s)${r.added.length ? ` · added ${r.added.join(', ')}` : ''}${r.removed.length ? ` · detached ${r.removed.join(', ')}` : ''}`);
-          await refresh();
+          (await refresh())();
           await loadShipment(idOrJob);
           const tabBtn = $$('[data-tab]').find((x) => x.dataset.tab === 'containers'); if (tabBtn) tabBtn.click();
         } catch (e) { msg(`Save failed: ${e.message}`, false); toast(`Save container list failed: ${e.message}`, 'error'); }
@@ -694,7 +743,7 @@ async function loadShipment(idOrJob) {
         try {
           const r = await del(`/api/shipments/${encodeURIComponent(d.shipment.id)}/containers/${encodeURIComponent(no)}`);
           toast(`Container ${no} detached from ${r.job_no} (${r.count} left on job)`);
-          await refresh();
+          (await refresh())();
           await loadShipment(idOrJob);
           const tabBtn = $$('[data-tab]').find((x) => x.dataset.tab === 'containers'); if (tabBtn) tabBtn.click();
         } catch (e) { msg(`Detach failed: ${e.message}`, false); toast(`Detach ${no} failed: ${e.message}`, 'error'); }
@@ -760,7 +809,7 @@ function newShipmentDialog() {
     { label: 'Create', run: async () => {
       try {
         const s = await post('/api/shipments', { job_no: $('#nsJob').value || undefined, customer_id: Number($('#nsCust').value), office_id: Number($('#nsOffice').value), service_type: $('#nsType').value, currency: $('#nsCur').value, exchange_rate_cust: $('#nsCur').value === 'USD' ? '1' : '1.08000000' });
-        closeModal(); toast(`Created ${s.job_no}`); await refresh(); state.selectedShipment = s.job_no; loadShipment(s.job_no);
+        closeModal(); toast(`Created ${s.job_no}`); (await refresh())(); state.selectedShipment = s.job_no; loadShipment(s.job_no);
       } catch (e) { toast(e.message, 'error'); }
     } },
   ]);
@@ -862,7 +911,7 @@ function renderSettlement() {
   $('#stKind').onchange();
   $$('.applyAdv').forEach((b) => b.onclick = async () => {
     if (!b.dataset.item) return toast('No open item to apply against', 'error');
-    try { const r = await post(`/api/advances/${b.dataset.id}/apply`, { open_item_id: Number(b.dataset.item), amount: $('#view-settlement .alloc').value }); toast(`Advance applied: ${r.voucher_no}`); await refresh(); }
+    try { const r = await post(`/api/advances/${b.dataset.id}/apply`, { open_item_id: Number(b.dataset.item), amount: $('#view-settlement .alloc').value }); toast(`Advance applied: ${r.voucher_no}`); (await refresh())(); }
     catch (e) { toast(e.message, 'error'); }
   });
   const collect = () => {
@@ -884,7 +933,7 @@ function renderSettlement() {
     catch (e) { toast(e.message, 'error'); }
   };
   $('#stPost').onclick = async () => {
-    try { const r = await post('/api/settlements', collect()); toast(`${r.settlement_no} · ${r.status} · FX ${r.realized_fx_total}`); await refresh(); }
+    try { const r = await post('/api/settlements', collect()); toast(`${r.settlement_no} · ${r.status} · FX ${r.realized_fx_total}`); (await refresh())(); }
     catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
   };
 }
@@ -914,7 +963,7 @@ function renderBank() {
       const parsed = await post('/api/bank/parse', { text: await f.text() });
       await post('/api/bank/statements', { statement_no: $('#bsNo').value, office_id: Number($('#bsOffice').value), bank_account_code: $('#bsAccount').value,
         currency: $('#bsCcy').value, lines: parsed.lines });
-      toast(`Imported ${parsed.lines.length} lines`); await refresh();
+      toast(`Imported ${parsed.lines.length} lines`); (await refresh())();
     } catch (e) { toast(e.message, 'error'); }
   };
   $$('.recon').forEach((b) => b.onclick = async () => {
@@ -1049,10 +1098,10 @@ function renderGovernance() {
     try { const v = await get(`/api/vouchers/${a.dataset.id}`); modal(`${v.voucher_no} · ${v.status}`, `<pre>${esc(JSON.stringify(v, null, 2).slice(0, 9000))}</pre>`, [{ label: 'Close', class: 'quiet', run: closeModal }]); }
     catch (err) { toast(err.message, 'error'); }
   });
-  $$('.approve').forEach((b) => b.onclick = async () => { try { const r = await post(`/api/vouchers/${b.dataset.id}/approve`, {}); toast(`Approved ${r.voucher_no || b.dataset.id}`); await refresh(); } catch (e) { toast(e.message, 'error'); } });
+  $$('.approve').forEach((b) => b.onclick = async () => { try { const r = await post(`/api/vouchers/${b.dataset.id}/approve`, {}); toast(`Approved ${r.voucher_no || b.dataset.id}`); (await refresh())(); } catch (e) { toast(e.message, 'error'); } });
   $$('.reverse').forEach((b) => b.onclick = () => modal('Reverse voucher?', '<p>A mirror reversal voucher will be posted; the original stays immutable.</p><label class="field">Reason<input id="revReason" placeholder="Correction reason"></label>', [
     { label: 'Cancel', class: 'quiet', run: closeModal },
-    { label: 'Post reversal', run: async () => { try { const r = await post(`/api/vouchers/${b.dataset.id}/reverse`, { reason: $('#revReason').value }); closeModal(); toast(`Reversal ${r.voucher_no} posted`); await refresh(); } catch (e) { toast(e.message, 'error'); } } },
+    { label: 'Post reversal', run: async () => { try { const r = await post(`/api/vouchers/${b.dataset.id}/reverse`, { reason: $('#revReason').value }); closeModal(); toast(`Reversal ${r.voucher_no} posted`); (await refresh())(); } catch (e) { toast(e.message, 'error'); } } },
   ]));
   $('#lockPeriod').onclick = async () => { try { await post(`/api/periods/${$('#period').value}/lock`, { lock: true }); toast('Period locked'); } catch (e) { toast(e.message, 'error'); } };
   $('#unlockPeriod').onclick = async () => { try { await post(`/api/periods/${$('#period').value}/lock`, { lock: false }); toast('Period reopened'); } catch (e) { toast(e.message, 'error'); } };
@@ -1183,7 +1232,7 @@ function jobModeForm() {
       if (f.type === 'select' && !(f.options || []).some(([ov]) => String(ov) === String(v))) return f;
       return { ...f, value: v };
     }));
-    const trigger = () => { clearTimeout(rcTimer); rcTimer = setTimeout(() => jobRateCardPreview($('#jobMode').value, $('#f_direction')?.value || 'EXPORT'), 180); };
+    const trigger = () => { clearTimeout(rcTimer); rcTimer = setTimeout(() => { const modeEl = $('#jobMode'); if (modeEl) jobRateCardPreview(modeEl.value, $('#f_direction')?.value || 'EXPORT'); }, 180); }; // the dialog may be closed when the timer fires
     for (const id of ['direction', 'service_type', 'carrier_id', 'pol', 'pod', 'container_type', 'container_no', 'gross_weight', 'volume_cbm', 'chargeable_weight', 'currency', 'fx_rate', 'booking_date']) {
       const el = $(`#f_${id}`); if (el) { el.onchange = trigger; el.oninput = trigger; }
     }
@@ -1198,6 +1247,7 @@ function jobModeForm() {
       const mode = $('#jobMode').value;
       const body = collectFormFields(jobModeFields(mode, $('#f_direction')?.value || 'EXPORT'));
       if (!body) return;
+      const dialogSeq = modal.seq; // the choose-mode dialog this click belongs to
       const direction = body.direction || 'EXPORT';
       delete body.direction;
       // estimate inputs still holding the rate-card preview amount are not manual overrides: send them as 0 so the
@@ -1206,9 +1256,10 @@ function jobModeForm() {
       for (const k of Object.keys(pv)) if (String(Number(body[k] || 0)) === String(Number(pv[k] || 0))) body[k] = 0;
       try {
         const r = await post('/api/bookings/freight', { ...body, mode, direction });
+        if (modal.seq !== dialogSeq) { refreshAndPaint().catch(() => {}); return; } // the dialog was closed / replaced meanwhile: just sync the lists
         state.jobModeDraft = null;
         closeModal(); withDialog(() => resultModal(`Create ${mode} job — result`, r));
-      } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+      } catch (e) { if (modal.seq === dialogSeq) toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
   $('#jobMode').onchange = () => wire(lastMode);
@@ -1263,10 +1314,12 @@ function rateCardForm() {
       if (body.valid_to === '') body.valid_to = null;
       if (body.partner_id === '') body.partner_id = null;
       body.office_id = body.office_id === '' || body.office_id == null ? null : Number(body.office_id);
+      const dialogSeq = modal.seq; // the rate-card dialog this click belongs to
       try {
         const r = await post('/api/rate-cards', { ...body, mode });
+        if (modal.seq !== dialogSeq) { refreshAndPaint().catch(() => {}); return; } // closed / replaced meanwhile: just sync the lists
         closeModal(); withDialog(() => resultModal(`Rate card ${r.card_no}`, r));
-      } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+      } catch (e) { if (modal.seq === dialogSeq) toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
   $('#rcMode').onchange = (e) => renderFields(e.target.value);
@@ -1277,6 +1330,8 @@ function rateCardForm() {
 async function jobRateCardPreview(mode, direction) {
   const box = $('#jobRateCardBox');
   if (!box) return;
+  // the dialog this preview belongs to (a debounce timer may fire after the job dialog was closed or replaced; modal.seq tells the dialogs apart)
+  const dialogSeq = modal.seq;
   const num = (id) => Number($(`#f_${id}`)?.value || 0) || 0;
   const cnos = ($('#f_container_no')?.value || '').split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
   const payload = {
@@ -1293,7 +1348,7 @@ async function jobRateCardPreview(mode, direction) {
   box.innerHTML = '<span style="color:var(--muted)">Matching rate cards…</span>';
   try {
     const r = await post('/api/rate-cards/preview', payload);
-    if (!$('#jobRateCardBox')) return; // modal closed / re-rendered meanwhile
+    if (modal.seq !== dialogSeq || !box.isConnected) return; // the job dialog was closed / replaced meanwhile: never write into another dialog's box
     state.jobRatePreview = r;
     const est = r.estimates || {};
     const fill = (id, v) => { const el = $(`#f_${id}`); if (el && document.activeElement !== el) el.value = String(Number(v || 0)); };
@@ -1339,14 +1394,15 @@ async function consolNewForm() {
 }
 
 let consolViewToken = 0; // monotonic: only the newest detail/reload render may paint (older in-flight fetches are dropped)
-let consolDetailCtx = null; // { id, c } of the consolidation currently shown in the detail modal (used by the form callbacks)
-const consolReload = (id) => { refresh().catch(() => {}); consolDetailModal(id); };
-async function consolDetailModal(id) {
+// `afterDismiss(seq)`: the re-opening only happens when the dialog that is closing is still the one that opened this
+// view chain (the generic form follows up with whenModalDismissed()); pass null to re-open unconditionally.
+const consolReload = (id, afterDismiss) => { refreshWhenClosed(); consolDetailModal(id, afterDismiss); };
+async function consolDetailModal(id, afterDismiss) {
   const token = ++consolViewToken;
   try {
     const c = await get(`/api/consolidations/${id}`);
     if (token !== consolViewToken) return; // a newer open/reload superseded this render
-    consolDetailCtx = { id: c.id, c };
+    if (afterDismiss != null && modal.seq !== afterDismiss) return; // the dialog that asked for this view was closed or replaced meanwhile
     const isOpen = c.status === 'OPEN';
     const caps = `${Number(c.capacity_cbm) > 0 ? c.capacity_cbm + ' CBM' : 'no CBM cap'}${Number(c.max_weight_kg) > 0 ? ' / ' + c.max_weight_kg + ' kg' : ''}`;
     const util = c.totals.utilization_cbm_pct != null ? `${c.totals.utilization_cbm_pct}% used · ${c.totals.capacity_left_cbm} CBM left` : 'no capacity cap';
@@ -1380,16 +1436,21 @@ async function consolDetailModal(id) {
       <h3 style="margin:12px 0 4px;font-size:12px">Cost allocations (${c.costs.length})</h3>
       <div class="scroll"><table><thead><tr><th>Charge</th><th class="num">Total</th><th>Basis</th><th>Source</th><th>Status</th><th>Split by house</th><th></th></tr></thead><tbody>${costs || '<tr><td colspan="7">No allocations — click “Allocate master COST lines” or “Manual allocation”</td></tr>'}</tbody></table></div>`,
       [{ label: 'Close', class: 'quiet', run: () => { $('#modal-card').classList.remove('modal-wide'); closeModal(); } }]);
+    $('#modal-card h2').dataset.consolId = String(c.id); // lets handlers behind this dialog reload it
     $('#modal-card').classList.add('modal-wide');
     const fail = (e) => toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 160) : ''}`, 'error');
     const on = (sel, fn) => { const el = $(sel); if (el) el.onclick = fn; };
+    const detailSeq = modal.seq; // the token of THIS detail dialog: anything it opens is only shown while it is still the newest dialog
+    let confirmSeq = null; // token of the "Close <consol>?" confirmation opened from here (the cancel action reloads under it)
+    // A dialog this detail view opened may only replace THIS detail dialog: if the operator closed it or another dialog
+    // took over while the request / re-open was in flight, the late dialog is dropped (and the error reported as a toast).
+    const showIfOwner = (open) => { if (modal.seq === detailSeq) open(); else if ($('#modal').classList.contains('hidden')) toast('Dialog closed — nothing changed'); };
     on('#cAddHouse', async () => {
       try {
         const d = await get('/api/consolidations/house-candidates?limit=200');
         const opts = (d.candidates || []).map((x) => [x.id, `${x.job_no} · ${x.customer_name || ''} · ${Number(x.volume_cbm || 0).toFixed(2)} CBM / ${Number(x.gross_weight || 0).toFixed(0)} kg`]);
         if (!opts.length) { toast('No OCEAN_LCL jobs available — create an SEA LCL job first', 'error'); return; }
-        const onResult = async (dismissed, r) => { await dismissed; consolDetailModal(consolDetailCtx.id); };
-        formModal('Add house job to ' + c.consol_no, [
+        showIfOwner(() => formModal('Add house job to ' + c.consol_no, [
           { id: 'shipment_id', label: 'OCEAN_LCL job', type: 'select', options: opts },
           { id: 'hbl_no', label: 'House BL (blank = job default)' },
           { id: 'volume_cbm', label: 'CBM (blank = job default)', type: 'number' },
@@ -1397,8 +1458,11 @@ async function consolDetailModal(id) {
           { id: 'packages', label: 'Packages (blank = job default)', type: 'number' },
           { id: 'cargo_desc', label: 'Cargo description' },
           { id: 'notes', label: 'Notes' },
-        ], async (b) => { const ctx = consolDetailCtx; const r = await post(`/api/consolidations/${ctx.id}/houses`, b); refresh().catch(() => {}); return r; }, 'Add house', onResult);
-      } catch (e) { fail(e); }
+        ], async (b) => { const r = await post(`/api/consolidations/${id}/houses`, b); refreshWhenClosed(); return r; }, 'Add house', (dismissed) => consolDetailModal(id, dismissed)));
+      } catch (e) {
+        if (modal.seq === detailSeq) closeModal(); // the candidates failed: drop the detail so the error toast is visible
+        fail(e);
+      }
     });
     $$('.cEditHouse').forEach((b) => b.onclick = () => {
       const h = c.houses.find((x) => String(x.shipment_id) === b.dataset.sid);
@@ -1409,21 +1473,21 @@ async function consolDetailModal(id) {
         { id: 'hbl_no', label: 'House BL', value: h.hbl_no || '' },
         { id: 'cargo_desc', label: 'Cargo description', value: h.cargo_desc || '' },
         { id: 'notes', label: 'Notes', value: h.notes || '' },
-      ], async (body) => { const r = await post(`/api/consolidations/${id}/houses/${h.shipment_id}`, body); refresh().catch(() => {}); return r; }, 'Save house', async (dismissed) => { await dismissed; consolDetailModal(id); });
+      ], async (body) => { const r = await post(`/api/consolidations/${id}/houses/${h.shipment_id}`, body); refreshWhenClosed(); return r; }, 'Save house', (dismissed) => consolDetailModal(id, dismissed));
     });
     $$('.cRemoveHouse').forEach((b) => b.onclick = async () => {
-      try { const r = await del(`/api/consolidations/${id}/houses/${b.dataset.sid}`); toast(`Removed ${r.removed} from ${r.consol_no}`); consolReload(id); } catch (e) { fail(e); }
+      try { const r = await del(`/api/consolidations/${id}/houses/${b.dataset.sid}`); toast(`Removed ${r.removed} from ${r.consol_no}`); consolReload(id, detailSeq); } catch (e) { fail(e); }
     });
     $$('.cDelAlloc').forEach((b) => b.onclick = async () => {
-      try { await del(`/api/consolidations/${id}/allocations/${b.dataset.id}`); toast('Allocation deleted'); consolReload(id); } catch (e) { fail(e); }
+      try { await del(`/api/consolidations/${id}/allocations/${b.dataset.id}`); toast('Allocation deleted'); consolReload(id, detailSeq); } catch (e) { fail(e); }
     });
     on('#cMasterJob', async () => {
-      try { const r = await post(`/api/consolidations/${id}/master-job`, {}); toast(`Master job ${r.master_job_no} created`); consolReload(id); } catch (e) { fail(e); }
+      try { const r = await post(`/api/consolidations/${id}/master-job`, {}); toast(`Master job ${r.master_job_no} created`); consolReload(id, detailSeq); } catch (e) { fail(e); }
     });
     on('#cAllocMaster', async () => {
       try {
         const r = await post(`/api/consolidations/${id}/allocate-from-master`, { basis: 'W_M' });
-        toast(`${r.allocated.length} master cost line(s) allocated, ${r.skipped.length} skipped`); consolReload(id);
+        toast(`${r.allocated.length} master cost line(s) allocated, ${r.skipped.length} skipped`); consolReload(id, detailSeq);
       } catch (e) { fail(e); }
     });
     on('#cAllocManual', () => {
@@ -1438,24 +1502,25 @@ async function consolDetailModal(id) {
       ], async (b) => {
         if (b.vendor_id === '') b.vendor_id = null;
         const r = await post(`/api/consolidations/${id}/allocate`, b);
-        if (!r.dry_run) refresh().catch(() => {});
+        if (!r.dry_run) refreshWhenClosed();
         return r;
-      }, 'Allocate', async (dismissed) => { await dismissed; consolDetailModal(id); });
+      }, 'Allocate', (dismissed) => consolDetailModal(id, dismissed));
     });
     on('#cPost', async () => {
       try {
         const r = await postApi(`/api/consolidations/${id}/post`, {}).catch((e) => { throw e.api_error; });
         if (r.failed_count) { toast(`${r.posted_count} allocation(s) posted, ${r.failed_count} NOT posted — ${r.failed[0]?.error || ''}`.slice(0, 400), 'error'); }
         else toast(`${r.posted_count} allocation(s) posted to house jobs`);
-        consolReload(id);
+        consolReload(id, detailSeq);
       } catch (e) { fail(e); }
     });
     on('#cReverse', async () => {
-      try { const r = await postApi(`/api/consolidations/${id}/reverse`, {}).catch((e) => { throw e.api_error; }); toast(`${r.reversed.length} allocation(s) reversed`); consolReload(id); } catch (e) { fail(e); }
+      try { const r = await postApi(`/api/consolidations/${id}/reverse`, {}).catch((e) => { throw e.api_error; }); toast(`${r.reversed.length} allocation(s) reversed`); consolReload(id, detailSeq); } catch (e) { fail(e); }
     });
     on('#cClose', async () => {
       try {
         const p = await post(`/api/consolidations/${id}/close`, {});
+        if (modal.seq !== detailSeq) return; // the detail dialog was closed / replaced while the preview loaded
         modal(`Close ${c.consol_no}?`, `<p>Closing stamps the MBL / vessel on <b>${p.would_close}</b> house job(s) and accrues their open estimated COST lines into the GL:</p><ul>${p.houses.map((j) => `<li>${esc(j)}</li>`).join('')}</ul><p style="font-size:11px;color:var(--muted)">${esc(p.note || '')}</p>`, [
           { label: 'Cancel', class: 'quiet', run: closeModal },
           { label: 'Confirm close', run: async () => {
@@ -1463,10 +1528,11 @@ async function consolDetailModal(id) {
             catch (e) { closeModal(); fail(e); }
           } },
         ]);
+        confirmSeq = modal.seq; // a cancellation from the confirm dialog only reloads if that dialog is still the newest
       } catch (e) { fail(e); }
     });
     on('#cCancel', async () => {
-      try { const r = await post(`/api/consolidations/${id}/cancel`, {}); toast(`${r.consol_no} cancelled — houses released`); consolReload(id); } catch (e) { fail(e); }
+      try { const r = await post(`/api/consolidations/${id}/cancel`, {}); toast(`${r.consol_no} cancelled — houses released`); consolReload(id, confirmSeq ?? detailSeq); } catch (e) { fail(e); }
     });
   } catch (e) { toast(e.message, 'error'); }
 }
@@ -1542,10 +1608,12 @@ function tradeDocForm() {
       const type = $('#tradeDocType').value;
       const body = collectFormFields(tradeDocFields(type));
       if (!body) return;
+      const dialogSeq = modal.seq; // the trade-document dialog this click belongs to
       try {
         const r = await post('/api/logistics/trade-documents', { ...body, doc_type: type });
+        if (modal.seq !== dialogSeq) { refreshAndPaint().catch(() => {}); return; } // closed / replaced meanwhile: just sync the lists
         closeModal(); withDialog(() => resultModal(`Issue ${TRADE_DOCS.find(([v]) => v === type)?.[1] || type} — result`, r));
-      } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+      } catch (e) { if (modal.seq === dialogSeq) toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
   $('#tradeDocType').onchange = (e) => renderFields(e.target.value);
@@ -1578,8 +1646,10 @@ function outboundDocForm() {
       const docType = $('#f_doc_type').value;
       const body = collectFormFields(fieldsFor(docType));
       if (!body) return;
+      const dialogSeq = modal.seq; // the outbound-document dialog this click belongs to
       try {
         const r = await post('/api/outbound-documents', { ...body, doc_type: docType });
+        if (modal.seq !== dialogSeq) { toast(`${outboundLabel(docType)} ${r.document.doc_no} generated (${r.document.pdf_size} bytes)`); refreshAndPaint().catch(() => {}); return; } // closed / replaced meanwhile: the document is in the register
         closeModal();
         toast(`${outboundLabel(docType)} ${r.document.doc_no} generated (${r.document.pdf_size} bytes)`);
         withDialog(() => modal(`${outboundLabel(docType)} ${r.document.doc_no} — generated`, `
@@ -1594,13 +1664,41 @@ function outboundDocForm() {
           { label: 'Download PDF', class: 'quiet', run: () => { downloadFile(`/api/outbound-documents/${r.document.id}/pdf?disposition=attachment`); } },
           { label: 'Close', class: 'quiet', run: closeModal },
         ]));
-      } catch (e) { toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
+      } catch (e) { if (modal.seq === dialogSeq) toast(`${e.message}${e.details ? ' ' + JSON.stringify(e.details).slice(0, 180) : ''}`, 'error'); }
     } },
   ]);
   $('#f_doc_type').onchange = renderFields;
   renderFields();
 }
 
+/** Cancel an issued outbound document from the register. Bound as the click handler of every .outboundCancel button
+ * (data-id = document id) and re-bound after each register repaint, so the button always maps to the current list. */
+async function outboundCancelHandler(b) {
+  const label = b.textContent;
+  b.textContent = 'Cancelling…';
+  let ok = false; // a successful cancel repaints the row at once
+  try {
+    const r = await post(`/api/outbound-documents/${b.dataset.id}/cancel`, {});
+    ok = true;
+    // optimistic: the row shows CANCELLED at once (the reload below confirms it; if the register view was left in the
+    // meantime the id/status are picked up by the next list load anyway)
+    state.outboundDocs = state.outboundDocs.map((x) => (Number(x.id) === Number(r.id ?? b.dataset.id) ? { ...x, status: 'CANCELLED' } : x));
+    toast(`Document ${r.doc_no} cancelled`);
+    // the register repaints from the optimistic state now; the reload below refreshes every list (its render is skipped
+    // while a dialog is open — the dialog on the screen, e.g. a consolidation detail, stays exactly as it is)
+    if (state.view === 'operations') opsTabPaint();
+    refresh().then((paint) => { if (state.view !== 'operations') paint(); }).catch(() => {});
+  }
+  catch (e) { toast(e.message, 'error'); }
+  if (!ok && b.isConnected) b.textContent = label;
+}
+let opsTabPaint = () => {}; // repaints the operations view with the current tab (same state: list refreshes and actions use it)
+// Long-lived handler registry for the list-row buttons of the operations view (cancel rate card, accept quote, open
+// consolidation, outbound PDF/cancel, …): registered ONCE per kind from the current render, wrapped so the handler
+// receives the element that is on screen (the freshly painted one after a repaint replaced the clicked one).
+const opsBound = Object.create(null);
+const opsBind = (sel, fn) => { opsBound[sel] = fn; $$(sel).forEach((b) => b.onclick = (e) => opsBound[sel](b, e)); };
+const bindOps = () => { for (const sel of Object.keys(opsBound)) $$(sel).forEach((b) => b.onclick = (e) => opsBound[sel](b, e)); };
 function renderOperations() {
   const tabs = [
     ['bookings', 'Create Job · Modes'], ['logistics', 'Logistics'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
@@ -1685,23 +1783,32 @@ function renderOperations() {
     <div class="page-head"><div><h1>Operations Forms</h1><p>Every operational action posts to the same GL spine — no disconnected forms</p></div></div>
     <div class="tabs">${tabs.map(([k, l]) => `<button class="tab ${t === k ? 'active' : ''}" data-optab="${k}">${esc(l)}</button>`).join('')}</div>
     ${body}`;
+  opsTabPaint = renderOperations; // repaint the current tab from the current state (callers that reload lists behind themselves)
   $$('[data-optab]').forEach((b) => b.onclick = () => { state.operationsTab = b.dataset.optab; renderOperations(); });
   const bind = (id, fn) => { const el = $(`#${id}`); if (el) el.onclick = fn; };
 
+  bindOps();
   if (t === 'bookings') {
     bind('opCreateJob', jobModeForm);
     $$('.openBooking').forEach((b) => b.onclick = () => { state.selectedShipment = b.dataset.job; setView('shipments'); });
   }
   if (t === 'ratecards') {
     bind('opRateCardNew', rateCardForm);
-    $$('.cancelRateCard').forEach((b) => b.onclick = async () => {
-      try { const r = await post(`/api/rate-cards/${b.dataset.id}/cancel`, {}); toast(`Rate card ${r.card_no} cancelled`); withDialog(() => resultModal(`Rate card ${r.card_no} cancelled`, r)); }
-      catch (e) { toast(e.message, 'error'); }
+    opsBind('.cancelRateCard', async (b) => {
+      const dialogSeq = modal.seq; // the result dialog only replaces the dialog that was open at click time
+      try {
+        const r = await post(`/api/rate-cards/${b.dataset.id}/cancel`, {});
+        toast(`Rate card ${r.card_no} cancelled`);
+        // the list row flips to CANCELLED from the reload; the result dialog (when the operator is still on the dialog that
+        // was open at click time) holds the screen and the lists are painted when it closes
+        if (modal.seq === dialogSeq) withDialog(() => resultModal(`Rate card ${r.card_no} cancelled`, r));
+        else refreshWhenClosed();
+      } catch (e) { toast(e.message, 'error'); }
     });
   }
   if (t === 'consolidations') {
     bind('opConsolNew', consolNewForm);
-    $$('.openConsol').forEach((b) => b.onclick = () => { refresh().catch(() => {}); consolDetailModal(Number(b.dataset.id)); });
+    opsBind('.openConsol', (b) => { refreshWhenClosed(); consolDetailModal(Number(b.dataset.id)); });
   }
   if (t === 'logistics') {
     bind('opMilestone', () => formModal('Logistics milestone', [
@@ -1739,18 +1846,12 @@ function renderOperations() {
     ], (b) => post('/api/logistics/documents', b), 'Save references'));
     bind('opTradeDoc', tradeDocForm);
     bind('opOutboundDoc', outboundDocForm);
-    $$('.outboundPdf').forEach((b) => b.onclick = () => {
+    opsBind('.outboundPdf', (b) => {
       const url = `/api/outbound-documents/${b.dataset.id}/pdf?disposition=${b.dataset.mode || 'inline'}`;
       if ((b.dataset.mode || 'inline') === 'attachment') { downloadFile(url); return; }
       openPdfTab(url, b.closest('tr')?.querySelector('td b')?.textContent || 'Outbound document');
     });
-    $$('.outboundCancel').forEach((b) => b.onclick = async () => {
-      const label = b.textContent;
-      b.textContent = 'Cancelling…';
-      try { const r = await post(`/api/outbound-documents/${b.dataset.id}/cancel`, {}); toast(`Document ${r.doc_no} cancelled`); await refresh(); }
-      catch (e) { toast(e.message, 'error'); }
-      finally { b.textContent = label; } // refresh() re-renders the register; restore the label if that was a no-op
-    });
+    opsBind('.outboundCancel', outboundCancelHandler); // stays bound to the Cancel buttons a repaint of the register puts back
   }
   if (t === 'quotes') {
     bind('opCreateQuote', () => formModal('Create quote', [
@@ -1763,9 +1864,13 @@ function renderOperations() {
       { id: 'currency', label: 'Currency', type: 'select', options: ccyOpts() },
       { id: 'fx_rate', label: 'FX rate → USD', value: '1' },
     ], (b) => post('/api/quotes', b), 'Create'));
-    $$('.acceptQuote').forEach((b) => b.onclick = async () => {
-      try { const r = await post(`/api/quotes/${b.dataset.id}/accept`, { override: b.dataset.override === '1' }); withDialog(() => resultModal('Quote accepted', r)); }
-      catch (e) { toast(`${e.message}${e.details?.credit ? ' — manager override available' : ''}`, 'error'); }
+    opsBind('.acceptQuote', async (b) => {
+      const dialogSeq = modal.seq; // the result dialog only replaces the dialog that was open at click time
+      try {
+        const r = await post(`/api/quotes/${b.dataset.id}/accept`, { override: b.dataset.override === '1' });
+        if (modal.seq === dialogSeq) withDialog(() => resultModal('Quote accepted', r));
+        else refreshWhenClosed();
+      } catch (e) { toast(`${e.message}${e.details?.credit ? ' — manager override available' : ''}`, 'error'); }
     });
   }
   if (t === 'warehouse') {
@@ -1849,7 +1954,7 @@ function renderOperations() {
     bind('opLock', () => formModal('Period control', [
       { id: 'period', label: 'Period', type: 'select', options: state.meta.fiscal_periods.map((p) => [p.period, `${p.period} — ${p.status}`]) },
       { id: 'lock', label: 'Lock period', type: 'checkbox', value: true },
-    ], async (b) => { const r = await post(`/api/periods/${b.period}/lock`, { lock: b.lock }); await refresh(); return r; }, 'Apply'));
+    ], async (b) => { const r = await post(`/api/periods/${b.period}/lock`, { lock: b.lock }); (await refresh())(); return r; }, 'Apply'));
   }
   if (t === 'interoffice') {
     bind('opIOCharge', () => formModal('Inter-office charge', [
@@ -1873,7 +1978,8 @@ function renderOperations() {
       { id: 'bank_account_code', label: 'Bank account', value: '1220' },
     ], (b) => post('/api/interoffice/settle', b), 'Settle'));
     bind('opIORecon', async () => {
-      try { const r = await get('/api/interoffice/reconciliation'); withDialog(() => resultModal('Inter-office reconciliation', r)); } catch (e) { toast(e.message, 'error'); }
+      const dialogSeq = modal.seq; // the result dialog only replaces the dialog that was open at click time
+      try { const r = await get('/api/interoffice/reconciliation'); if (modal.seq === dialogSeq) withDialog(() => resultModal('Inter-office reconciliation', r)); } catch (e) { toast(e.message, 'error'); }
     });
   }
   if (t === 'agents') {
@@ -2220,13 +2326,13 @@ function renderContainers() {
       ], async (body) => {
         const numOr = (v, d) => { const n = v === '' || v === undefined || v === null ? d : Number(v); return Number.isFinite(n) ? n : d; };
         state.cntrDropOffParams = { within_days: numOr(body.within_days, 7), allowed_days: numOr(body.allowed_days, 14), as_of: body.as_of || '', include_all: !!body.include_all };
-        await refresh();
+        await refresh(); // the lists are loaded when the result dialog (formModal) paints them
         const ow = state.cntrDropOff || {};
         return { within_days: ow.within_days, allowed_days: ow.allowed_days, as_of: ow.as_of || null, count: ow.count ?? null, overdue_count: ow.overdue_count ?? null, due_soon_count: ow.due_soon_count ?? null, at_dropoff_count: ow.at_dropoff_count ?? null, containers: (ow.containers || []).map((x) => ({ container_no: x.container_no, bucket: x.bucket, dropoff_due_date: x.dropoff_due_date, days_left: x.days_left, overdue_days: x.overdue_days, return_office_code: x.return_office_code })) };
       }, 'Apply filters');
     };
     bind('cntrDropOffEdit', dropOffModal);
-    bind('cntrDropOffReset', async () => { state.cntrDropOffParams = {}; await refresh(); toast('Drop-off filters reset'); });
+    bind('cntrDropOffReset', async () => { state.cntrDropOffParams = {}; (await refresh())(); toast('Drop-off filters reset'); });
   }
   if (t === 'owners') bind('cntrOwnerStmtCsv', () => formModal('Owner statement (printable / PDF / CSV)', [{ id: 'owner_id', label: 'Owner', type: 'select', options: ownerOpts() }], (b) => ownerStatementModal(b.owner_id), 'Open statement'));
   if (t === 'containers') bind('cntrNew', () => formModal('Register container', [
@@ -2266,7 +2372,8 @@ function renderContainers() {
     try { journeyModal(await get(`/api/containers/journey/${b.dataset.id}`)); } catch (e) { toast(e.message, 'error'); }
   });
   bind('cntrBackfill', async () => {
-    try { const r = await post('/api/containers/backfill', {}); withDialog(() => resultModal('Sync containers from bookings', r)); } catch (e) { toast(e.message, 'error'); }
+    const dialogSeq = modal.seq; // the result dialog only replaces the dialog that was open at click time
+    try { const r = await post('/api/containers/backfill', {}); if (modal.seq === dialogSeq) withDialog(() => resultModal('Sync containers from bookings', r)); else refreshAndPaint().catch(() => {}); } catch (e) { toast(e.message, 'error'); }
   });
 
   if (t === 'movements') bind('cntrMove', () => formModal('Post container movement', [
@@ -2453,13 +2560,13 @@ function renderContainers() {
       ], async (body) => {
         const wd = body.within_days === '' || body.within_days === undefined || body.within_days === null ? 7 : Number(body.within_days);
         state.cntrDetExposureParams = { within_days: Number.isFinite(wd) ? wd : 7, as_of: body.as_of || '', charge_type: body.charge_type || '', include_all: !!body.include_all };
-        await refresh();
+        await refresh(); // the lists are loaded when the result dialog (formModal) paints them
         const ex = state.cntrDetExposure || null;
         return { within_days: state.cntrDetExposureParams.within_days, charge_type: state.cntrDetExposureParams.charge_type || 'ALL', as_of: ex?.as_of || null, count: ex?.count ?? null, overdue_count: ex?.overdue_count ?? null, due_soon_count: ex?.due_soon_count ?? null, total_exposure_usd: ex?.total_exposure_usd ?? null, overdue_exposure_usd: ex?.overdue_exposure_usd ?? null, containers: (ex?.containers || []).map((x) => ({ container_no: x.container_no, bucket: x.bucket, days_left: x.days_left, overdue_days: x.overdue_days, estimated_exposure_usd: x.estimated_exposure_usd })) };
       }, 'Apply filters');
     };
     bind('detExposureEdit', detExposureModal);
-    bind('detExposureReset', async () => { state.cntrDetExposureParams = {}; await refresh(); toast('Free-time filters reset'); });
+    bind('detExposureReset', async () => { state.cntrDetExposureParams = {}; (await refresh())(); toast('Free-time filters reset'); });
     $$('.detApplyFromExposure').forEach((b) => b.onclick = () => {
       const containerId = Number(b.dataset.id);
       const legs = (state.cntrDetExposure?.containers || []).find((x) => x.container_id === containerId)?.legs || [];
@@ -2572,6 +2679,7 @@ function renderContainers() {
 
     $$('.taskAct').forEach((b) => b.onclick = async () => {
       const id = b.dataset.id, status = b.dataset.status;
+      const dialog = modal.seq; // the dialog token this click belongs to (nothing may replace a dialog opened meanwhile)
       if (status === 'DONE') {
         const task = state.cntrTasks.find((x) => x.id === Number(id)) || {};
         formModal(`Complete task ${task.task_no || ''}`, [
@@ -2581,7 +2689,7 @@ function renderContainers() {
         ], (body) => post(`/api/containers/tasks/${id}/status`, { ...body, status: 'DONE' }), 'Complete task');
         return;
       }
-      try { const r = await post(`/api/containers/tasks/${id}/status`, { status }); withDialog(() => resultModal('Task updated', r)); }
+      try { const r = await post(`/api/containers/tasks/${id}/status`, { status }); if (modal.seq === dialog) withDialog(() => resultModal('Task updated', r)); else refreshAndPaint().catch(() => {}); }
       catch (e) { toast(e.message, 'error'); }
     });
   }
@@ -2612,8 +2720,9 @@ async function runCommand() {
       <div class="delta">Confidence ${(result.confidence * 100).toFixed(0)}% · nothing is posted until you confirm.</div>`, [
       { label: 'Cancel', class: 'quiet', run: closeModal },
       { label: 'Confirm & post', run: async () => {
-        try { const r = await post('/api/ai/confirm', { draft: d }); closeModal(); modal('Posted', `<pre>${esc(JSON.stringify(r, null, 2))}</pre>`, [{ label: 'Done', class: 'quiet', run: closeModal }]); await refresh(); }
-        catch (e) { toast(e.message, 'error'); }
+        const dialogSeq = modal.seq; // the draft dialog this confirm belongs to
+        try { const r = await post('/api/ai/confirm', { draft: d }); if (modal.seq !== dialogSeq) return; closeModal(); withDialog(() => modal('Posted', `<pre>${esc(JSON.stringify(r, null, 2))}</pre>`, [{ label: 'Done', class: 'quiet', run: closeModal }])); }
+        catch (e) { if (modal.seq === dialogSeq) toast(e.message, 'error'); }
       } },
     ]);
   } catch (e) { status.textContent = 'error'; toast(e.message, 'error'); }
@@ -2634,7 +2743,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === '/') { e.preventDefault(); $('#cmd').focus(); return; }
   if (/^[1-9]$/.test(e.key)) { setView(['dashboard', 'shipments', 'voucher', 'settlement', 'bank', 'reports', 'governance', 'operations', 'containers'][Number(e.key) - 1]); return; }
-  if (e.key.toLowerCase() === 'r') { refresh(); return; }
+  if (e.key.toLowerCase() === 'r') { refreshAndPaint().catch((err) => toast(err.message, 'error')); return; }
   if (state.view === 'shipments' && (e.key === 'j' || e.key === 'k')) {
     e.preventDefault();
     state.shipmentIndex = Math.max(0, Math.min(state.shipments.length - 1, state.shipmentIndex + (e.key === 'j' ? 1 : -1)));
