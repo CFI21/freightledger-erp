@@ -233,7 +233,7 @@ export function permissionFor(method, path) {
   if (/\/(approve|reject|post|reverse)(\/|$)/.test(p) || /^\/api\/periods\/.+\/lock$/.test(p)) return 'approve';
   if (/^\/api\/(vouchers|settlements|interoffice|advances|bank|fx-revaluation|credit-notes|payroll|wms\/storage\/post|periods|interoffice\/recon|containers\/acquisition-cost)/.test(p)) return 'gl.write';
   if (/\/api\/(ai\/confirm|containers\/owner-settlements|containers\/lease-accrual|containers\/det-applications\/.+\/invoice|containers\/backfill)/.test(p)) return 'approve';
-  if (/^\/api\/(auth\/users|containers\/det-slabs|containers\/depots)/.test(p)) return 'master';
+  if (/^\/api\/(auth\/users|containers\/det-slabs|containers\/depots|imports\/det-slabs)/.test(p)) return 'master';
   if (/^\/api\/(quotes|shipments|bookings|events|settlements|interoffice|subagents|logistics|containers|containers\/owner|containers\/attach|containers\/journey|containers\/damage|containers\/det|wms|fleet|payroll|credit-notes|fx-revaluation|bank|ai\/(draft|confirm)|periods)/.test(p)) return 'write';
   return 'write';
 }

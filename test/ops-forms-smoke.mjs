@@ -142,7 +142,7 @@ try {
 
   const tabs = [
     ['bookings', ['opCreateJob']],
-    ['logistics', ['opMilestone', 'opContainerOp', 'opDocs', 'opTradeDoc']],
+    ['logistics', ['opMilestone', 'opContainerOp', 'opDocs', 'opTradeDoc', 'opImportCsv']],
     ['quotes', ['opCreateQuote']],
     ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
     ['fleet', ['opFleet', 'opPayroll', 'opCreditNote']],
@@ -1702,6 +1702,42 @@ try {
   await page.locator(`.openConsol[data-id="${created.id}"]`).click();
   await page.locator('#cAllocMaster').waitFor({ state: 'visible' });
   await page.locator('#modal-card').screenshot({ path: path.join(ROOT, 'preview/lcl-consolidation-detail.png') });
+  await closeModal();
+
+  // ---------------------------------------------------------------- CSV imports: preview -> commit (tariff slabs)
+  await page.locator('[data-optab="logistics"]').click();
+  await openForm('opImportCsv');
+  assert.equal(await page.locator('#imp_kind').inputValue(), 'det-slabs', 'import dialog opens on the tariff-slab type');
+  assert.equal(await page.locator('#imp_commit').evaluate((el) => el.classList.contains('hidden')), true, 'Import is hidden before a preview');
+  await page.locator('#imp_csv').fill('country_code,country_name,port_code,port_name,applies_to,container_type,from_day,to_day,daily_rate,currency,unlocode\n'
+    + 'NO,Norway,OSL,Oslo,DEMURRAGE,40HC,1,7,1200,NOK,NOOSL\n'
+    + 'NO,Norway,OSL,Oslo,BOGUS,ALL,1,,10,NOK,NOOSL\n');
+  await page.locator('#imp_preview').click();
+  await page.waitForFunction(() => /Preview/.test(document.querySelector('#imp_result')?.innerText || ''), null, { timeout: 20000 });
+  const preText = await page.locator('#imp_result').innerText();
+  assert.match(preText, /1\s+valid/);
+  assert.match(preText, /1\s+failed/);
+  assert.equal(await page.locator('#imp_commit').evaluate((el) => el.classList.contains('hidden')), false, 'Import is offered after a preview with valid rows');
+  // preview wrote nothing
+  const before = await (await apiFetch('/api/containers/det-slabs?limit=200')).json();
+  assert.ok(!(before.slabs || before.rows || []).some((s) => s.country_code === 'NO' && s.port_code === 'OSL'), 'preview must not create the slab');
+  await page.locator('#imp_commit').click();
+  await page.waitForFunction(() => /Committed/.test(document.querySelector('#imp_result')?.innerText || ''), null, { timeout: 20000 });
+  const comText = await page.locator('#imp_result').innerText();
+  assert.match(comText, /1\s+created/);
+  assert.match(comText, /1\s+failed/);
+  await closeModal();
+  const after = await (await apiFetch('/api/containers/det-slabs?limit=200')).json();
+  assert.ok((after.slabs || after.rows || []).some((s) => s.country_code === 'NO' && s.port_code === 'OSL' && s.applies_to === 'DEMURRAGE' && Number(s.from_day) === 1), 'committed slab must exist');
+  log('CSV import dialog: preview wrote nothing, commit created the valid slab row and reported the bad row');
+  // the same card (opened from the logistics tab) can switch to the container-list import type; the template button downloads the CSV
+  await page.locator('[data-optab="logistics"]').click();
+  await openForm('opImportCsv');
+  await page.locator('#imp_kind').selectOption('containers');
+  await page.waitForFunction(() => (document.querySelector('#importBody')?.innerText || '').includes('job_no, container_no'));
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 20000 }), page.locator('#imp_template').click()]);
+  assert.equal(dl.suggestedFilename(), 'freightledger-import-containers.csv');
+  log('import type switch shows the container-list columns and Download template saves freightledger-import-containers.csv');
   await closeModal();
 
   assert.deepEqual(errors, [], `browser errors: ${errors.join(' | ')}`);

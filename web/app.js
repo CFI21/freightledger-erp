@@ -174,6 +174,144 @@ function registerExportModal(register = 'containers') {
     } },
   ]);
 }
+
+// ---------------------------------------------------------------- CSV IMPORTS (Phase 5: carrier / agent EDI & imports)
+/** CSV import kinds: label, required role, help text, required columns and a sample row for the paste box. */
+const IMPORT_KINDS = {
+  'det-slabs': {
+    label: 'DEM/DET tariff slabs', role: 'manager',
+    help: 'Loads the DEM/DET tariff master (country, port, applies to, container type, day range, daily rate). Preview first: nothing is written until you press Import.',
+    required: 'country_code, country_name, port_code, port_name, applies_to, from_day, daily_rate',
+    sample: 'country_code,country_name,port_code,port_name,applies_to,container_type,from_day,to_day,daily_rate,currency,active,unlocode,notes\r\nGB,United Kingdom,SOU,Southampton,DEMURRAGE,ALL,1,4,55,GBP,TRUE,GBSOU,example row',
+  },
+  bookings: {
+    label: 'Bookings (create jobs)', role: 'operator',
+    help: 'Each row creates a Job ID through the same path as the Create Job form (mode prefix, booking, estimates, container registration, credit gate). Optional columns: direction, service_type, office, pol, pod, carrier, containers (SEA: a plain list "MSCU1234567, TCLU7654321", or structured "NUMBER TYPE | SEAL | NOTE" entries separated by line breaks inside a quoted cell), container_type, packages, gross_weight, volume_cbm, est_sell_freight, est_buy_freight, est_sell_local, est_buy_local, booking_date, etd, eta, incoterm, notes, use_rate_card, override (true overrides a credit block for a manager/admin); customer_ref is the customer\'s own PO reference, kept in the job notes.',
+    required: 'mode, customer',
+    sample: 'mode,customer,direction,pol,pod,carrier,containers,container_type,packages,gross_weight,volume_cbm,cargo_desc,currency,est_sell_freight,est_buy_freight,booking_date\r\nSEA,CUS-ALN,EXPORT,Jebel Ali,Rotterdam,VEN-MSC,"MSCU1234567 40HC",40HC,120,18500,28,General cargo,USD,2500,1900,2026-05-10',
+  },
+  containers: {
+    label: 'Container lists (link to jobs)', role: 'operator',
+    help: 'Links containers to jobs by Job no. A new container is registered with owner / agent, seal, free-until date and a GATE_OUT movement; use movement=NONE to register it without a movement (then a status such as AT_DEPOT or AT_CUSTOMS applies). An existing container already on the job is updated (seal, type, owner, agent, free until, notes) or skipped when nothing changed.',
+    required: 'job_no, container_no',
+    sample: 'job_no,container_no,container_type,seal_no,owner,agent,status,free_until,notes,movement\r\nSHP-3001,MSCU1234567,40HC,SL12345,VEN-MSC,,GATED_OUT,2026-05-20,loaded on board,',
+  },
+};
+/** The signed-in user ({ id, username, role, office_id }) is kept in state.me (set by afterLogin / /api/auth/me). */
+const importUserRole = () => state.me?.role || state.user?.role || null;
+const importRoleOk = (role) => role === 'manager' ? ['ADMIN', 'MANAGER'].includes(importUserRole()) : ['ADMIN', 'MANAGER', 'ACCOUNTANT', 'OPERATOR'].includes(importUserRole());
+const importStatusTone = (s) => s === 'created' || s === 'valid' ? 'ACTIVE' : s === 'error' ? 'HIGH' : s === 'updated' ? 'SCHEDULED' : 'CLOSED';
+const importRowDetail = (r) => {
+  if (r.status === 'error') return r.error || '';
+  if (r.status === 'skipped') return r.reason || '';
+  if (r.label) return r.label;
+  if (r.data) return Object.entries(r.data).filter(([, v]) => v !== null && v !== '' && v !== undefined).map(([k, v]) => `${k}: ${v}`).join(' · ');
+  return '';
+};
+/** The import dialog keeps its draft (type, CSV text, last result) across re-renders. */
+const importDraft = { kind: 'det-slabs', byKind: {} };
+/** Render the preview / commit result of a CSV import inside the import dialog. */
+function importResultHtml(res) {
+  const tone = res.failed ? (res.created + res.updated + res.valid ? 'MEDIUM' : 'HIGH') : 'ACTIVE';
+  const counts = res.dry_run
+    ? `<div class="pill ${tone}" style="margin-right:6px">Preview</div> <b>${res.valid}</b> valid · <b>${res.skipped}</b> skipped · <b>${res.failed}</b> failed · ${res.total} row(s) — nothing written`
+    : `<div class="pill ${tone}" style="margin-right:6px">Committed</div> <b>${res.created}</b> created · <b>${res.updated}</b> updated · <b>${res.skipped}</b> skipped · <b>${res.failed}</b> failed · ${res.total} row(s)`;
+  const rows = (res.rows || []).map((r) => `<tr><td class="num">${esc(r.line)}</td><td><span class="pill ${importStatusTone(r.status)}">${esc(r.status)}</span></td><td style="word-break:break-word">${esc(importRowDetail(r))}</td></tr>`).join('');
+  const lists = res.job_lists && Object.keys(res.job_lists).length ? `<p style="font-size:12px;color:var(--muted);margin:8px 0 0">Job container lists now: ${Object.entries(res.job_lists).map(([j, l]) => `<b>${esc(j)}</b> → ${esc((l || []).join(', ') || '—')}`).join(' · ')}</p>` : '';
+  return `<p style="margin:0 0 8px">${counts}</p><div class="scroll" style="max-height:44vh"><table><thead><tr><th class="num">Line</th><th>Status</th><th>Detail</th></tr></thead><tbody>${rows || '<tr><td colspan="3">No rows</td></tr>'}</tbody></table></div>${lists}`;
+}
+/** (Re)render the import dialog body and its footer state from importDraft. The dialog token (modal.seq) is untouched. */
+function importRender() {
+  const el = $('#importBody');
+  if (!el) return;
+  const k = importDraft.kind;
+  const meta = IMPORT_KINDS[k];
+  const def = importDraft.byKind[k] || { csv: '', filename: '', result: null };
+  importDraft.byKind[k] = def;
+  const allowed = importRoleOk(meta.role);
+  el.innerHTML = `
+    <div class="form-row">
+      <label class="field">Import type<select id="imp_kind">${Object.entries(IMPORT_KINDS).map(([key, m]) => `<option value="${key}" ${key === k ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
+      <label class="field">CSV file<input id="imp_file" type="file" accept=".csv,text/csv"></label>
+      <button class="btn quiet" id="imp_template" type="button" style="align-self:flex-end">Download template</button>
+    </div>
+    <p style="color:var(--muted);font-size:12px;margin:6px 0">${esc(meta.help)}</p>
+    <p style="color:var(--muted);font-size:11px;margin:0 0 6px">Required columns: <b>${esc(meta.required)}</b>${def.filename ? ` · loaded from <b>${esc(def.filename)}</b>` : ''}</p>
+    <label class="field" style="display:block">CSV content<textarea id="imp_csv" rows="7" style="width:100%;font:12px var(--mono)" placeholder="Pick a CSV file above or paste the CSV text here (first row = column headers)" spellcheck="false">${esc(def.csv || '')}</textarea></label>
+    <div id="imp_result" style="margin-top:10px">${def.result ? importResultHtml(def.result) : ''}</div>`;
+  $('#imp_kind').onchange = () => { importDraft.kind = $('#imp_kind').value; importRender(); };
+  $('#imp_file').onchange = async () => {
+    const f = $('#imp_file').files?.[0];
+    if (!f) return;
+    const text = await f.text();
+    const cur = importDraft.byKind[importDraft.kind] || {};
+    importDraft.byKind[importDraft.kind] = { ...cur, csv: text, filename: f.name, result: null };
+    importRender();
+  };
+  $('#imp_csv').oninput = (e) => {
+    const cur = importDraft.byKind[importDraft.kind] || {};
+    importDraft.byKind[importDraft.kind] = { ...cur, csv: e.target.value, filename: cur.filename || '', result: null };
+    $('#imp_result').innerHTML = '';
+    importButtons();
+  };
+  $('#imp_template').onclick = () => downloadFile(`/api/imports/${encodeURIComponent(k)}/template`);
+  importButtons();
+}
+/** Footer buttons: Preview always (when the role allows), Import only after a clean preview with valid rows. */
+function importButtons() {
+  const k = importDraft.kind;
+  const meta = IMPORT_KINDS[k];
+  const def = importDraft.byKind[k] || {};
+  const allowed = importRoleOk(meta.role);
+  const preview = $('#imp_preview'), commit = $('#imp_commit'), hint = $('#imp_hint');
+  if (preview) preview.disabled = !allowed;
+  const showImport = allowed && def.result && def.result.dry_run === true && def.result.valid > 0;
+  if (commit) { commit.classList.toggle('hidden', !showImport); commit.disabled = importDraft.busy === true; }
+  if (preview) preview.disabled = !allowed || importDraft.busy === true;
+  if (hint) hint.textContent = allowed ? `Preview validates every row and writes nothing; Import writes the valid rows (each row is independent — bad rows are reported, not fatal).` : `Your role (${importUserRole() || '—'}) cannot import ${meta.label}: ${meta.role === 'manager' ? 'a manager or admin' : 'an operator or above'} is required.`;
+}
+/** Preview (commit=false) or commit (commit=true) the CSV currently in the import dialog. */
+async function importRun(commit) {
+  const k = importDraft.kind;
+  const def = importDraft.byKind[k] || (importDraft.byKind[k] = { csv: '', filename: '', result: null });
+  const text = $('#imp_csv')?.value ?? def.csv ?? '';
+  def.csv = text;
+  if (!text.trim()) { toast('Paste CSV text or choose a CSV file first', 'error'); return; }
+  const dialog = modal.seq; // the dialog this request belongs to
+  importDraft.busy = true; importButtons();
+  try {
+    const r = await post(`/api/imports/${k}`, { csv: text, filename: def.filename || undefined, ...(commit ? { commit: true } : {}) });
+    if (modal.seq !== dialog) { if (commit) refreshAndPaint().catch(() => {}); return; } // dialog closed meanwhile: commit happened server-side, repaint when possible
+    importDraft.busy = false;
+    def.result = r;
+    importRender();
+    if (commit) {
+      toast(`${r.created} created · ${r.updated} updated · ${r.skipped} skipped · ${r.failed} failed`);
+      refreshWhenClosed().catch(() => {}); // reload the lists behind the dialog; they paint once it is closed
+    } else {
+      toast(r.failed ? r.summary : `Preview OK — ${r.valid} valid row(s), nothing written`);
+    }
+  } catch (e) {
+    importDraft.busy = false;
+    if (modal.seq === dialog) { importButtons(); toast(apiErrorText(e), 'error'); }
+  }
+}
+/** Import CSV dialog: choose the import type, load or paste a CSV, Preview (validates, writes nothing), then Import. */
+function importModal(kind = 'det-slabs') {
+  importDraft.kind = IMPORT_KINDS[kind] ? kind : 'det-slabs';
+  importDraft.busy = false;
+  const def = importDraft.byKind[importDraft.kind] || {};
+  if (!def.result) { importDraft.byKind[importDraft.kind] = { ...def, result: null }; }
+  modal('Import CSV', '<div id="importBody"></div><p id="imp_hint" style="font-size:11px;color:var(--muted);margin:8px 0 0"></p>', [
+    { label: 'Close', class: 'quiet', run: closeModal },
+    { label: 'Preview', class: 'quiet', run: () => importRun(false) },
+    { label: 'Import', run: () => importRun(true) },
+  ]);
+  $('#modal-card').classList.add('modal-wide');
+  const acts = $$('#modal-card [data-act]');
+  acts[1].id = 'imp_preview'; acts[2].id = 'imp_commit';
+  importRender();
+}
 function journeyModal(j) {
   const a = j.acquisition || {};
   const cur = j.current || {};
@@ -1719,6 +1857,7 @@ function renderOperations() {
       ${opCard('opDocs', 'BL / AWB references', 'Update master and house BL/AWB, vessel/flight, container and routing.', 'Save references')}
       ${opCard('opTradeDoc', 'Trade documents', 'One form for customs declaration, packing list, manifest and delivery order — fee posts to the Job ID.', 'Issue document')}
       ${opCard('opOutboundDoc', 'Outbound documents (PDF)', 'Generate a House B/L, Arrival Notice, Delivery Order, Debit Note or Credit Note as a PDF for the Job ID.', 'New PDF document')}
+      ${opCard('opImportCsv', 'Import CSV', 'Bulk-load DEM/DET tariff slabs, bookings (creates jobs) or container lists (links containers to jobs). Preview validates every row first; nothing is written until Import.', 'Import CSV')}
     </div>
     <div class="card" style="margin-top:14px"><h3>Outbound documents (PDF)</h3><div class="scroll"><table><thead><tr><th>Document no</th><th>Type</th><th>Job</th><th>Customer</th><th class="num">Total</th><th>Status</th><th>Issued</th><th></th></tr></thead><tbody>
       ${state.outboundDocs.slice(0, 40).map((d) => `<tr><td><b>${esc(d.doc_no)}</b></td><td>${esc(outboundLabel(d.doc_type))}</td><td>${esc(d.job_no)}</td><td>${esc(d.partner_name || '—')}</td><td class="num">${esc(money(d.total_amount, d.currency))}</td><td><span class="pill ${esc(String(d.status).toLowerCase())}">${esc(d.status)}</span></td><td>${esc(String(d.created_at).slice(0, 10))}</td><td class="actions"><button class="btn quiet outboundPdf" data-id="${esc(d.id)}" data-mode="inline">PDF</button><button class="btn quiet outboundPdf" data-id="${esc(d.id)}" data-mode="attachment">Download</button>${d.status !== 'CANCELLED' ? `<button class="btn quiet outboundCancel" data-id="${esc(d.id)}">Cancel</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="8">No outbound documents yet — generate one above</td></tr>'}</tbody></table></div></div>
@@ -1846,6 +1985,7 @@ function renderOperations() {
     ], (b) => post('/api/logistics/documents', b), 'Save references'));
     bind('opTradeDoc', tradeDocForm);
     bind('opOutboundDoc', outboundDocForm);
+    bind('opImportCsv', () => importModal('det-slabs'));
     opsBind('.outboundPdf', (b) => {
       const url = `/api/outbound-documents/${b.dataset.id}/pdf?disposition=${b.dataset.mode || 'inline'}`;
       if ((b.dataset.mode || 'inline') === 'attachment') { downloadFile(url); return; }
@@ -2078,6 +2218,7 @@ function renderContainers() {
       ${opCard('cntrJourneyStart', 'Start container journey', 'How the container entered the fleet — purchase, exchange, lease or one-way lease — opens its journey timeline.', 'Start journey')}
       ${opCard('cntrBackfill', 'Sync from bookings', 'Scan every Job ID with a container number and auto-register missing containers, lessor owners and gate-out movements.', 'Sync now')}
       ${opCard('cntrExport', 'Download container register', 'CSV export of the container register, owner containers, movements, owner charges or partner change history.', 'Download CSV')}
+      ${opCard('cntrImport', 'Import container list', 'Link containers to jobs from a CSV list (job_no, container_no, type, seal, owner, agent, status, free until, movement). Preview first, then import.', 'Import CSV')}
       ${opCard('cntrAcqPost', 'Post acquisition cost', 'Capitalise a purchase / exchange cost to Container Fleet (asset 1400) or charge a one-way lease fee to the lessor owner (TO_OWNER, optional Job COST).', 'Post acquisition')}
       ${opCard('cntrAcqPreview', 'Preview acquisition cost', 'See the posting plan (capitalise or one-way lease fee), amount, currency and GL accounts before posting.', 'Preview plan')}
     </div>
@@ -2297,7 +2438,7 @@ function renderContainers() {
     }, 'Run projection');
   };
 
-  if (t === 'containers') bind('cntrExportCsv', () => registerExportModal('containers'));
+  if (t === 'containers') { bind('cntrExportCsv', () => registerExportModal('containers')); bind('cntrImport', () => importModal('containers')); }
   if (t === 'containers') {
     const acqForm = () => formModal('Post acquisition cost', [
       { id: 'container_id', label: 'Container (with an acquisition journey)', type: 'select', options: cntrOpts() },

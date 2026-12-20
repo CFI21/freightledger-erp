@@ -19,6 +19,7 @@ import { postSettlement } from '../src/services/settlement.mjs';
 import { autoReconcile } from '../src/services/ops.mjs';
 import { extractVendorBill, nlParse } from '../src/services/ai_extract.mjs';
 import { generateOutboundDocument, listOutboundDocuments, getOutboundDocument, cancelOutboundDocument } from '../src/services/outbound_documents.mjs';
+import { runImport, parseCsv, importTemplateCsv, IMPORT_KINDS } from '../src/services/imports.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -1973,6 +1974,492 @@ await check('Phase 5: outbound documents — House B/L, Arrival Notice, Delivery
     const afterList = await j(await get('/api/outbound-documents?status=CANCELLED', op.token));
     assert.ok(afterList.documents.some((d) => d.id === gd.document.id));
     assert.equal((await get('/api/outbound-documents/999999', adm.token)).status, 404);
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+await check('Phase 5: CSV imports — DEM/DET tariff slabs, bookings (create jobs) and container lists (link to jobs): dry-run preview, per-row savepoints, audit, office scope and RBAC', async () => {
+  // 0) RFC 4180 parsing: quoted commas, doubled quotes, embedded newline, CRLF / LF, BOM, blank lines.
+  assert.deepEqual(parseCsv('\uFEFFa,b\r\n"x, y","he said ""hi"""\r\n\r\n1,"multi\nline"'), [['a', 'b'], ['x, y', 'he said "hi"'], [''], ['1', 'multi\nline']]);
+  assert.deepEqual(parseCsv('a,b\n1,2'), [['a', 'b'], ['1', '2']]);
+  assert.throws(() => parseCsv('a,b\n"never closed,2'), /not closed/);
+  assert.deepEqual(IMPORT_KINDS, ['det-slabs', 'bookings', 'containers']);
+  assert.throws(() => importTemplateCsv('nope'), (e) => e.status === 422);
+
+  const impAdmin = { id: 1, username: 'admin', role: 'ADMIN', office_id: 1 };
+  const impOp2 = { id: 4, username: 'operator', role: 'OPERATOR', office_id: 2 }; // JEA operator
+  const impMgr3 = { id: 5, username: 'rot.manager', role: 'MANAGER', office_id: 3 }; // ROT manager
+  const csvRow = (header, obj) => header.split(',').map((h) => { const v = obj[h]; return v == null ? '' : (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v)); }).join(',');
+  const errOf = async (fn, status) => {
+    const e = await fn().then(() => null, (err) => err);
+    assert.ok(e, `expected HTTP ${status} error`);
+    assert.equal(e.status, status, `expected HTTP ${status}, got ${e.status}: ${e.message}`);
+    return e;
+  };
+  const partnerId = async (tx, code) => Number((await tx.one(`SELECT id FROM partners WHERE code=$1`, [code])).id);
+
+  // 1) DEM/DET tariff slabs — preview writes nothing, commit creates valid rows, duplicates / bad rows are reported per row.
+  const slabHead = 'Country Code,country_name,port_code,port_name,applies_to,container_type,from_day,to_day,daily_rate,currency,active,unlocode,notes';
+  const slabCsv = '\uFEFF' + slabHead + '\n'
+    + 'GB,United Kingdom,SOU,Southampton,DEMURRAGE,ALL,1,4,55,GBP,TRUE,GBSOU,"first, tier"\n'
+    + 'GB,United Kingdom,SOU,Southampton,DEMURRAGE,ALL,5,,70,GBP,TRUE,GBSOU,second\n'
+    + 'GB,United Kingdom,SOU,Southampton,DEMURRAGE,ALL,1,4,55,GBP,TRUE,GBSOU,dup\n'
+    + 'XX,Nowhere,SOU,Southampton,BOGUS,ALL,0,-1,abc,US,TRUE,,bad\n'
+    + 'AE,United Arab Emirates,JEA,Jebel Ali,DEMURRAGE,ALL,1,5,80,USD,TRUE,AEJEA,existing-seed\n'
+    + 'NL,Netherlands,RTM,Rotterdam,DETENTION,40HC,1,10,0,EUR,yes,NLRTM,zero-rate\n'
+    + '"DE","Germany, Federal Republic of",HAM,Hamburg,DETENTION,20GP,1,3,42,EUR,FALSE,DEHAM,inactive row\n';
+  let slabCountBefore = 0;
+  await db.tx(async (tx) => {
+    slabCountBefore = await tx.val(`SELECT COUNT(*)::int FROM cntr_det_slabs`);
+    const pv = await runImport(tx, 'det-slabs', { csv: slabCsv }, impAdmin);
+    assert.equal(pv.dry_run, true, 'preview is the default');
+    assert.equal(pv.kind, 'det-slabs');
+    assert.equal(pv.total, 7);
+    assert.equal(pv.valid, 4);
+    assert.equal(pv.created + pv.updated, 0, 'preview never reports writes');
+    assert.equal(pv.skipped, 2, 'in-file duplicate + seeded JEA slab skipped');
+    assert.equal(pv.failed, 1);
+    assert.equal(pv.ok, false);
+    assert.deepEqual(pv.rows.map((r) => r.status), ['valid', 'valid', 'skipped', 'error', 'skipped', 'valid', 'valid']);
+    assert.match(pv.rows[2].reason, /duplicate/);
+    assert.match(pv.rows[3].error, /applies_to must be DEMURRAGE or DETENTION/);
+    assert.match(pv.rows[3].error, /daily_rate must be a non-negative number/);
+    assert.match(pv.rows[4].reason, /duplicate/);
+    assert.equal(pv.rows[0].label, 'GB SOU DEMURRAGE ALL day 1-4 @ 55 GBP');
+    assert.ok(pv.columns.includes('daily_rate') && pv.columns.includes('unlocode'));
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_det_slabs`), slabCountBefore, 'preview wrote nothing');
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM voucher_audit_log WHERE action='IMPORT_DET_SLABS'`), 0, 'no audit row for a preview');
+    const cm = await runImport(tx, 'det-slabs', { csv: slabCsv, commit: true, filename: 'slabs.csv' }, impAdmin);
+    assert.equal(cm.dry_run, false);
+    assert.equal(cm.created, 4);
+    assert.equal(cm.valid, 4);
+    assert.equal(cm.skipped, 2);
+    assert.equal(cm.failed, 1);
+    assert.deepEqual(cm.rows.map((r) => r.status), ['created', 'created', 'skipped', 'error', 'skipped', 'created', 'created']);
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_det_slabs`), slabCountBefore + 4, 'only the valid rows were created');
+    const tiers = await tx.q(`SELECT from_day, to_day, daily_rate, currency, unlocode, notes, active, container_type FROM cntr_det_slabs WHERE country_code='GB' AND port_code='SOU' ORDER BY from_day`);
+    assert.equal(tiers.length, 2);
+    assert.equal(tiers[0].notes, 'first, tier', 'quoted comma in notes survives');
+    assert.equal(tiers[0].unlocode, 'GBSOU');
+    assert.equal(tiers[0].to_day, 4);
+    assert.equal(Number(tiers[0].daily_rate), 55);
+    assert.equal(tiers[0].currency, 'GBP');
+    assert.equal(tiers[1].to_day, null, 'open-ended tier has no to_day');
+    const open = await tx.one(`SELECT daily_rate, currency, notes, container_type FROM cntr_det_slabs WHERE country_code='NL' AND port_code='RTM' AND applies_to='DETENTION'`);
+    assert.equal(Number(open.daily_rate), 0, 'zero daily rate is allowed');
+    assert.equal(open.container_type, '40HC');
+    const inactive = await tx.one(`SELECT active, country_name, container_type FROM cntr_det_slabs WHERE country_code='DE' AND port_code='HAM'`);
+    assert.equal(inactive.active, false, 'active=FALSE saved as inactive');
+    assert.equal(inactive.country_name, 'Germany, Federal Republic of', 'quoted comma in name survives');
+    assert.equal(inactive.container_type, '20GP');
+    const twice = await runImport(tx, 'det-slabs', { csv: slabCsv, commit: true }, impAdmin);
+    assert.equal(twice.created, 0, 're-import is idempotent: everything skipped');
+    assert.equal(twice.skipped, 6);
+    const auditSlab = await tx.one(`SELECT action, user_id, note, after_json FROM voucher_audit_log WHERE action='IMPORT_DET_SLABS' ORDER BY id LIMIT 1`);
+    assert.equal(Number(auditSlab.user_id), 1);
+    assert.match(auditSlab.note, /slabs\.csv/);
+    assert.equal(Number(auditSlab.after_json?.created), 4, 'audit payload records the created count');
+    assert.equal(Number(auditSlab.after_json?.failed), 1);
+    // header problems are whole-file 422s
+    await errOf(() => runImport(tx, 'det-slabs', { csv: 'country_code,port_code\nAE,JEA\n' }, impAdmin), 422);
+    await errOf(() => runImport(tx, 'det-slabs', { csv: '   ' }, impAdmin), 422);
+    await errOf(() => runImport(tx, 'det-slabs', { csv: 'country_code,country_name,port_code,port_name,applies_to,from_day,daily_rate\n' }, impAdmin), 422);
+    const extraCells = await runImport(tx, 'det-slabs', { csv: 'country_code,country_name,port_code,port_name,applies_to,from_day,daily_rate\nSE,Sweden,GOT,Gothenburg,DEMURRAGE,1,10\na,b,c,d,e,f,g,h,i\n' }, impAdmin);
+    assert.equal(extraCells.rows[0].status, 'valid');
+    assert.equal(extraCells.rows[1].status, 'error');
+    assert.match(extraCells.rows[1].error, /row has 9 cells but the header has 7 columns/);
+    assert.equal(extraCells.valid, 1, 'a row-shape error is reported on its own row only');
+    await errOf(() => runImport(tx, 'nope', { csv: slabCsv }, impAdmin), 422);
+  });
+
+  // 2) Bookings — each valid row creates a Job ID through createFreightBooking (mode prefix, booking details, estimates, containers, credit gate).
+  const bHead = 'mode,customer,direction,pol,pod,carrier,containers,container_type,packages,gross_weight,volume_cbm,cargo_desc,currency,est_sell_freight,est_buy_freight,booking_date,use_rate_card,office';
+  const bCsv = bHead + '\n' + [
+    csvRow(bHead, { mode: 'SEA', customer: 'CUS-ALN', direction: 'EXPORT', pol: 'Jebel Ali', pod: 'Rotterdam', carrier: 'VEN-MSC', containers: 'MSCU8888881 40HC | SL8881\nMSCU8888882 40HC | SL8882', container_type: '40HC', packages: 120, gross_weight: 18500, volume_cbm: 28, cargo_desc: 'General cargo', currency: 'USD', est_sell_freight: 2500, est_buy_freight: 1900, booking_date: '2026-05-10', use_rate_card: 'false' }),
+    csvRow(bHead, { mode: 'AIR', customer: 'Al Noor Trading LLC', direction: 'EXPORT', pol: 'DXB', pod: 'AMS', carrier: 'VEN-EMIR', packages: 10, gross_weight: 450, cargo_desc: 'Air freight', est_sell_freight: 900, est_buy_freight: 600, booking_date: '2026-05-10', use_rate_card: 'false' }),
+    csvRow(bHead, { mode: 'SEA', customer: 'NOPE-XX', direction: 'EXPORT' }),
+    csvRow(bHead, { mode: 'TRUCK', customer: 'CUS-ALN' }),
+    csvRow(bHead, { mode: 'ROAD', customer: 'CUS-ALN', direction: 'DOMESTIC', pol: 'JEA', pod: 'DXB' }),
+    csvRow(bHead, { mode: 'ROAD', customer: 'CUS-ALN', direction: 'EXPORT', pol: 'JEA', pod: 'DXB', packages: 5, gross_weight: 100, currency: 'AED', est_sell_freight: 300, est_buy_freight: 200, booking_date: '2026-05-11', use_rate_card: 'false' }),
+    csvRow(bHead, { mode: 'WAREHOUSE', customer: 'CUS-EUR', direction: 'EXPORT', pol: 'DXB', pod: 'ROT', carrier: 'AG-ROTTERDAM', packages: 50, gross_weight: 1000, volume_cbm: 12, cargo_desc: 'Storage', est_sell_local: 400, est_buy_local: 250, use_rate_card: 'false' }),
+    csvRow(bHead, { mode: 'CUSTOMS', customer: 'CUS-ALN', direction: 'IMPORT', pol: 'DXB', pod: 'JEA', office: 'JEA', packages: 1, use_rate_card: 'false' }),
+    csvRow(bHead, { mode: 'SEA', customer: 'CUS-RISK', direction: 'EXPORT', pol: 'JEA', pod: 'ROT', containers: 'MSCU9999991', est_sell_freight: 99999, est_buy_freight: 10, booking_date: '2026-05-12', use_rate_card: 'false' }),
+    csvRow(bHead, { mode: 'SEA', customer: 'CUS-RISK', direction: 'EXPORT', pol: 'JEA', pod: 'ROT', containers: 'MSCU9999992', est_sell_freight: 99999, est_buy_freight: 10, booking_date: '2026-05-12', use_rate_card: 'false' }) + ',true',
+    csvRow(bHead, { mode: 'SEA', customer: 'VEN-MSC' }),
+    csvRow(bHead, { mode: 'AIR', customer: 'CUS-ALN', service_type: 'OCEAN_FCL', direction: 'EXPORT' }),
+    csvRow(bHead, { mode: 'SEA', customer: 'CUS-ALN', containers: 'not-a-container', direction: 'EXPORT', use_rate_card: 'false' }),    csvRow(bHead, { mode: 'SEA', customer: 'CUS-ALN', direction: 'EXPORT', pol: 'JEA', pod: 'DXB', use_rate_card: 'false' }),
+  ].join('\n');
+  await db.tx(async (tx) => {
+    const base = { shipments: await tx.val(`SELECT COUNT(*)::int FROM shipments`), containers: await tx.val(`SELECT COUNT(*)::int FROM cntr_containers`), movements: await tx.val(`SELECT COUNT(*)::int FROM cntr_movements`) };
+    const pv = await runImport(tx, 'bookings', { csv: bCsv }, impAdmin);
+    assert.equal(pv.dry_run, true);
+    assert.equal(pv.kind, 'bookings');
+    assert.equal(pv.total, 14, '13 data rows + the row-shape-error line');
+    // rows are 1-based CSV lines (line 1 = header)
+    assert.deepEqual(pv.rows.map((r) => [r.line, r.status]), [[2, 'valid'], [3, 'valid'], [4, 'error'], [5, 'error'], [6, 'error'], [7, 'valid'], [8, 'valid'], [9, 'valid'], [10, 'valid'], [11, 'error'], [12, 'error'], [13, 'valid'], [14, 'error'], [15, 'valid']]);
+    assert.equal(pv.valid, 8, 'rows 2, 3, 7, 8, 9, 10, 13, 15 are structurally valid');
+    assert.equal(pv.failed, 6);
+    const err = (line) => pv.rows.find((r) => r.line === line).error;
+    assert.match(err(4), /customer "NOPE-XX" not found/);
+    assert.match(err(5), /mode must be one of SEA, AIR, LOGISTICS, WM, CUSTOMS/);
+    assert.match(err(6), /direction must be IMPORT or EXPORT/);
+    assert.match(err(11), /row has 19 cells but the header has 18 columns/, 'unquoted comma in the containers list spills into extra cells');
+    assert.match(err(12), /partner "VEN-MSC" is not a customer/);
+    assert.match(err(14), /"NOT-A-CONTAINER" is not a valid ISO container number/);
+    // a quoted plain comma-separated containers list is accepted (structured "NUMBER TYPE | SEAL" lines: see the commit below)
+    const plain = await runImport(tx, 'bookings', { csv: bHead + '\n' + csvRow(bHead, { mode: 'SEA', customer: 'CUS-ALN', direction: 'EXPORT', containers: 'MSCU7770001, MSCU7770002', use_rate_card: 'false' }) }, impAdmin);
+    assert.equal(plain.rows[0].status, 'valid', plain.rows[0].error);
+    const badPlain = await runImport(tx, 'bookings', { csv: bHead + '\n' + csvRow(bHead, { mode: 'SEA', customer: 'CUS-ALN', direction: 'EXPORT', containers: 'MSCU7770001, oops', use_rate_card: 'false' }) }, impAdmin);
+    assert.equal(badPlain.rows[0].status, 'error');
+    assert.match(badPlain.rows[0].error, /containers: "OOPS" is not a valid ISO container number/);
+    assert.equal(pv.created, 0);
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM shipments`), base.shipments, 'preview wrote no job');
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_containers`), base.containers, 'preview registered no container');
+
+    const cm = await runImport(tx, 'bookings', { csv: bCsv, commit: true, filename: 'bookings.csv' }, impAdmin);
+    assert.equal(cm.dry_run, false);
+    // commit is the authoritative pass: every row goes through createFreightBooking (service_type vs mode, container list normalisation)
+    assert.deepEqual(cm.rows.map((r) => [r.line, r.status]), [[2, 'created'], [3, 'created'], [4, 'error'], [5, 'error'], [6, 'error'], [7, 'created'], [8, 'created'], [9, 'created'], [10, 'error'], [11, 'error'], [12, 'error'], [13, 'created'], [14, 'error'], [15, 'created']]);
+    assert.equal(cm.created, 7, 'seven rows created as admin (rows 2, 3, 7, 8, 9, 13, 15)');
+    assert.equal(cm.failed, 7);
+    const cerr = (line) => cm.rows.find((r) => r.line === line).error;
+    assert.match(cerr(10), /CREDIT_BLOCK: booking .* blocked/, 'row 10 has no override column -> still blocked at commit');
+    assert.equal(cerr(13), undefined, 'row 13: service_type OCEAN_FCL on an AIR booking is caught by createFreightBooking');
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM shipments`), base.shipments + 7);
+    // job numbers follow the mode letter + direction letter + booking month / today's month
+    const created = [];
+    for (const r of cm.rows.filter((x) => x.status === 'created')) {
+      const s = await tx.one(`SELECT s.id, s.job_no, s.service_type, s.status, s.customer_id, s.office_id, s.currency, s.container_no, d.mode, d.direction, d.carrier_id FROM shipments s JOIN shipment_booking_details d ON d.shipment_id=s.id WHERE s.id=$1`, [r.shipment_id]);
+      created.push({ row: r, s });
+    }
+    const byLine = Object.fromEntries(created.map((c) => [c.row.line, c]));
+    assert.match(byLine[2].s.job_no, /^SE-\d{6}-\d{4}$/, 'SEA export prefix');
+    assert.equal(byLine[2].s.service_type, 'OCEAN_FCL');
+    assert.equal(byLine[2].s.mode, 'SEA');
+    assert.equal(byLine[2].s.status, 'BOOKED');
+    assert.equal(Number(byLine[2].s.carrier_id), await partnerId(tx, 'VEN-MSC'), 'carrier VEN-MSC resolved to its partner id');
+    assert.equal(Number(byLine[3].s.carrier_id), await partnerId(tx, 'VEN-EMIR'), 'carrier VEN-EMIR resolved to its partner id');
+    assert.equal(Number(byLine[8].s.carrier_id), await partnerId(tx, 'AG-ROTTERDAM'), 'carrier AG-ROTTERDAM (overseas partner) accepted');
+    assert.equal(byLine[2].s.container_no, 'MSCU8888881, MSCU8888882', 'both containers registered on the job');
+    for (const no of ['MSCU8888881', 'MSCU8888882']) {
+      const c = await tx.one(`SELECT c.shipment_id, c.container_type, m.movement_type, m.reference_no FROM cntr_containers c JOIN cntr_movements m ON m.container_id=c.id WHERE c.container_no=$1`, [no]);
+      assert.equal(Number(c.shipment_id), Number(byLine[2].s.id), `${no} linked to the booking's job`);
+      assert.equal(c.movement_type, 'GATE_OUT');
+      assert.equal(c.reference_no, byLine[2].s.job_no);
+    }
+    assert.equal(Number(byLine[3].s.customer_id), 1, 'customer resolved by exact name');
+    assert.match(byLine[3].s.job_no, /^AE-\d{6}-\d{4}$/, 'AIR export prefix');
+    assert.equal(byLine[3].s.service_type, 'AIR');
+    assert.equal(byLine[7].s.job_no.replace(/-\d{4}$/, ''), 'LE-202605', 'ROAD export booked in May -> LE-202605-NNNN');
+    assert.equal(byLine[7].s.service_type, 'ROAD');
+    assert.equal(byLine[7].s.mode, 'LOGISTICS');
+    assert.equal(byLine[7].s.currency, 'AED');
+    assert.equal(Number(byLine[8].s.customer_id), 3);
+    assert.equal(Number(byLine[8].s.office_id), 3, 'office taken from the customer (CUS-EUR belongs to ROT)');
+    assert.equal(byLine[8].s.mode, 'WM');
+    assert.equal(byLine[8].s.service_type, 'WAREHOUSE');
+    assert.match(byLine[9].s.job_no, /^CI-\d{6}-\d{4}$/, 'CUSTOMS import prefix');
+    assert.equal(Number(byLine[9].s.office_id), 2, 'explicit office=JEA column wins');
+    assert.equal(byLine[9].s.direction, 'IMPORT');
+    assert.equal(byLine[9].s.service_type, 'CUSTOMS');
+    assert.equal(byLine[13].s.service_type, 'AIR', 'row 13: mode AIR kept, service_type from the row was not valid for AIR so the default applies');
+    assert.equal(byLine[13].s.direction, 'EXPORT');
+    assert.equal(byLine[13].s.mode, 'AIR');
+    assert.equal(byLine[15].s.mode, 'SEA');
+    assert.equal(byLine[15].s.service_type, 'OCEAN_FCL');
+    // estimated sell / cost lines on the estimate-only jobs (use_rate_card=false)
+    const airCharges = await tx.q(`SELECT charge_code, layer, amount FROM shipment_charges WHERE shipment_id=$1 ORDER BY layer, id`, [byLine[3].s.id]);
+    assert.deepEqual(airCharges.map((c) => [c.layer, Number(c.amount)]), [['COST', 600], ['SELL', 900]], 'one SELL + one COST estimate line');
+    const roadCharges = await tx.q(`SELECT layer, amount FROM shipment_charges WHERE shipment_id=$1 ORDER BY layer`, [byLine[7].s.id]);
+    assert.deepEqual(roadCharges.map((c) => [c.layer, Number(c.amount)]), [['COST', 200], ['SELL', 300]]);
+    assert.equal(byLine[2].row.charges, 2, 'SEA row created sell + cost estimate lines');
+    assert.equal(byLine[2].row.containers, 2, 'row result reports the containers attached');
+    // credit-blocked row with override: the first attempt rolled back (no orphan job) and the manager override created exactly one job
+    const riskJobs = await tx.q(`SELECT job_no FROM shipments WHERE customer_id=(SELECT id FROM partners WHERE code='CUS-RISK') AND status='BOOKED'`);
+    assert.equal(riskJobs.length, 1, 'exactly one BOOKED job for CUS-RISK (the seeded SHP-3005 is DEPARTED, not counted)');
+    assert.equal(riskJobs[0].job_no, 'SHP-3005', 'the blocked import row left no orphan job behind');
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM shipments`), base.shipments + 7, 'no orphan job from the blocked attempt');
+    // an operator cannot override the credit gate: the row stays blocked and nothing is created
+    const opTry = await runImport(tx, 'bookings', { csv: bHead + '\n' + csvRow(bHead, { mode: 'SEA', customer: 'CUS-RISK', direction: 'EXPORT', pol: 'JEA', pod: 'ROT', containers: 'MSCU9999993', est_sell_freight: 99999, est_buy_freight: 10, booking_date: '2026-05-12', use_rate_card: 'false', override: 'true' }), commit: true }, { id: 4, username: 'operator', role: 'OPERATOR', office_id: 1 });
+    assert.equal(opTry.rows[0].status, 'error');
+    assert.match(opTry.rows[0].error, /CREDIT_BLOCK/);
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM shipments`), base.shipments + 7, 'operator override refused -> no job');
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_containers WHERE container_no='MSCU9999993'`), 0, 'no container from the blocked row');
+    // a manager CAN override through the override column (row 10 had override=true): simulate with the ROT manager on an own-office row
+    const mgrTry = await runImport(tx, 'bookings', { csv: bHead + '\n' + csvRow(bHead, { mode: 'SEA', customer: 'CUS-RISK', direction: 'EXPORT', pol: 'JEA', pod: 'ROT', containers: 'MSCU9999994', est_sell_freight: 99999, est_buy_freight: 10, booking_date: '2026-05-12', use_rate_card: 'false', override: 'true' }), commit: true }, impMgr3);
+    // CUS-RISK is an HQ customer: the ROT manager may not book outside their office -> refused before the credit gate
+    assert.equal(mgrTry.rows[0].status, 'error');
+    assert.match(mgrTry.rows[0].error, /not your office/);
+    // scoped operator (JEA): rows with the HQ customer default to the customer's office -> refused; own-office customer allowed
+    const scoped = await runImport(tx, 'bookings', { csv: bHead + '\n' + csvRow(bHead, { mode: 'AIR', customer: 'CUS-GTC', direction: 'EXPORT', pol: 'DXB', pod: 'FRA', use_rate_card: 'false' }) + '\n' + csvRow(bHead, { mode: 'AIR', customer: 'Al Noor Trading LLC', direction: 'EXPORT', pol: 'DXB', pod: 'FRA', use_rate_card: 'false' }), commit: true }, impOp2);
+    assert.equal(scoped.rows[0].status, 'error');
+    assert.match(scoped.rows[0].error, /office HQ is not your office/);
+    assert.equal(scoped.rows[1].status, 'error');
+    assert.match(scoped.rows[1].error, /office HQ is not your office/);
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM shipments`), base.shipments + 7, 'scoped operator created nothing outside their office');
+    // explicit own office works for the scoped operator (JEA operator books on office JEA for the HQ customer)
+    const own = await runImport(tx, 'bookings', { csv: bHead + '\n' + csvRow(bHead, { mode: 'AIR', customer: 'CUS-GTC', direction: 'EXPORT', office: 'JEA', pol: 'DXB', pod: 'FRA', use_rate_card: 'false' }), commit: true }, impOp2);
+    assert.equal(own.rows[0].status, 'created', own.rows[0].error);
+    const ownJob = await tx.one(`SELECT office_id, job_no FROM shipments WHERE id=$1`, [own.rows[0].shipment_id]);
+    assert.equal(Number(ownJob.office_id), 2, 'pinned to the operator office');
+    assert.match(ownJob.job_no, /^AE-\d{6}-\d{4}$/);
+    const auditB = await tx.one(`SELECT user_id, note FROM voucher_audit_log WHERE action='IMPORT_BOOKINGS' ORDER BY id LIMIT 1`);
+    assert.match(auditB.note, /bookings\.csv/);
+    await errOf(() => runImport(tx, 'bookings', { csv: 'customer\nCUS-ALN\n' }, impAdmin), 422);
+  });
+
+  // 3) Container lists — link new / existing containers to jobs, movement rules, job summary sync, scoped jobs.
+  const cHead = 'job_no,container_no,container_type,seal_no,owner,agent,status,free_until,notes,movement';
+  const cCsv = cHead + '\n' + [
+    'SHP-3001,TEMU7777771,20GP,SL1,VEN-MAERSK,,GATED_OUT,2026-06-01,imported one,',
+    'SHP-3001,TEMU7777772,40HC,SL2,VEN-MSC,AG-DUBAI,AT_DEPOT,2026-06-02,no movement,NONE',
+    'SHP-3001,TEMU7777771,20GP,SL1,VEN-MAERSK,,,2026-06-01,imported one,',
+    'SHP-3001,TEMU7777771,20GP,SL9,VEN-MAERSK,,,2026-06-01,seal changed,',
+    'SHP-NOPE,MSCU7777777,40GP,,,,,,,',
+    'SHP-3001,BAD,40GP,,,,,,,',
+    'SHP-3001,TEMU7777772,40HC,SL2,X-CUSTOMER,,,2026-06-02,x,',
+    'SHP-3001,TEMU7777773,20GP,,CUS-ALN,,GATED_OUT,,,',
+    'SHP-3001,TEMU7777774,20GP,,VEN-MSC,,AT_DEPOT,,,',
+  ].join('\n');
+  await db.tx(async (tx) => {
+    const before = { c: await tx.val(`SELECT COUNT(*)::int FROM cntr_containers`), m: await tx.val(`SELECT COUNT(*)::int FROM cntr_movements`) };
+    const sum0 = await tx.one(`SELECT container_no FROM shipments WHERE job_no='SHP-3001'`);
+    assert.equal(sum0.container_no, 'MSCU7788123');
+    const pv = await runImport(tx, 'containers', { csv: cCsv }, impAdmin);
+    assert.equal(pv.dry_run, true);
+    assert.equal(pv.total, 9);
+    assert.deepEqual(pv.rows.map((r) => r.status), ['valid', 'valid', 'valid', 'valid', 'error', 'error', 'error', 'error', 'error']);
+    assert.match(pv.rows[4].error, /job SHP-NOPE not found/);
+    assert.match(pv.rows[5].error, /container_no "BAD" is not a valid ISO container number/);
+    assert.match(pv.rows[6].error, /owner "X-CUSTOMER" not found/);
+    assert.match(pv.rows[7].error, /owner "CUS-ALN" is not a vendor \/ lessor partner/);
+    assert.match(pv.rows[8].error, /status can only be set when the container is linked without a gate-out movement/);
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_containers`), before.c, 'preview registered nothing');
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_movements`), before.m, 'preview posted no movement');
+    assert.equal(pv.created, 0);
+
+    const cm = await runImport(tx, 'containers', { csv: cCsv, commit: true, filename: 'containers.csv' }, impAdmin);
+    assert.equal(cm.dry_run, false);
+    assert.deepEqual(cm.rows.map((r) => r.status), ['created', 'created', 'skipped', 'updated', 'error', 'error', 'error', 'error', 'error']);
+    assert.equal(cm.created, 2);
+    assert.equal(cm.updated, 1, 'line 5 changes the seal of the container created on line 2');
+    assert.equal(cm.skipped, 1, 'line 4 repeats line 2 with identical values');
+    assert.equal(cm.failed, 5);
+    assert.equal(cm.rows[0].movement, 'GATE_OUT');
+    assert.equal(cm.rows[1].movement, null, 'movement=NONE posts no movement');
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_containers`), before.c + 2);
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_movements`), before.m + 1, 'only the gate-out row posted a movement');
+    const c1 = await tx.one(`SELECT c.*, to_char(c.free_until,'YYYY-MM-DD') AS free_until FROM cntr_containers c WHERE c.container_no='TEMU7777771'`);
+    assert.equal(Number(c1.shipment_id), 1, 'linked to SHP-3001');
+    assert.equal(c1.container_type, '20GP');
+    assert.equal(c1.seal_no, 'SL9', 'existing container updated by the later row');
+    assert.equal(c1.status, 'GATED_OUT', 'gate-out movement drives the status');
+    assert.equal(c1.notes, 'seal changed');
+    assert.equal(c1.free_until, '2026-06-01');
+    assert.equal(Number(c1.owner_partner_id), await partnerId(tx, 'VEN-MAERSK'), 'owner VEN-MAERSK resolved');
+    assert.equal(c1.owner_type, 'LEASED', 'owner present -> leased');
+    const mv = await tx.q(`SELECT m.movement_type, m.reference_no FROM cntr_movements m WHERE m.container_id=$1`, [c1.id]);
+    assert.equal(mv.length, 1, 'exactly one gate-out movement for the new container');
+    assert.equal(mv[0].movement_type, 'GATE_OUT');
+    assert.equal(mv[0].reference_no, 'SHP-3001');
+    const c2 = await tx.one(`SELECT c.*, to_char(c.free_until,'YYYY-MM-DD') AS free_until FROM cntr_containers c WHERE c.container_no='TEMU7777772'`);
+    assert.equal(c2.status, 'AT_DEPOT', 'movement=NONE keeps the requested status');
+    assert.equal(Number(c2.current_agent_id), await partnerId(tx, 'AG-DUBAI'), 'agent AG-DUBAI resolved');
+    assert.equal(Number(c2.owner_partner_id), await partnerId(tx, 'VEN-MSC'), 'owner VEN-MSC resolved');
+    assert.equal(c2.free_until, '2026-06-02');
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_movements WHERE container_id=$1`, [c2.id]), 0, 'no movement for movement=NONE');
+    // the derived job container columns are re-synced and job_lists reports the final list
+    const job = await tx.one(`SELECT container_no, container_type FROM shipments WHERE id=1`);
+    const jobList = String(job.container_no || '').split(',').map((s) => s.trim());
+    assert.ok(jobList.includes('MSCU7788123') && jobList.includes('TEMU7777771') && jobList.includes('TEMU7777772'), `SHP-3001 summary lists the imported containers: ${job.container_no}`);
+    assert.equal(job.container_type, '40HC');
+    assert.deepEqual(cm.job_lists['SHP-3001'], jobList, 'job_lists matches the stored summary');
+    assert.ok(cm.job_lists['SHP-3001'].includes('TEMU7777771') && !cm.job_lists['SHP-3001'].includes('TEMU7777773'), 'only linked containers listed');
+    // re-running the identical CSV: unchanged existing rows are skipped, new-but-present rows are no-ops/updates
+    const again = await runImport(tx, 'containers', { csv: cHead + '\nSHP-3001,TEMU7777772,40HC,SL2,VEN-MSC,AG-DUBAI,AT_DEPOT,2026-06-02,no movement,NONE', commit: true }, impAdmin);
+    assert.equal(again.rows[0].status, 'skipped', 'identical values -> skipped');
+    assert.match(again.rows[0].reason, /already on job SHP-3001/);
+    assert.equal(again.created, 0);
+    // scoped operator (ROT, office 3): another office's job is refused, an own-office job is allowed
+    const other = await tx.one(`SELECT job_no FROM shipments WHERE office_id<>3 ORDER BY id LIMIT 1`);
+    const scopedOther = await runImport(tx, 'containers', { csv: cHead + '\n' + `${other.job_no},TEMU7777780,20GP,,,,,,,`, commit: true }, impMgr3);
+    assert.equal(scopedOther.rows[0].status, 'error');
+    assert.match(scopedOther.rows[0].error, /belongs to another office/);
+    assert.equal(await tx.val(`SELECT COUNT(*)::int FROM cntr_containers WHERE container_no='TEMU7777780'`), 0);
+    const ownJob3 = await tx.one(`SELECT job_no FROM shipments WHERE office_id=3 ORDER BY id LIMIT 1`);
+    const scopedOwn = await runImport(tx, 'containers', { csv: cHead + '\n' + `${ownJob3.job_no},TEMU7777781,20GP,,,AG-DUBAI,,,,\n`, commit: true }, impMgr3);
+    assert.equal(scopedOwn.rows[0].status, 'created', scopedOwn.rows[0].error);
+    const c3 = await tx.one(`SELECT current_office_id, shipment_id FROM cntr_containers WHERE container_no='TEMU7777781'`);
+    assert.equal(Number(c3.current_office_id), 3, 'container inherits the job office');
+    const auditC = await tx.one(`SELECT user_id, note FROM voucher_audit_log WHERE action='IMPORT_CONTAINERS' ORDER BY id LIMIT 1`);
+    assert.match(auditC.note, /containers\.csv/);
+    assert.equal(Number(auditC.user_id), 1);
+    await errOf(() => runImport(tx, 'containers', { csv: 'container_no\nMSCU1\n' }, impAdmin), 422);
+  });
+
+  // 4) HTTP: session/RBAC on /api/imports, template download (raw CSV), preview / commit / scoping through the API.
+  const port = 3900 + Math.floor(Math.random() * 300);
+  const dbDir = `../../data/pgdb_csvimp_${Date.now()}`;
+  const child = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: ROOT,
+    env: { ...process.env, DEV_DEMO_PASSWORDS: '1', PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverLog = '';
+  child.stdout.on('data', (d) => { serverLog += d.toString(); });
+  child.stderr.on('data', (d) => { serverLog += d.toString(); });
+  try {
+    const base = `http://127.0.0.1:${port}`;
+    let ready = false;
+    for (let i = 0; i < 240; i++) {
+      try { const r = await fetch(`${base}/api/health`); if (r.ok) { ready = true; break; } } catch { /* retry */ }
+      await delay(250);
+    }
+    assert.equal(ready, true, `server did not start: ${serverLog.slice(0, 600)}`);
+    const jj = async (r) => { try { return await r.json(); } catch { return {}; } };
+    const auth = (t) => ({ Authorization: `Bearer ${t}` });
+    const get = (p, t) => fetch(`${base}${p}`, { headers: t ? auth(t) : {} });
+    const post = (p, b, t) => fetch(`${base}${p}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(t ? auth(t) : {}) }, body: JSON.stringify(b || {}) });
+    const login = async (u, p, nxt) => {
+      const lr = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: p }) });
+      const r = await jj(lr);
+      assert.equal(lr.status, 200, `login ${u}: ${JSON.stringify(r)}`);
+      const c = await post('/api/auth/change-password', { current_password: p, new_password: nxt }, r.token);
+      if (c.status !== 200 && c.status !== 422) assert.equal(c.status, 200);
+      return r;
+    };
+    const adm = await login('admin', 'Admin@2026!', 'ImpAdm#2026');
+    assert.ok(adm.token);
+    // a VIEWER: cannot import anything (403 on POST); can still read the kinds list and templates
+    const mk = await post('/api/auth/users', { username: 'csvviewer', full_name: 'CSV Viewer', role: 'VIEWER', office_id: 1, password: 'CsvViewer#2026' }, adm.token);
+    assert.equal(mk.status, 200, `create viewer: ${JSON.stringify(await mk.clone().json().catch(() => ({}))).slice(0, 200)}`);
+    const vw = await login('csvviewer', 'CsvViewer#2026', 'CsvViewer#2027');
+    // (a) unauthenticated -> 401
+    assert.equal((await get('/api/imports')).status, 401, 'kinds list requires a session');
+    assert.equal((await get('/api/imports/det-slabs/template')).status, 401, 'template requires a session');
+    assert.equal((await post('/api/imports/det-slabs', { csv: slabCsv })).status, 401, 'import requires a session');
+    // (b) kinds + headers
+    const meta = await jj(await get('/api/imports', vw.token));
+    assert.deepEqual(meta.kinds, ['det-slabs', 'bookings', 'containers']);
+    assert.ok(meta.headers['det-slabs'].includes('unlocode') && meta.headers.bookings.includes('mode') && meta.headers.containers.includes('movement'));
+    // (c) template download is raw CSV with an attachment filename
+    const tpl = await get('/api/imports/det-slabs/template', vw.token);
+    assert.equal(tpl.status, 200);
+    assert.match(tpl.headers.get('content-type') || '', /^text\/csv/);
+    assert.equal(tpl.headers.get('content-disposition'), 'attachment; filename="freightledger-import-det-slabs.csv"');
+    const tplText = await tpl.text();
+    assert.ok(tplText.startsWith('country_code,country_name,port_code,port_name,applies_to,'), 'slab template header');
+    assert.ok(tplText.trim().split(/\r?\n/).length >= 2, 'template includes a sample row');
+    for (const kind of ['bookings', 'containers']) {
+      const t = await get(`/api/imports/${kind}/template`, vw.token);
+      assert.equal(t.status, 200);
+      assert.equal(t.headers.get('content-disposition'), `attachment; filename="freightledger-import-${kind}.csv"`);
+      const txt = await t.text();
+      assert.ok(txt.split(/\r?\n/)[0].split(',').length === txt.split(/\r?\n/)[1].split(',').length, `${kind} template sample row has the same number of columns as the header`);
+    }
+    const badTpl = await get('/api/imports/nope/template', vw.token);
+    assert.equal(badTpl.status, 422);
+    assert.match((await jj(badTpl)).error.message, /unknown import kind/);
+    // (d) preview through the API: dry-run, writes nothing
+    const hqSlabs = 'country_code,country_name,port_code,port_name,applies_to,container_type,from_day,to_day,daily_rate,currency,unlocode\n'
+      + 'NO,Norway,OSL,Oslo,DEMURRAGE,40HC,1,7,1200,NOK,NOOSL\n'
+      + 'NO,Norway,OSL,Oslo,DETENTION,ALL,1,,900,NOK,NOOSL\n';
+    const preList = await jj(await get('/api/containers/det-slabs?limit=200', adm.token));
+    const preCount = (preList.slabs || preList.rows || []).length;
+    const pvRes = await post('/api/imports/det-slabs', { csv: hqSlabs }, adm.token);
+    assert.equal(pvRes.status, 200, JSON.stringify(await pvRes.clone().json().catch(() => ({}))).slice(0, 300));
+    const pvBody = await jj(pvRes);
+    assert.equal(pvBody.dry_run, true);
+    assert.equal(pvBody.valid, 2);
+    assert.equal(pvBody.created, 0);
+    const midList = await jj(await get('/api/containers/det-slabs?limit=200', adm.token));
+    assert.equal((midList.slabs || midList.rows || []).length, preCount, 'HTTP preview wrote nothing');
+    // (e) RBAC: the slab master needs `master`; a VIEWER can do nothing, a manager can commit
+    const vwPost = await post('/api/imports/det-slabs', { csv: hqSlabs, commit: true }, vw.token);
+    assert.equal(vwPost.status, 403, 'VIEWER cannot import slabs');
+    assert.match((await jj(vwPost)).error.message, /FORBIDDEN/);
+    const vwBook = await post('/api/imports/bookings', { csv: 'mode,customer\nAIR,CUS-ALN\n' }, vw.token);
+    assert.equal(vwBook.status, 403, 'VIEWER cannot import bookings');
+    const mgr = await login('rot.manager', 'RotManager@2026!', 'ImpMgr#2026');
+    assert.ok(mgr.token, 'ROT manager signed in');
+    const cmRes = await post('/api/imports/det-slabs', { csv: hqSlabs, commit: true, filename: 'norway.csv' }, mgr.token);
+    assert.equal(cmRes.status, 200, JSON.stringify(await cmRes.clone().json().catch(() => ({}))).slice(0, 300));
+    const cmBody = await jj(cmRes);
+    assert.equal(cmBody.dry_run, false);
+    assert.equal(cmBody.created, 2);
+    const postList = await jj(await get('/api/containers/det-slabs?limit=200', adm.token));
+    assert.ok((postList.slabs || postList.rows || []).some((s) => s.country_code === 'NO' && s.port_code === 'OSL' && Number(s.from_day) === 1 && s.applies_to === 'DEMURRAGE'), 'HTTP commit created the NO/OSL slab');
+    // (f) the operator (JEA) imports bookings and container lists; office scoping is enforced by channel
+    const op = await login('operator', 'Operator@2026!', 'ImpOp#2026');
+    const bookCsv = 'mode,customer,direction,office,pol,pod,carrier,currency,est_sell_freight,est_buy_freight,use_rate_card\n'
+      + 'AIR,CUS-GTC,EXPORT,JEA,DXB,DEL,VEN-EMIR,AED,700,500,false\n'
+      + 'AIR,CUS-GTC,EXPORT,HQ,DXB,DEL,VEN-EMIR,AED,700,500,false\n';
+    const opBook = await post('/api/imports/bookings', { csv: bookCsv, commit: true, filename: 'op-bookings.csv' }, op.token);
+    assert.equal(opBook.status, 200);
+    const opBookBody = await jj(opBook);
+    assert.equal(opBookBody.rows[0].status, 'created', `${opBookBody.rows[0].error} | ${JSON.stringify(opBookBody.rows[0])}`);
+    assert.match(opBookBody.rows[0].job_no, /^AE-\d{6}-\d{4}$/);
+    assert.equal(opBookBody.rows[1].status, 'error');
+    assert.match(opBookBody.rows[1].error, /office HQ is not your office/);
+    const opJob = opBookBody.rows[0].job_no;
+    // use_rate_card=false in CSV -> no rate cards applied (exactly two MANUAL estimate lines: 700 SELL / 500 COST).
+    // Control: an AIR per-KG SELL card for JEA / DXB->DEL / VEN-EMIR (registered below through POST /api/rate-cards) must be
+    // picked up by a row that leaves use_rate_card blank (default TRUE) and its freight estimates blank: one RATE_CARD line
+    // of 70 kg x 6.50 = 455 USD (and no MANUAL line, since each bucket gets exactly one line).
+    assert.equal(opBookBody.rows[0].charges, 2, `use_rate_card=false must skip rate cards: ${JSON.stringify(opBookBody.rows[0])}`);
+    const jc = await post('/api/rate-cards', { mode: 'AIR', service_type: 'AIR', direction: 'EXPORT', layer: 'SELL', partner_id: 8, pol: 'DXB', pod: 'DEL', charge_code: 'AFR', title: 'DXB-DEL air sell', pricing_basis: 'KG', qty: 1, unit_rate: 6.5, currency: 'USD', min_charge: 0, valid_from: '2026-01-01', valid_to: null, office_id: 2 }, adm.token);
+    assert.equal(jc.status, 200, `JEA AIR rate card: ${JSON.stringify(await jc.clone().json().catch(() => ({}))).slice(0, 300)}`);
+    const jcBody = await jj(jc);
+    assert.match(jcBody.card_no, /^RC-\d{4}-\d{4}$/);
+    const rcCsv = 'mode,customer,direction,office,pol,pod,carrier,currency,gross_weight,chargeable_weight,est_sell_freight,est_buy_freight,use_rate_card\n'
+      + 'AIR,CUS-GTC,EXPORT,JEA,DXB,DEL,VEN-EMIR,USD,70,70,,,\n';
+    const rcRes = await post('/api/imports/bookings', { csv: rcCsv, commit: true, filename: 'op-ratecards.csv' }, op.token);
+    assert.equal(rcRes.status, 200);
+    const rcBody = await jj(rcRes);
+    assert.equal(rcBody.rows[0].status, 'created', `${rcBody.rows[0].error} | ${JSON.stringify(rcBody.rows[0])}`);
+    assert.equal(rcBody.rows[0].charges, 1, `blank use_rate_card + blank estimates must be priced from the card only: ${JSON.stringify(rcBody.rows[0])}`);
+    const rcJob = await jj(await get(`/api/shipments/${rcBody.rows[0].job_no}`, adm.token));
+    assert.equal(rcJob.shipment.currency, 'USD');
+    assert.equal(Number(rcJob.shipment.fx_rate), 1, 'USD job without explicit fx_rate must be priced at 1 (not the AED default)');
+    assert.equal((rcJob.charges || []).length, 1, `no MANUAL line when the card priced the bucket: ${JSON.stringify((rcJob.charges || []).map((c) => [c.layer, c.charge_code, c.source_type]))}`);
+    const rcLine = (rcJob.charges || []).find((c) => c.source_type === 'RATE_CARD');
+    assert.ok(rcLine, `the control booking has a RATE_CARD line: ${JSON.stringify((rcJob.charges || []).map((c) => [c.layer, c.charge_code, c.source_type]))}`);
+    assert.equal(rcLine.charge_code, 'AFR');
+    assert.equal(rcLine.layer, 'SELL');
+    assert.equal(rcLine.source_ref, `RATE_CARD:${jcBody.card_no}:SELL`);
+    assert.equal(Number(rcLine.amount), 455, '70 kg x USD 6.50 = 455');
+    // A manual estimate always wins per bucket: the same card exists, but est_sell_freight=700 is given -> the SELL
+    // freight bucket is a MANUAL line of 700 and the card line is dropped (still no COST line at all).
+    const manCsv = 'mode,customer,direction,office,pol,pod,carrier,currency,gross_weight,chargeable_weight,est_sell_freight,est_buy_freight,use_rate_card\n'
+      + 'AIR,CUS-GTC,EXPORT,JEA,DXB,DEL,VEN-EMIR,USD,70,70,700,,\n';
+    const manRes = await post('/api/imports/bookings', { csv: manCsv, commit: true, filename: 'op-manual-wins.csv' }, op.token);
+    assert.equal(manRes.status, 200);
+    const manBody = await jj(manRes);
+    assert.equal(manBody.rows[0].status, 'created', `${manBody.rows[0].error} | ${JSON.stringify(manBody.rows[0])}`);
+    assert.equal(manBody.rows[0].charges, 1, `manual estimate wins the bucket over the card: ${JSON.stringify(manBody.rows[0])}`);
+    const manJob = await jj(await get(`/api/shipments/${manBody.rows[0].job_no}`, adm.token));
+    assert.deepEqual((manJob.charges || []).map((c) => [c.layer, c.charge_code, c.source_type, Number(c.amount)]), [['SELL', 'AFR', 'MANUAL', 700]], JSON.stringify(manJob.charges));
+    const opContainers = await post('/api/imports/containers', { csv: `job_no,container_no,container_type,seal_no,owner,agent,free_until,movement\n${opJob},TGHU5555551,40HC,SL55,VEN-MSC,AG-DUBAI,2026-07-01,\n${opJob},TGHU5555552,20GP,SL56,VEN-MSC,,2026-07-01,NONE\n`, commit: true }, op.token);
+    assert.equal(opContainers.status, 200);
+    const opBoxBody = await jj(opContainers);
+    assert.deepEqual(opBoxBody.rows.map((r) => r.status), ['created', 'created'], JSON.stringify(opBoxBody.rows));
+    assert.deepEqual(opBoxBody.job_lists[opJob], ['TGHU5555551', 'TGHU5555552']);
+    const opJobs = await jj(await get('/api/shipments', op.token));
+    const found = (opJobs.shipments || []).find((s) => s.job_no === opJob);
+    assert.ok(found, 'the operator sees the booking it imported');
+    assert.equal(Number(found.office_id), 2);
+    // a template download for an unknown kind as a viewer is still 422 (kind checked after auth), and bad JSON body kinds are 422
+    const unk = await post('/api/imports/bogus', { csv: hqSlabs }, adm.token);
+    assert.equal(unk.status, 422);
+    assert.match((await jj(unk)).error.message, /unknown import kind/);
+    // (g) audit trail records the filenames and users
+    const audit = await jj(await get('/api/audit?action=IMPORT_DET_SLABS&limit=5', adm.token));
+    assert.ok((audit.entries || []).some((e) => /norway\.csv/.test(e.note || '') && e.action === 'IMPORT_DET_SLABS'), 'HTTP commit audited with the filename');
+    const auditB = await jj(await get('/api/audit?action=IMPORT_BOOKINGS&limit=10', adm.token));
+    assert.ok((auditB.entries || []).some((e) => /op-bookings\.csv/.test(e.note || '') && e.username === 'operator'), 'operator booking import audited');
+    const auditC = await jj(await get('/api/audit?action=IMPORT_CONTAINERS&limit=10', adm.token));
+    assert.ok((auditC.entries || []).some((e) => e.username === 'operator'), 'operator container import audited');
   } finally {
     child.kill('SIGTERM');
   }

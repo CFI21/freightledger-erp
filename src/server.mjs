@@ -47,6 +47,7 @@ import {
   postContainerAcquisitionCost, previewAcquisitionCost, oneWayDropOffAlerts, acquisitionCostRegister, syncAcquisitionPosting,
 } from './services/container_acquisition.mjs';
 import { ownerStatementCsv, ownerStatementHtml, containerRegisterCsv, CONTAINER_REGISTERS } from './services/container_exports.mjs';
+import { runImport, importTemplateCsv, IMPORT_KINDS, IMPORT_HEADERS } from './services/imports.mjs';
 import {
   listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
   previewContainerTariff, applyDetentionDemurrageTariff, listApplications, invoiceDetentionApplication,
@@ -844,6 +845,12 @@ GET('/api/reports/consolidation', async (tx, b, q, user) => {
   return consolidation(tx, q);
 });
 GET('/api/anomalies', async (tx, b, q) => ({ anomalies: await anomalies(tx, num(q.office_id)) }));
+
+// ---------------------------------------------------------------- CSV IMPORTS (Phase 5: carrier / agent EDI & imports)
+// Dry-run preview (default) and commit (`{ commit: true }`) for tariff slabs, bookings and container lists.
+// det-slabs import writes the slab master, so the permission map requires `master` (like POST /api/containers/det-slabs).
+GET('/api/imports', async () => ({ kinds: IMPORT_KINDS, headers: IMPORT_HEADERS }));
+POST('/api/imports/:kind', async (tx, b, q, user) => runImport(tx, String(q.kind), b, user));
 /** Office-level performance dashboard: one row per office (revenue, GP, margin, open AR, jobs, anomalies). */
 async function officePerformance(tx, f, user) {
   const own = scopeOffice(user);
@@ -921,6 +928,28 @@ POST('/api/ai/parse-command', async (tx, b) => {
   const parsed = await parseCommand(String(b.text || ''));
   const partner = parsed.vendor_query ? await findPartnerByQuery(tx, parsed.vendor_query) : null;
   return { ...parsed, partner: partner ? { id: partner.id, code: partner.code, name: partner.name } : null };
+});
+
+// Template download (raw CSV): same session/RBAC gate as the JSON routes (GET = read, any signed-in role).
+// Registered after the JSON routes so the JSON GET routes minted inside api() are never shadowed.
+app.get('/api/imports/:kind/template', async (req, reply) => {
+  const sendErr = (status, message) => reply.code(status).send({ error: { message, status } });
+  try {
+    const kind = String(req.params?.kind || '');
+    const csv = await db.tx(async (tx) => {
+      const user = await resolveUser(tx, req);
+      if (!user) { const e = new Error('AUTH_REQUIRED: sign in to access this resource'); e.status = 401; throw e; }
+      const perm = permissionFor('GET', '/api/imports/:kind/template');
+      if (!can(user.role, perm)) { const e = new Error(`FORBIDDEN: role ${user.role} cannot GET /api/imports/:kind/template`); e.status = 403; throw e; }
+      return importTemplateCsv(kind);
+    });
+    reply.header('Content-Disposition', `attachment; filename="freightledger-import-${kind}.csv"`);
+    reply.header('Content-Length', Buffer.byteLength(csv, 'utf8'));
+    reply.type('text/csv; charset=utf-8');
+    return reply.send(csv);
+  } catch (e) {
+    return sendErr(Number(e.status || 500), e.message || 'template download failed');
+  }
 });
 
 // ---------------------------------------------------------------- STATIC UI

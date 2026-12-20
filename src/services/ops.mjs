@@ -177,7 +177,8 @@ export async function createFreightBooking(tx, p, user) {
   const n = await tx.val(`SELECT COUNT(*)::int FROM shipments WHERE job_no LIKE $1`, [`${prefix}-${ym}-%`]);
   const jobNo = p.job_no || `${prefix}-${ym}-${String(n + 1).padStart(4, '0')}`;
   const ccy = p.currency || 'USD';
-  const fx = fmtRate(p.fx_rate || '1');
+  // fx_rate = job currency -> USD. A job quoted in USD with no explicit rate must not be priced at the AED default.
+  const fx = fmtRate(p.fx_rate || (ccy === 'USD' ? '1' : '3.6725'));
   const numeric = (v) => (v === '' || v == null ? null : fmt(dec(v)));
   // First-class container list (SEA only): accepts a free-text list ("MSCU1234567, TCLU7654321"),
   // one number per line with optional type ("MSCU1234567 40HC") or a JSON array of { container_no, container_type }.
@@ -223,7 +224,7 @@ export async function createFreightBooking(tx, p, user) {
      p.vessel_flight || null, p.voyage || null, p.mbl_no || null, p.hbl_no || null,
      mode === 'AIR' ? p.awb_no || p.mbl_no || null : null, mode === 'AIR' ? p.hawb_no || p.hbl_no || null : null,
      mode === 'SEA' ? p.container_no || null : null, mode === 'SEA' ? p.container_type || null : null,
-     p.packages == null || p.packages === '' ? null : Number(p.packages),
+     p.packages == null || p.packages === '' ? null : (Number.isFinite(Number(p.packages)) ? Math.trunc(Number(p.packages)) : null),
      numeric(p.gross_weight), numeric(p.chargeable_weight), numeric(p.volume_cbm),
      p.pickup_place || null, p.delivery_place || null, p.cargo_desc || null,
      bookingDate, p.etd || null, p.eta || null, p.incoterm || null, p.notes || null, user?.id || null]
@@ -251,8 +252,8 @@ export async function createFreightBooking(tx, p, user) {
     ['SELL', 'local', 'THC', 'Local handling sell', p.est_sell_local],
     ['COST', 'local', 'THC', 'Local handling buy', p.est_buy_local],
   ];
-  // A bucket with a manual estimate gets the MANUAL line; every other bucket is priced from the rate cards.
-  // SELL lines are posted before COST lines so the deferred margin guard sees the revenue first.
+  // Only a positive manual estimate is an explicit booking; blank / zero buckets stay open for the rate cards.
+  // With use_rate_card:false nothing is priced from cards, so every positive manual estimate becomes a MANUAL line.
   const manualPosts = estimateBuckets.filter(([, , , , amount]) => dec(amount || 0) > 0n);
   const cardInput = {
     mode, service_type: serviceType, direction, carrier_id: carrierId, pol: p.pol || p.origin || null, pod: p.pod || p.destination || null,
@@ -262,15 +263,18 @@ export async function createFreightBooking(tx, p, user) {
   };
   let rcPrefill = { matched: 0, applied: [], skipped: [], warnings: [], estimated: { est_sell_freight: '0.0000', est_buy_freight: '0.0000', est_sell_local: '0.0000', est_buy_local: '0.0000' } };
   let cardPrices = [];
+  const manualKeys = new Set(manualPosts.map(([layer, bucket]) => `${layer}:${bucket}`));
   if (p.use_rate_card !== false) {
-    const ignore = {};
-    for (const [layer, bucket, , , manual] of manualPosts) ignore[`${layer}:${bucket}`] = true;
-    const priced = await priceJobFromRateCards(tx, cardInput, { ignore });
+    const priced = await priceJobFromRateCards(tx, cardInput);
+    // A bucket with a manual estimate is a re-quote: the card line for that bucket is dropped here, so no duplicate
+    // estimate line is booked and the manual number stays the only figure in the prefill totals. priced.lines bucket
+    // is already "<LAYER>:<freight|local>" (e.g. "SELL:freight").
+    const lines = priced.lines.filter((l) => l.fx_missing || !manualKeys.has(String(l.bucket)));
     rcPrefill.warnings = priced.warnings;
-    rcPrefill.estimated = estimateAmounts(priced.lines);
+    rcPrefill.estimated = estimateAmounts(lines);
     rcPrefill.matched = priced.matched;
-    cardPrices = priced.lines;
-    for (const l of priced.lines) if (l.fx_missing) rcPrefill.skipped.push({ card_no: l.card_no, charge_code: l.charge_code, layer: l.layer, reason: 'fx_missing' });
+    cardPrices = lines;
+    for (const l of lines) if (l.fx_missing) rcPrefill.skipped.push({ card_no: l.card_no, charge_code: l.charge_code, layer: l.layer, reason: 'fx_missing' });
   }
   const postManual = async ([layer, , chargeCode, description, amount]) => charges.push(await addShipmentCharge(tx, s.id, {
     charge_code: chargeCode, layer, amount, description, vendor_id: layer === 'COST' ? carrierId : null, source_type: 'MANUAL',
@@ -287,11 +291,12 @@ export async function createFreightBooking(tx, p, user) {
     rcPrefill.applied.push({ id: c.id, card_no: l.card_no, charge_code: l.charge_code, layer: l.layer, qty: l.qty, unit_rate: l.unit_rate,
       currency: l.currency, amount_card_ccy: l.amount_card_ccy, amount: l.amount, fx_used: l.fx_used, min_charge_applied: l.min_charge_applied, source_ref: cardRef });
   };
-  // SELL first (manual + card), then COST (manual + card)
-  for (const b of manualPosts) if (b[0] === 'SELL') await postManual(b);
+  // SELL lines are posted before COST lines so the deferred margin guard sees the revenue first.
+  // Each bucket gets exactly one line: the manual estimate if there is one, else the rate-card line.
   for (const l of cardPrices) if (l.layer === 'SELL' && !l.fx_missing) await postCard(l);
-  for (const b of manualPosts) if (b[0] === 'COST') await postManual(b);
+  for (const b of manualPosts) if (b[0] === 'SELL') await postManual(b);
   for (const l of cardPrices) if (l.layer === 'COST' && !l.fx_missing) await postCard(l);
+  for (const b of manualPosts) if (b[0] === 'COST') await postManual(b);
 
   const booked = await createBooking(tx, {
     shipment_id: s.id,
