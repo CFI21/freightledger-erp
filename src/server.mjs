@@ -47,7 +47,8 @@ import {
   postContainerAcquisitionCost, previewAcquisitionCost, oneWayDropOffAlerts, acquisitionCostRegister, syncAcquisitionPosting,
 } from './services/container_acquisition.mjs';
 import { ownerStatementCsv, ownerStatementHtml, containerRegisterCsv, CONTAINER_REGISTERS } from './services/container_exports.mjs';
-import { runImport, importTemplateCsv, IMPORT_KINDS, IMPORT_HEADERS } from './services/imports.mjs';
+import { runImport, importTemplateCsv, IMPORT_KINDS, IMPORT_HEADERS, ediSample } from './services/imports.mjs';
+import { listEdiEndpoints, getEdiEndpoint, createEdiEndpoint, updateEdiEndpoint, deleteEdiEndpoint, listEdiMessages, receiveEdiMessage } from './services/edi.mjs';
 import {
   listSlabs, createSlab, listSlabLocations, quoteDetentionDemurrage, postOwnerDetentionDemurrage,
   previewContainerTariff, applyDetentionDemurrageTariff, listApplications, invoiceDetentionApplication,
@@ -851,6 +852,13 @@ GET('/api/anomalies', async (tx, b, q) => ({ anomalies: await anomalies(tx, num(
 // det-slabs import writes the slab master, so the permission map requires `master` (like POST /api/containers/det-slabs).
 GET('/api/imports', async () => ({ kinds: IMPORT_KINDS, headers: IMPORT_HEADERS }));
 POST('/api/imports/:kind', async (tx, b, q, user) => runImport(tx, String(q.kind), b, user));
+// EDI endpoints registry (manager / admin). The inbound carrier endpoint /api/edi/in/:slug is a raw route (below).
+POST('/api/edi/endpoints', async (tx, b, q, user) => createEdiEndpoint(tx, b, user));
+GET('/api/edi/endpoints', async (tx, b, q, user) => listEdiEndpoints(tx, q, user));
+GET('/api/edi/endpoints/:id', async (tx, b, q, user) => getEdiEndpoint(tx, q.id, user), { pin: false });
+POST('/api/edi/endpoints/:id/update', async (tx, b, q, user) => updateEdiEndpoint(tx, q.id, b, user), { pin: false });
+POST('/api/edi/endpoints/:id/delete', async (tx, b, q, user) => deleteEdiEndpoint(tx, q.id, user), { pin: false });
+GET('/api/edi/messages', async (tx, b, q, user) => listEdiMessages(tx, q, user));
 /** Office-level performance dashboard: one row per office (revenue, GP, margin, open AR, jobs, anomalies). */
 async function officePerformance(tx, f, user) {
   const own = scopeOffice(user);
@@ -950,6 +958,56 @@ app.get('/api/imports/:kind/template', async (req, reply) => {
   } catch (e) {
     return sendErr(Number(e.status || 500), e.message || 'template download failed');
   }
+});
+
+// ---------------------------------------------------------------- EDI INBOUND (raw carrier messages)
+// A carrier / overseas agent posts one EDIFACT CODECO or JSON message to /api/edi/in/:slug. The body is the raw
+// message text (text/plain, application/edifact or a JSON wrapper { message | content | csv, format?, key? }).
+// The endpoint key travels in ?key= or X-EDI-Key; the message is only posted (import commit) when the endpoint is
+// active, auto_post is on and the key matches — otherwise it is validated as a preview. No session is used.
+app.addContentTypeParser(['text/plain', 'application/edifact', 'text/edifact'], { parseAs: 'string', bodyLimit: 10 * 1024 * 1024 }, (req, body, done) => done(null, body));
+app.post('/api/edi/in/:slug', async (req, reply) => {
+  const sendErr = (status, message, extra = {}) => reply.code(status).send({ error: { message, status }, ...extra });
+  try {
+    const slug = String(req.params?.slug || '').toLowerCase();
+    const raw = req.body;
+    let content = ''; let key = ''; let keyProvided = false; let format = ''; let commit = false;
+    if (typeof raw === 'string') content = raw;
+    else if (raw && typeof raw === 'object') {
+      content = raw.message ?? raw.content ?? raw.csv ?? raw.edifact ?? raw.edi ?? '';
+      if (typeof content !== 'string') content = JSON.stringify(content);
+      key = raw.key || raw.api_key || ''; keyProvided = !!key;
+      format = raw.format || ''; commit = raw.commit === true || raw.post === true || raw.auto_post === true;
+    }
+    const hdrKey = req.headers['x-edi-key'] || '';
+    if (!key && hdrKey) { key = String(hdrKey); keyProvided = true; }
+    if (!key && req.query?.key) { key = String(req.query.key); keyProvided = true; }
+    if (!format && req.query?.format) format = String(req.query.format);
+    if (req.query?.commit === '1' || req.query?.commit === 'true') commit = true;
+    // Fastify rejects non-text JSON bodies sent with a text content type (raw EDIFACT text is the common case above).
+    const out = await db.tx(async (tx) => receiveEdiMessage(tx, slug, content, { key, keyProvided, format, commit, isolation: true }));
+    return reply.code(out.http_status || 200).send(out);
+  } catch (e) {
+    return sendErr(Number(e.status || 500), e.message || 'EDI message failed');
+  }
+});
+app.get('/api/edi/in/:slug', async (req, reply) => {
+  try {
+    const slug = String(req.params?.slug || '').toLowerCase();
+    const info = await db.tx(async (tx) => {
+      const e = await tx.one(`SELECT slug, name, format, auto_post, active, last_call_at, last_status, last_message FROM edi_endpoints WHERE slug=$1`, [slug]);
+      if (!e) fail(404, `EDI endpoint "${slug}" not found`);
+      return e;
+    });
+    return info;
+  } catch (e) {
+    return reply.code(Number(e.status || 500)).send({ error: { message: e.message || 'EDI endpoint lookup failed', status: Number(e.status || 500) } });
+  }
+});
+// Readable sample messages for the EDI import dialog: /api/imports/edi-movements/sample?format=edifact|json
+app.get('/api/imports/edi-movements/sample', async (req, reply) => {
+  const fmt = String(req.query?.format || 'edifact').toLowerCase();
+  return reply.type('text/plain; charset=utf-8').send(ediSample(fmt));
 });
 
 // ---------------------------------------------------------------- STATIC UI

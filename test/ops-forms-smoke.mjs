@@ -142,7 +142,7 @@ try {
 
   const tabs = [
     ['bookings', ['opCreateJob']],
-    ['logistics', ['opMilestone', 'opContainerOp', 'opDocs', 'opTradeDoc', 'opImportCsv']],
+    ['logistics', ['opMilestone', 'opContainerOp', 'opDocs', 'opTradeDoc', 'opImportCsv', 'opImportEdi']],
     ['quotes', ['opCreateQuote']],
     ['warehouse', ['opReceipt', 'opStorageQuote', 'opStoragePost', 'opDemurrage']],
     ['fleet', ['opFleet', 'opPayroll', 'opCreditNote']],
@@ -1730,6 +1730,75 @@ try {
   const after = await (await apiFetch('/api/containers/det-slabs?limit=200')).json();
   assert.ok((after.slabs || after.rows || []).some((s) => s.country_code === 'NO' && s.port_code === 'OSL' && s.applies_to === 'DEMURRAGE' && Number(s.from_day) === 1), 'committed slab must exist');
   log('CSV import dialog: preview wrote nothing, commit created the valid slab row and reported the bad row');
+  // ---------------------------------------------------------------- Carrier EDI movements: sample -> preview -> commit; endpoints register
+  await page.locator('[data-optab="logistics"]').click();
+  await openForm('opImportEdi');
+  assert.equal(await page.locator('#imp_kind').inputValue(), 'edi-movements', 'EDI card opens the dialog on the carrier EDI type');
+  await page.waitForFunction(() => (document.querySelector('#importBody')?.innerText || '').includes('EDIFACT CODECO'));
+  await page.locator('#imp_sample_edifact').click();
+  await page.waitForFunction(() => (document.querySelector('#imp_csv')?.value || '').startsWith('UNB+'), null, { timeout: 10000 });
+  // unique container for this run so the EDI arrival is clearly the thing that registers it
+  {
+    const ediRaw = await page.locator('#imp_csv').inputValue();
+    await page.locator('#imp_csv').fill(ediRaw.replaceAll('MSCU1234567', 'QEUU5432109').replace(/RFF\+BN:[^']*'/g, '').replace(/UNT\+13\+1'/, "UNT+12+1'"));
+  }
+  await page.locator('#imp_preview').click();
+  await page.waitForFunction(() => /Preview/.test(document.querySelector('#imp_result')?.innerText || ''), null, { timeout: 20000 });
+  const ediPre = await page.locator('#imp_result').innerText();
+  assert.match(ediPre, /1\s+valid/);
+  assert.match(ediPre, /QEUU5432109/);
+  const noBox = await (await apiFetch('/api/containers?limit=100')).json();
+  assert.ok(!(noBox.containers || []).some((c) => c.container_no === 'QEUU5432109'), 'EDI preview must not register the container');
+  assert.equal(await page.locator('#imp_commit').evaluate((el) => el.classList.contains('hidden')), false, 'Import is offered after a clean EDI preview');
+  await page.locator('#imp_commit').click();
+  await page.waitForFunction(() => /Committed/.test(document.querySelector('#imp_result')?.innerText || ''), null, { timeout: 20000 });
+  const ediCom = await page.locator('#imp_result').innerText();
+  assert.match(ediCom, /1\s+updated/);
+  assert.match(ediCom, /QEUU5432109/);
+  assert.match(ediCom, /QUARANTINE|hold SET/);
+  assert.match(ediCom, /tariff/);
+  log('EDI dialog: EDIFACT sample previewed (nothing written), commit created the arrival hold + DEM/DET tariff on the container');
+  await closeModal();
+  const boxes2 = await (await apiFetch('/api/containers?limit=100')).json();
+  const ediBox = (boxes2.containers || []).find((c) => c.container_no === 'QEUU5432109');
+  assert.ok(ediBox, 'the container is registered after the EDI arrival commit');
+  assert.equal(ediBox.hold_type, 'ARRIVAL');
+  // JSON sample: release of the same container, committed through the dialog
+  await page.locator('[data-optab="logistics"]').click();
+  await openForm('opImportEdi');
+  await page.locator('#imp_sample_json').click();
+  await page.waitForFunction(() => (document.querySelector('#imp_csv')?.value || '').startsWith('{'), null, { timeout: 10000 });
+  {
+    const jRaw = await page.locator('#imp_csv').inputValue();
+    await page.locator('#imp_csv').fill(jRaw.replaceAll('MSCU1234567', 'QEUU5432109'));
+  }
+  await page.locator('#imp_preview').click();
+  await page.waitForFunction(() => /Preview/.test(document.querySelector('#imp_result')?.innerText || ''), null, { timeout: 20000 });
+  await page.locator('#imp_commit').click();
+  await page.waitForFunction(() => /Committed/.test(document.querySelector('#imp_result')?.innerText || ''), null, { timeout: 20000 });
+  await closeModal();
+  const boxes3 = await (await apiFetch('/api/containers?limit=100')).json();
+  const relBox = (boxes3.containers || []).find((c) => c.container_no === 'QEUU5432109');
+  assert.equal(relBox.hold_type, null, 'the JSON release message lifted the arrival hold');
+  log('EDI dialog: JSON sample release committed — the arrival hold is lifted');
+  // endpoints register: create an endpoint through the form, the receive URL + key dialog is shown once
+  await page.locator('[data-optab="logistics"]').click();
+  await page.locator('#opEdiNew').waitFor({ state: 'visible' });
+  await page.locator('#opEdiNew').click();
+  await page.locator('#modal:not(.hidden)').waitFor();
+  await fill({ name: 'MSC JEA smoke', slug: 'msc-jea-smoke', carrier_id: '6', office_id: '1', format: 'auto', auto_post: true });
+  await page.locator('#modal-card [data-act="1"]').click();
+  await page.locator('#ediKeyVal').waitFor({ state: 'visible', timeout: 20000 });
+  const epKey = await page.locator('#ediKeyVal').inputValue();
+  assert.match(epKey, /^edi_/);
+  assert.ok((await page.locator('#ediKeyUrl').inputValue()).endsWith('/api/edi/in/msc-jea-smoke'));
+  await closeModal();
+  await page.waitForFunction(() => (document.querySelector('#view-operations')?.innerText || '').includes('msc-jea-smoke'), null, { timeout: 10000 });
+  const logBox = await (await apiFetch('/api/edi/messages?limit=50')).json();
+  assert.ok((logBox.messages || []).some((m) => m.message_ref && m.status === 'PROCESSED'), 'EDI message log lists the committed messages');
+  log('EDI endpoints register: created msc-jea-smoke, key shown once, message log rendered');
+  await page.locator('#view-operations').screenshot({ path: path.join(ROOT, 'preview/edi-endpoints.png') });
+  await closeModal();
   // the same card (opened from the logistics tab) can switch to the container-list import type; the template button downloads the CSV
   await page.locator('[data-optab="logistics"]').click();
   await openForm('opImportCsv');

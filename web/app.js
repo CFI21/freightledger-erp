@@ -15,6 +15,7 @@ const state = {
   extraction: null, pdfUrl: null, matrix: null, statements: [], report: 'trial-balance', reportData: null,
   authUsers: [], vouchers: [], anomalies: [], profitability: [], quotes: [], receipts: [], bookings: [], containerOps: [], tradeDocs: [], outboundDocs: [], rateCards: [], consolidations: [], operationsTab: 'bookings',
   cntrContainers: [], cntrMovements: [], cntrDepots: [], cntrTasks: [], cntrBranches: [], cntrOwners: [], cntrOwnerCharges: [], cntrAgentStock: [], cntrGlobalStock: null, cntrProjection: null, cntrProjectionParams: {}, cntrMovementStatus: [], cntrDetSlabs: [], cntrDetLocations: [], cntrDetApplications: [], cntrDetExposure: null, cntrDetExposureParams: {}, cntrPartnerHistory: [], cntrOwnerContainers: [], cntrLeaseAccrual: null, cntrLeaseResult: null, cntrAcqRegister: null, cntrDropOff: null, cntrDropOffParams: {}, cntrDamage: [], cntrDamageSummary: { by_owner: [], by_agent: [] }, cntrDetWaivers: { pending: [], audit: [] }, cntrDamageApprovals: { pending: [], threshold_usd: '1000' }, containerTab: 'containers',
+  ediEndpoints: [], ediEndpointsDenied: false, ediMessages: [],
 };
 
 async function request(url, opts = {}) {
@@ -196,6 +197,12 @@ const IMPORT_KINDS = {
     required: 'job_no, container_no',
     sample: 'job_no,container_no,container_type,seal_no,owner,agent,status,free_until,notes,movement\r\nSHP-3001,MSCU1234567,40HC,SL12345,VEN-MSC,,GATED_OUT,2026-05-20,loaded on board,',
   },
+  'edi-movements': {
+    label: 'Carrier EDI container movements (EDIFACT CODECO / JSON)', role: 'operator', edi: true,
+    help: 'Paste a carrier / agent container-movement message: a UN/EDIFACT CODECO (D.95B — reference layout or full guide layout, UNB … UNZ) or a JSON movement report. Status 5 (import clearance given) creates the import job when no booking is bound, registers the container, applies the DEM/DET arrival tariff and opens an arrival hold; 1–4 / 7 raise a customs / carrier hold; 6 / 9 release the hold; 8 records the empty return. Preview validates and writes nothing.',
+    required: 'carrier, pod (or discharge port), arrival date, container_no, container_type, status (8249 code 1–9 or text)',
+    sample: '',
+  },
 };
 /** The signed-in user ({ id, username, role, office_id }) is kept in state.me (set by afterLogin / /api/auth/me). */
 const importUserRole = () => state.me?.role || state.user?.role || null;
@@ -204,6 +211,13 @@ const importStatusTone = (s) => s === 'created' || s === 'valid' ? 'ACTIVE' : s 
 const importRowDetail = (r) => {
   if (r.status === 'error') return r.error || '';
   if (r.status === 'skipped') return r.reason || '';
+  // EDI container movements: per-container outcome after a commit (job, hold, tariff) on top of the label.
+  if (Array.isArray(r.containers) && r.containers.length) {
+    const parts = r.containers.map((c) => c.error
+      ? `${c.container_no}: ${c.error}`
+      : `${c.container_no} ${c.action}${c.job_no ? ` → ${c.job_no}${c.job_created ? ' (new job)' : ''}` : ''}${c.hold ? ` · hold ${c.hold}` : ''}${c.tariff ? ` · tariff ${c.tariff.applied_no || 'n/a'} ${c.tariff.total ?? ''} ${c.tariff.currency || ''}${c.tariff.posted ? ' posted' : ''}` : ''}`);
+    return `${r.label || ''} — ${parts.join(' · ')}`;
+  }
   if (r.label) return r.label;
   if (r.data) return Object.entries(r.data).filter(([, v]) => v !== null && v !== '' && v !== undefined).map(([k, v]) => `${k}: ${v}`).join(' · ');
   return '';
@@ -229,15 +243,18 @@ function importRender() {
   const def = importDraft.byKind[k] || { csv: '', filename: '', result: null };
   importDraft.byKind[k] = def;
   const allowed = importRoleOk(meta.role);
+  const isEdi = meta.edi === true;
   el.innerHTML = `
     <div class="form-row">
       <label class="field">Import type<select id="imp_kind">${Object.entries(IMPORT_KINDS).map(([key, m]) => `<option value="${key}" ${key === k ? 'selected' : ''}>${esc(m.label)}</option>`).join('')}</select></label>
-      <label class="field">CSV file<input id="imp_file" type="file" accept=".csv,text/csv"></label>
-      <button class="btn quiet" id="imp_template" type="button" style="align-self:flex-end">Download template</button>
+      <label class="field">${isEdi ? 'Message file (optional)' : 'CSV file'}<input id="imp_file" type="file" accept="${isEdi ? '.edi,.txt,.json,text/plain,application/json' : '.csv,text/csv'}"></label>
+      ${isEdi
+        ? `<button class="btn quiet" id="imp_sample_edifact" type="button" style="align-self:flex-end">Load EDIFACT sample</button><button class="btn quiet" id="imp_sample_json" type="button" style="align-self:flex-end">Load JSON sample</button>`
+        : `<button class="btn quiet" id="imp_template" type="button" style="align-self:flex-end">Download template</button>`}
     </div>
     <p style="color:var(--muted);font-size:12px;margin:6px 0">${esc(meta.help)}</p>
-    <p style="color:var(--muted);font-size:11px;margin:0 0 6px">Required columns: <b>${esc(meta.required)}</b>${def.filename ? ` · loaded from <b>${esc(def.filename)}</b>` : ''}</p>
-    <label class="field" style="display:block">CSV content<textarea id="imp_csv" rows="7" style="width:100%;font:12px var(--mono)" placeholder="Pick a CSV file above or paste the CSV text here (first row = column headers)" spellcheck="false">${esc(def.csv || '')}</textarea></label>
+    <p style="color:var(--muted);font-size:11px;margin:0 0 6px">${isEdi ? 'Message must include' : 'Required columns'}: <b>${esc(meta.required)}</b>${def.filename ? ` · loaded from <b>${esc(def.filename)}</b>` : ''}</p>
+    <label class="field" style="display:block">${isEdi ? 'EDI message (EDIFACT CODECO or JSON)' : 'CSV content'}<textarea id="imp_csv" rows="${isEdi ? 9 : 7}" style="width:100%;font:12px var(--mono)" placeholder="${isEdi ? 'Paste the EDIFACT CODECO interchange (UNB … UNZ) or the JSON movement report here' : 'Pick a CSV file above or paste the CSV text here (first row = column headers)'}" spellcheck="false">${esc(def.csv || '')}</textarea></label>
     <div id="imp_result" style="margin-top:10px">${def.result ? importResultHtml(def.result) : ''}</div>`;
   $('#imp_kind').onchange = () => { importDraft.kind = $('#imp_kind').value; importRender(); };
   $('#imp_file').onchange = async () => {
@@ -254,7 +271,21 @@ function importRender() {
     $('#imp_result').innerHTML = '';
     importButtons();
   };
-  $('#imp_template').onclick = () => downloadFile(`/api/imports/${encodeURIComponent(k)}/template`);
+  if (isEdi) {
+    const loadSample = async (fmt) => {
+      try {
+        const r = await fetch(`/api/imports/edi-movements/sample?format=${fmt}`, { credentials: 'same-origin' });
+        const text = await r.text();
+        const cur = importDraft.byKind[importDraft.kind] || {};
+        importDraft.byKind[importDraft.kind] = { ...cur, csv: text, filename: `sample.${fmt === 'json' ? 'json' : 'edi'}`, result: null };
+        importRender();
+      } catch (e) { toast(apiErrorText(e), 'error'); }
+    };
+    $('#imp_sample_edifact').onclick = () => loadSample('edifact');
+    $('#imp_sample_json').onclick = () => loadSample('json');
+  } else {
+    $('#imp_template').onclick = () => downloadFile(`/api/imports/${encodeURIComponent(k)}/template`);
+  }
   importButtons();
 }
 /** Footer buttons: Preview always (when the role allows), Import only after a clean preview with valid rows. */
@@ -280,7 +311,8 @@ async function importRun(commit) {
   const dialog = modal.seq; // the dialog this request belongs to
   importDraft.busy = true; importButtons();
   try {
-    const r = await post(`/api/imports/${k}`, { csv: text, filename: def.filename || undefined, ...(commit ? { commit: true } : {}) });
+    const eb = IMPORT_KINDS[k]?.edi === true;
+    const r = await post(`/api/imports/${k}`, eb ? { content: text, filename: def.filename || undefined, ...(commit ? { commit: true } : {}) } : { csv: text, filename: def.filename || undefined, ...(commit ? { commit: true } : {}) });
     if (modal.seq !== dialog) { if (commit) refreshAndPaint().catch(() => {}); return; } // dialog closed meanwhile: commit happened server-side, repaint when possible
     importDraft.busy = false;
     def.result = r;
@@ -634,6 +666,8 @@ async function refresh() {
     get('/api/containers/one-way-dropoff' + dropOffQuery()).then((d) => state.cntrDropOff = d).catch(() => { state.cntrDropOff = { containers: [], count: 0, overdue_count: 0 }; }),
     get('/api/containers/det-waivers?limit=100').then((d) => state.cntrDetWaivers = d).catch(() => { state.cntrDetWaivers = { pending: [], audit: [] }; }),
     get('/api/containers/damage-approvals').then((d) => state.cntrDamageApprovals = d).catch(() => { state.cntrDamageApprovals = { pending: [], threshold_usd: '1000' }; }),
+    get('/api/edi/endpoints').then((d) => { state.ediEndpoints = d.endpoints || []; state.ediEndpointsDenied = false; }).catch(() => { state.ediEndpoints = []; state.ediEndpointsDenied = true; }),
+    get('/api/edi/messages?limit=50').then((d) => state.ediMessages = d.messages || []).catch(() => { state.ediMessages = []; }),
   ];
   if (state.view === 'governance') jobs.push(get('/api/auth/users').then((d) => state.authUsers = d.users).catch(() => { state.authUsers = []; }));
   if (state.view === 'settlement') jobs.push(get('/api/settlements/matrix').then((d) => state.matrix = d));
@@ -1837,6 +1871,60 @@ let opsTabPaint = () => {}; // repaints the operations view with the current tab
 const opsBound = Object.create(null);
 const opsBind = (sel, fn) => { opsBound[sel] = fn; $$(sel).forEach((b) => b.onclick = (e) => opsBound[sel](b, e)); };
 const bindOps = () => { for (const sel of Object.keys(opsBound)) $$(sel).forEach((b) => b.onclick = (e) => opsBound[sel](b, e)); };
+/** Carrier EDI register (Operations -> Logistics): inbound endpoints with their receive URL, last call and the message log. */
+function ediRegisterHtml() {
+  if (state.ediEndpointsDenied) {
+    return `<div class="card" style="margin-top:14px"><h3>Carrier EDI endpoints</h3><p style="font-size:12px;color:var(--muted)">EDI endpoints (receive URL, API key, auto-post) are managed by a manager or admin. You can still use "Carrier EDI movements" above to preview and import a pasted CODECO / JSON message.</p></div>`;
+  }
+  const eps = state.ediEndpoints || [];
+  const origin = window.location.origin;
+  const rows = eps.map((e) => {
+    const url = `${origin}/api/edi/in/${e.slug}`;
+    return `<tr><td><b>${esc(e.slug)}</b><div style="font-size:10px;color:var(--muted)">${esc(e.name)}</div></td><td>${esc(e.carrier_code || '—')}</td><td>${esc(e.office_code || '—')}</td><td>${esc(e.format)}</td>`
+      + `<td>${e.has_key ? '<span class="pill ACTIVE">key set</span>' : '<span class="pill HIGH">no key</span>'}</td><td>${e.auto_post ? '<span class="pill ACTIVE">on</span>' : '<span class="pill CLOSED">off</span>'}</td><td><code style="font-size:11px">POST ${esc(url)}</code><div style="font-size:10px;color:var(--muted)">key: <code>X-EDI-Key</code> or <code>?key=</code> · <code>?commit=1</code></div></td>`
+      + `<td class="num">${esc(e.processed_count ?? 0)} / ${esc(e.message_count ?? 0)}</td><td>${e.last_call_at ? `<span class="pill ${e.last_status === 'PROCESSED' ? 'ACTIVE' : e.last_status === 'PREVIEWED' ? 'SCHEDULED' : 'HIGH'}">${esc(e.last_status || '—')}</span><div style="font-size:10px;color:var(--muted)">${esc(when(e.last_call_at))}</div>` : '—'}</td>`
+      + `<td class="actions"><button class="btn quiet ediToggle" data-slug="${esc(e.slug)}" data-auto="${e.auto_post ? '1' : '0'}">${e.auto_post ? 'Stop auto-post' : 'Enable auto-post'}</button><button class="btn quiet ediRotate" data-slug="${esc(e.slug)}">Rotate key</button><button class="btn danger ediDelete" data-slug="${esc(e.slug)}">Delete</button></td></tr>`;
+  }).join('');
+  const msgs = (state.ediMessages || []).slice(0, 30).map((m) => `<tr><td>${esc(when(m.created_at))}</td><td>${esc(m.endpoint_slug || '—')}</td><td>${esc(m.message_ref || '—')}</td><td>${esc(m.carrier || '—')}</td><td>${esc(m.format)}</td><td><span class="pill ${m.status === 'PROCESSED' ? 'ACTIVE' : m.status === 'PREVIEWED' ? 'SCHEDULED' : m.status === 'PARTIAL' ? 'MEDIUM' : 'HIGH'}">${esc(m.status)}</span>${m.dry_run ? ' <span style="font-size:10px;color:var(--muted)">preview</span>' : ''}</td><td style="font-size:11px">${esc(m.summary || '—')}</td></tr>`).join('');
+  return `<div class="card" style="margin-top:14px"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h3 style="margin:0">Carrier EDI endpoints</h3><button class="btn quiet" id="opEdiNew" type="button">New EDI endpoint</button></div>
+    <p style="font-size:12px;color:var(--muted);margin:6px 0 8px">A carrier or overseas agent posts one EDIFACT CODECO or JSON container-movement message to its endpoint URL (<code>POST /api/edi/in/&lt;slug&gt;</code>, body = the raw message). With a matching key (<code>X-EDI-Key</code> header or <code>?key=</code>) and auto-post on, the message is imported (arrival 5 → import job + tariff, 1–4 / 7 → hold, 6 / 9 → release, 8 → empty return); without a key it is only validated.</p>
+    <div class="scroll"><table><thead><tr><th>Slug</th><th>Carrier</th><th>Office</th><th>Format</th><th>Key</th><th>Auto-post</th><th>Receive URL</th><th class="num">Processed</th><th>Last call</th><th></th></tr></thead><tbody>${rows || '<tr><td colspan="10">No EDI endpoints yet — create one above</td></tr>'}</tbody></table></div></div>
+    <div class="card" style="margin-top:14px"><h3>EDI message log (latest 30)</h3><div class="scroll"><table><thead><tr><th>Received</th><th>Endpoint</th><th>Message ref</th><th>Carrier</th><th>Format</th><th>Status</th><th>Summary</th></tr></thead><tbody>${msgs || '<tr><td colspan="7">No EDI messages yet</td></tr>'}</tbody></table></div></div>`;
+}
+/** Show the one-time receive URL + API key of a new / rotated endpoint (the key is never listed again). */
+function ediKeyModal(endpoint, apiKey, dialogSeq) {
+  const e = endpoint || {};
+  const url = `${window.location.origin}/api/edi/in/${e.slug}`;
+  const body = `<p style="font-size:13px;margin:0 0 8px">Endpoint <b>${esc(e.slug)}</b> (${esc(e.name)}) is ready. Copy the API key now — it is shown once and cannot be read back; rotate it if you lose it.</p>`
+    + `<label class="field" style="display:block">Receive URL<input id="ediKeyUrl" type="text" readonly value="${esc(url)}" style="width:100%;font:12px var(--mono)"></label>`
+    + `<label class="field" style="display:block;margin-top:8px">API key${apiKey ? '' : ' (not changed)'}<input id="ediKeyVal" type="text" readonly value="${esc(apiKey || '')}" style="width:100%;font:12px var(--mono)"></label>`
+    + `<pre style="font-size:11px;white-space:pre-wrap;margin-top:10px">curl -X POST "${esc(url)}?commit=1" -H "Content-Type: text/plain" -H "X-EDI-Key: ${esc(apiKey || '<key>')}" --data-binary @message.edi</pre>`;
+  if (!modalIf(dialogSeq, `EDI endpoint ${e.slug || ''} — receive URL & key`, body, [{ label: 'Close', class: 'quiet', run: closeModal }])) return;
+  const urlEl = $('#ediKeyUrl'); const keyEl = $('#ediKeyVal');
+  if (urlEl) urlEl.onfocus = () => urlEl.select();
+  if (keyEl) keyEl.onfocus = () => keyEl.select();
+}
+/** New EDI endpoint (managers / admins): name, optional slug, carrier, office, format, auto-post. */
+function ediEndpointForm() {
+  formModal('New EDI endpoint', [
+    { id: 'name', label: 'Name', placeholder: 'e.g. MSC Jebel Ali EDI' },
+    { id: 'slug', label: 'Slug (URL)', placeholder: 'auto from the name (lowercase, dashes)' },
+    { id: 'carrier_id', label: 'Carrier / agent', type: 'select', options: [['', '— none —'], ...vendorOpts(), ...agentOpts()] },
+    { id: 'office_id', label: 'Receiving office', type: 'select', options: officeOpts() },
+    { id: 'format', label: 'Message format', type: 'select', options: [['auto', 'Auto-detect (EDIFACT / JSON)'], ['edifact', 'EDIFACT CODECO'], ['json', 'JSON']] },
+    { id: 'auto_post', label: 'Auto-post messages with a valid key (off = always preview)', type: 'checkbox', value: true },
+    { id: 'notes', label: 'Notes' },
+  ], async (b) => {
+    const r = await post('/api/edi/endpoints', b);
+    // the key is shown once: open the receive-URL/key dialog ourselves (returning undefined keeps this dialog as the result)
+    if (r?.endpoint) {
+      await refresh().catch(() => {});
+      ediKeyModal(r.endpoint, r.api_key);
+      render();
+    }
+    return undefined;
+  }, 'Create endpoint');
+}
 function renderOperations() {
   const tabs = [
     ['bookings', 'Create Job · Modes'], ['logistics', 'Logistics'], ['quotes', 'Quotes'], ['warehouse', 'Warehouse'], ['fleet', 'Fleet & HR'],
@@ -1858,6 +1946,7 @@ function renderOperations() {
       ${opCard('opTradeDoc', 'Trade documents', 'One form for customs declaration, packing list, manifest and delivery order — fee posts to the Job ID.', 'Issue document')}
       ${opCard('opOutboundDoc', 'Outbound documents (PDF)', 'Generate a House B/L, Arrival Notice, Delivery Order, Debit Note or Credit Note as a PDF for the Job ID.', 'New PDF document')}
       ${opCard('opImportCsv', 'Import CSV', 'Bulk-load DEM/DET tariff slabs, bookings (creates jobs) or container lists (links containers to jobs). Preview validates every row first; nothing is written until Import.', 'Import CSV')}
+      ${opCard('opImportEdi', 'Carrier EDI movements', 'Paste an EDIFACT CODECO or JSON container-movement message from a carrier / agent: arrival (status 5) creates the import job and applies the DEM/DET tariff, refused (1–4/7) raises a hold, release (6/9) lifts it, 8 records the empty return. Preview first.', 'Import EDI')}
     </div>
     <div class="card" style="margin-top:14px"><h3>Outbound documents (PDF)</h3><div class="scroll"><table><thead><tr><th>Document no</th><th>Type</th><th>Job</th><th>Customer</th><th class="num">Total</th><th>Status</th><th>Issued</th><th></th></tr></thead><tbody>
       ${state.outboundDocs.slice(0, 40).map((d) => `<tr><td><b>${esc(d.doc_no)}</b></td><td>${esc(outboundLabel(d.doc_type))}</td><td>${esc(d.job_no)}</td><td>${esc(d.partner_name || '—')}</td><td class="num">${esc(money(d.total_amount, d.currency))}</td><td><span class="pill ${esc(String(d.status).toLowerCase())}">${esc(d.status)}</span></td><td>${esc(String(d.created_at).slice(0, 10))}</td><td class="actions"><button class="btn quiet outboundPdf" data-id="${esc(d.id)}" data-mode="inline">PDF</button><button class="btn quiet outboundPdf" data-id="${esc(d.id)}" data-mode="attachment">Download</button>${d.status !== 'CANCELLED' ? `<button class="btn quiet outboundCancel" data-id="${esc(d.id)}">Cancel</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="8">No outbound documents yet — generate one above</td></tr>'}</tbody></table></div></div>
@@ -1865,6 +1954,7 @@ function renderOperations() {
       ${state.tradeDocs.map((d) => `<tr><td><b>${esc(d.job_no)}</b></td><td>${esc(d.doc_type.replace(/_/g, ' '))}</td><td>${esc(d.doc_no)}</td><td>${esc(String(d.issue_date).slice(0, 10))}</td><td><span class="pill ${esc(d.status.toLowerCase())}">${esc(d.status)}</span></td><td class="num">${esc(money(d.fee_amount))}</td><td>${esc(d.port || '—')}</td></tr>`).join('') || '<tr><td colspan="7">No trade documents yet</td></tr>'}</tbody></table></div></div>
     <div class="card" style="margin-top:14px"><h3>Container operations</h3><div class="scroll"><table><thead><tr><th>Job</th><th>Type</th><th class="num">Containers</th><th class="num">Rate</th><th class="num">Amount</th><th>Executed</th><th>Billed</th></tr></thead><tbody>
       ${state.containerOps.map((o) => `<tr><td><b>${esc(o.job_no)}</b></td><td>${esc(o.op_type)}</td><td class="num">${esc(o.containers)}</td><td class="num">${esc(money(o.rate_per_container))}</td><td class="num">${esc(money(o.amount))}</td><td>${esc(String(o.executed_at).slice(0, 10))}</td><td>${o.billed ? '✓' : '—'}</td></tr>`).join('') || '<tr><td colspan="7">No container operations yet</td></tr>'}</tbody></table></div></div>`;
+    body += ediRegisterHtml();
   } else if (t === 'quotes') {
     body = `<div class="grid ops">
       ${opCard('opCreateQuote', 'Create quote', 'CRM quote with live credit control check.', 'New quote')}
@@ -1986,6 +2076,33 @@ function renderOperations() {
     bind('opTradeDoc', tradeDocForm);
     bind('opOutboundDoc', outboundDocForm);
     bind('opImportCsv', () => importModal('det-slabs'));
+    bind('opImportEdi', () => importModal('edi-movements'));
+    bind('opEdiNew', ediEndpointForm);
+    opsBind('.ediToggle', async (b) => {
+      const cur = b.dataset.auto === '1' ? false : true;
+      try {
+        await post(`/api/edi/endpoints/${encodeURIComponent(b.dataset.slug)}/update`, { auto_post: cur });
+        toast(`Endpoint ${b.dataset.slug}: auto-post ${cur ? 'on' : 'off'}`);
+        refreshWhenClosed();
+      } catch (e) { toast(apiErrorText(e), 'error'); }
+    });
+    opsBind('.ediRotate', async (b) => {
+      if (!window.confirm(`Rotate the API key of EDI endpoint ${b.dataset.slug}? The carrier must switch to the new key.`)) return;
+      closeModal(); // the register dialog goes away first: the key dialog owns the screen whether it is shown now or when the reload lands
+      try {
+        const r = await post(`/api/edi/endpoints/${encodeURIComponent(b.dataset.slug)}/update`, { rotate_key: true });
+        refreshWhenClosed();
+        ediKeyModal(r.endpoint, r.api_key, modal.seq);
+      } catch (e) { toast(apiErrorText(e), 'error'); }
+    });
+    opsBind('.ediDelete', async (b) => {
+      if (!window.confirm(`Delete EDI endpoint ${b.dataset.slug}? Its message log is removed too.`)) return;
+      try {
+        await post(`/api/edi/endpoints/${encodeURIComponent(b.dataset.slug)}/delete`, {});
+        toast(`EDI endpoint ${b.dataset.slug} deleted`);
+        refreshWhenClosed();
+      } catch (e) { toast(apiErrorText(e), 'error'); }
+    });
     opsBind('.outboundPdf', (b) => {
       const url = `/api/outbound-documents/${b.dataset.id}/pdf?disposition=${b.dataset.mode || 'inline'}`;
       if ((b.dataset.mode || 'inline') === 'attachment') { downloadFile(url); return; }

@@ -19,7 +19,8 @@ import { postSettlement } from '../src/services/settlement.mjs';
 import { autoReconcile } from '../src/services/ops.mjs';
 import { extractVendorBill, nlParse } from '../src/services/ai_extract.mjs';
 import { generateOutboundDocument, listOutboundDocuments, getOutboundDocument, cancelOutboundDocument } from '../src/services/outbound_documents.mjs';
-import { runImport, parseCsv, importTemplateCsv, IMPORT_KINDS } from '../src/services/imports.mjs';
+import { runImport, parseCsv, importTemplateCsv, IMPORT_KINDS, ediSample, detectEdiFormat, parseEdifactMessages, parseJsonMovements, EDI_EDIFACT_TEMPLATE, EDI_JSON_TEMPLATE } from '../src/services/imports.mjs';
+import { listEdiEndpoints, createEdiEndpoint, updateEdiEndpoint, deleteEdiEndpoint, listEdiMessages, receiveEdiMessage, keyMatches } from '../src/services/edi.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -1984,7 +1985,7 @@ await check('Phase 5: CSV imports — DEM/DET tariff slabs, bookings (create job
   assert.deepEqual(parseCsv('\uFEFFa,b\r\n"x, y","he said ""hi"""\r\n\r\n1,"multi\nline"'), [['a', 'b'], ['x, y', 'he said "hi"'], [''], ['1', 'multi\nline']]);
   assert.deepEqual(parseCsv('a,b\n1,2'), [['a', 'b'], ['1', '2']]);
   assert.throws(() => parseCsv('a,b\n"never closed,2'), /not closed/);
-  assert.deepEqual(IMPORT_KINDS, ['det-slabs', 'bookings', 'containers']);
+  assert.deepEqual(IMPORT_KINDS, ['det-slabs', 'bookings', 'containers', 'edi-movements']);
   assert.throws(() => importTemplateCsv('nope'), (e) => e.status === 422);
 
   const impAdmin = { id: 1, username: 'admin', role: 'ADMIN', office_id: 1 };
@@ -2341,7 +2342,7 @@ await check('Phase 5: CSV imports — DEM/DET tariff slabs, bookings (create job
     assert.equal((await post('/api/imports/det-slabs', { csv: slabCsv })).status, 401, 'import requires a session');
     // (b) kinds + headers
     const meta = await jj(await get('/api/imports', vw.token));
-    assert.deepEqual(meta.kinds, ['det-slabs', 'bookings', 'containers']);
+    assert.deepEqual(meta.kinds, ['det-slabs', 'bookings', 'containers', 'edi-movements']);
     assert.ok(meta.headers['det-slabs'].includes('unlocode') && meta.headers.bookings.includes('mode') && meta.headers.containers.includes('movement'));
     // (c) template download is raw CSV with an attachment filename
     const tpl = await get('/api/imports/det-slabs/template', vw.token);
@@ -2460,6 +2461,440 @@ await check('Phase 5: CSV imports — DEM/DET tariff slabs, bookings (create job
     assert.ok((auditB.entries || []).some((e) => /op-bookings\.csv/.test(e.note || '') && e.username === 'operator'), 'operator booking import audited');
     const auditC = await jj(await get('/api/audit?action=IMPORT_CONTAINERS&limit=10', adm.token));
     assert.ok((auditC.entries || []).some((e) => e.username === 'operator'), 'operator container import audited');
+  } finally {
+    child.kill('SIGTERM');
+  }
+});
+
+await check('Phase 5: carrier / agent EDI — EDIFACT CODECO / JSON container movements (arrival job + tariff, hold, release, empty return), EDI endpoints & key-gated inbound route, RBAC and office scope', async () => {
+  const ediAdmin = { id: 1, username: 'admin', role: 'ADMIN', office_id: 1 };
+  const ediOp2 = { id: 4, username: 'operator', role: 'OPERATOR', office_id: 2 }; // JEA operator
+  const ediMgr3 = { id: 5, username: 'rot.manager', role: 'MANAGER', office_id: 3 }; // ROT manager
+  const errOf = async (fn, status) => {
+    const e = await fn().then(() => null, (err) => err);
+    assert.ok(e, 'expected HTTP ' + status + ' error');
+    assert.equal(e.status, status, 'expected HTTP ' + status + ', got ' + e.status + ': ' + e.message);
+    return e;
+  };
+  const jsonMsg = (o) => JSON.stringify(o);
+  const commitEdi = (content, user, p = {}) => db.tx((tx) => runImport(tx, 'edi-movements', { content, commit: true, ...p }, user));
+  const previewEdi = (tx, content, user, p = {}) => runImport(tx, 'edi-movements', { content, ...p }, user);
+
+  // 0) format detection, samples and message parsers (reference layout + full D.95B guide layout + JSON)
+  assert.equal(detectEdiFormat(EDI_EDIFACT_TEMPLATE), 'edifact');
+  assert.equal(detectEdiFormat(EDI_JSON_TEMPLATE), 'json');
+  assert.equal(detectEdiFormat('   '), 'empty');
+  assert.equal(detectEdiFormat('hello'), 'unknown');
+  assert.equal(ediSample('edifact'), EDI_EDIFACT_TEMPLATE);
+  assert.equal(ediSample('json'), EDI_JSON_TEMPLATE);
+  assert.ok(keyMatches('secret-key', 'secret-key') && !keyMatches('secret-kez', 'secret-key') && !keyMatches('', '') && !keyMatches(null, 'x'));
+  const ref = parseEdifactMessages(EDI_EDIFACT_TEMPLATE);
+  assert.deepEqual(ref.errors, []);
+  assert.equal(ref.messages.length, 1);
+  const rm = ref.messages[0];
+  assert.equal(rm.message_ref, '1');
+  assert.equal(rm.carrier, 'VEN-MSC');
+  assert.equal(rm.vessel, 'MSC GULSUN');
+  assert.equal(rm.voyage, 'FV615W');
+  assert.equal(rm.pod, 'AEJEA'); // LOC+5 = place of arrival / discharge
+  assert.equal(rm.pol, ''); // no origin LOC in the reference layout
+  assert.equal(rm.destination, 'NLRTM');
+  assert.match(rm.arrival, /^2026-06-12/);
+  assert.equal(rm.containers.length, 1);
+  assert.equal(rm.containers[0].container_no, 'MSCU1234567');
+  assert.equal(rm.containers[0].container_type, '40HC');
+  assert.equal(rm.containers[0].status, '5');
+  assert.deepEqual(rm.containers[0].seals, ['SL12345']);
+  assert.equal(Number(rm.containers[0].packages), 120);
+  assert.equal(Number(rm.containers[0].gross_weight), 18500);
+  assert.match(rm.containers[0].goods_desc, /General cargo/);
+  const noUnt = parseEdifactMessages(EDI_EDIFACT_TEMPLATE.replace("UNT+13+1'", "UNT+12+1'"));
+  assert.ok(noUnt.errors.some((e) => /UNT|segment count|count/i.test(e)), 'a wrong UNT segment count is reported: ' + JSON.stringify(noUnt.errors));
+  // full UN/EDIFACT D.95B guide layout: GID goods group, RFF+ZUT status, compound container type 42P0:45G1
+  const guide = [
+    "UNB+UNOA:2+SENDER+JEAAGENT+260612:0830+GUIDE01'",
+    "UNH+7+CODECO:D:95B:UN'",
+    "BGM+34+G-0007+9'",
+    "RFF+BN:SHP-3002'",
+    "TDT+20+++1+1+VEN-MSC+FX123W+MSC ANNA:LIN:9333+VESSEL'",
+    "LOC+5+AEJEA:139:6+++NLRTM:139:6'",
+    "LOC+11+AEJEA:139:6'",
+    "DTM+132:20260615:102'",
+    "EQD+CN+TCNU8888888+++2+5+42P0:45G1:4'",
+    "RFF+ZUT+5'",
+    "SEL+SL888+10'",
+    "GID+1+80+PK'",
+    "MEA+WT+G+16000+KGM'",
+    "FTX+AAA+++Guide layout cargo'",
+    "UNT+14+7'",
+    "UNZ+1+GUIDE01'",
+  ].join('\n');
+  const g = parseEdifactMessages(guide);
+  assert.deepEqual(g.errors, [], JSON.stringify(g.errors));
+  assert.equal(g.messages.length, 1);
+  assert.equal(g.messages[0].containers.length, 1);
+  assert.equal(g.messages[0].containers[0].container_no, 'TCNU8888888');
+  assert.equal(g.messages[0].containers[0].container_type, '40HC');
+  assert.equal(String(g.messages[0].containers[0].status), '5');
+  assert.equal(Number(g.messages[0].containers[0].packages), 80);
+  assert.equal(Number(g.messages[0].containers[0].gross_weight), 16000);
+  const jp = parseJsonMovements(EDI_JSON_TEMPLATE);
+  assert.deepEqual(jp.errors, []);
+  assert.equal(jp.messages[0].containers[0].status, '9');
+  assert.equal(jp.messages[0].carrier, 'VEN-MSC');
+  const jpArr = parseJsonMovements(JSON.stringify([{ carrier: 'VEN-MSC', pod: 'AEJEA', arrival: '2026-06-12', containers: [{ container_no: 'MSCU1234567', status: 'Cleared for import' }] }]));
+  assert.equal(jpArr.messages.length, 1);
+  assert.equal(jpArr.messages[0].containers[0].status, 'Cleared for import');
+
+  // 1) in-memory: preview writes nothing; malformed content is 422
+  await db.tx(async (tx) => {
+    const pv = await previewEdi(tx, EDI_EDIFACT_TEMPLATE, ediAdmin);
+    assert.equal(pv.dry_run, true);
+    assert.equal(pv.rows.length, 1);
+    assert.equal(pv.rows[0].status, 'valid', JSON.stringify(pv.rows[0]));
+    assert.equal(pv.rows[0].data.carrier, 'VEN-MSC');
+    assert.match(pv.rows[0].data.containers, /MSCU1234567 \[QUARANTINE/);
+    assert.equal(await tx.val('SELECT COUNT(*)::int FROM cntr_containers WHERE container_no=$1', ['MSCU1234567']), 0, 'preview created no container');
+    assert.equal(await tx.val('SELECT COUNT(*)::int FROM edi_messages'), 0, 'preview wrote no edi_messages row');
+    await errOf(() => runImport(tx, 'edi-movements', { content: '' }, ediAdmin), 422);
+    await errOf(() => runImport(tx, 'edi-movements', { content: 'hello world' }, ediAdmin), 422);
+    await errOf(() => runImport(tx, 'edi-movements', { content: '{not json', format: 'json' }, ediAdmin), 422);
+    await errOf(() => runImport(tx, 'edi-movements', { content: EDI_EDIFACT_TEMPLATE, format: 'json' }, ediAdmin), 422);
+    assert.throws(() => importTemplateCsv('edi-movements'), (e) => e.status === 422);
+    // status 9 release for an unknown container -> the message is invalid (row error), not a crash
+    const preBad = await previewEdi(tx, jsonMsg({ carrier: 'VEN-MSC', pod: 'AEJEA', arrival: '2026-06-12', containers: [{ container_no: 'NOPE1234567', status: '9' }] }), ediAdmin);
+    assert.equal(preBad.ok, false);
+    assert.equal(preBad.rows[0].status, 'error');
+  });
+
+  // 2) in-memory commit: arrival (status 5) creates the import job + applies the DEM/DET tariff; release, refusal, empty return
+  await db.tx(async (tx) => {
+    const detBefore = await tx.val('SELECT COUNT(*)::int FROM cntr_det_applications');
+    const arr = await previewEdi(tx, jsonMsg({
+      message_ref: 'MSG-A', carrier: 'VEN-MSC', vessel: 'MSC GULSUN', voyage: 'FV615W', pol: 'AEJEA', pod: 'AEJEA', arrival: '2026-06-12',
+      booking_ref: 'NEW-BOOK-1', carrier_ref: 'MEDU9990001',
+      containers: [{ container_no: 'MSKU7654321', container_type: '40HC', status: '5', seal_no: 'SL777', packages: 10, gross_weight: 9000, free_from: '2026-04-28', free_until: '2026-05-28' }],
+    }), ediAdmin);
+    assert.equal(arr.rows[0].status, 'valid', JSON.stringify(arr.rows[0]));
+    assert.equal(await tx.val('SELECT COUNT(*)::int FROM cntr_det_applications'), detBefore, 'preview applied no tariff');
+    const resA = await commitEdi(jsonMsg({
+      message_ref: 'MSG-A', carrier: 'VEN-MSC', vessel: 'MSC GULSUN', voyage: 'FV615W', pol: 'AEJEA', pod: 'AEJEA', arrival: '2026-06-12',
+      booking_ref: 'NEW-BOOK-1', carrier_ref: 'MEDU9990001',
+      containers: [{ container_no: 'MSKU7654321', container_type: '40HC', status: '5', seal_no: 'SL777', packages: 10, gross_weight: 9000, free_from: '2026-04-28', free_until: '2026-05-28' }],
+    }), ediAdmin);
+    assert.equal(resA.ok, true, JSON.stringify(resA.rows));
+    assert.equal(resA.rows[0].status, 'updated');
+    const cA = resA.rows[0].containers[0];
+    assert.equal(cA.container_no, 'MSKU7654321');
+    assert.equal(cA.action, 'QUARANTINE');
+    assert.equal(cA.job_created, true, 'arrival without a bound job creates the import job');
+    assert.match(cA.job_no, /^SI-/);
+    assert.equal(cA.hold, 'SET');
+    assert.equal(cA.movement_type, 'RELEASE');
+    assert.ok(cA.tariff && cA.tariff.applied_no, 'tariff application: ' + JSON.stringify(cA.tariff));
+    assert.equal(Number(cA.tariff.chargeable_days), 15, '2026-06-12 minus free_until 2026-05-28 = 15 chargeable days');
+    assert.equal(cA.tariff.posted, true, 'the arrival tariff is posted');
+    assert.equal(Number(cA.tariff.total), 1800, 'AEJEA 40HC demurrage 15 days: 5 x 80 + 10 x 140 = 1800: ' + JSON.stringify(cA.tariff));
+    const job = await tx.one('SELECT id, job_no, office_id, customer_id, status, origin, destination FROM shipments WHERE job_no=$1', [cA.job_no]);
+    assert.equal(Number(job.office_id), 2, 'job office = JEA (arrival office from the POD UN/LOCODE)');
+    assert.equal(Number(job.customer_id), 6, 'carrier (VEN-MSC) is the origin agent / customer of the arrival job');
+    const cont = await tx.one('SELECT id, status, hold_type, shipment_id, eta::text AS eta, seal_no, container_type FROM cntr_containers WHERE container_no=$1', ['MSKU7654321']);
+    assert.equal(cont.status, 'HOLD');
+    assert.equal(cont.hold_type, 'ARRIVAL');
+    assert.equal(Number(cont.shipment_id), Number(job.id));
+    assert.equal(String(cont.eta).slice(0, 10), '2026-06-12');
+    assert.equal(cont.container_type, '40HC');
+    const app = await tx.one('SELECT applied_no, charge_type, bill_to, total, status, chargeable_days, port_code, country_code FROM cntr_det_applications WHERE applied_no=$1', [cA.tariff.applied_no]);
+    assert.equal(app.charge_type, 'DEMURRAGE');
+    assert.equal(app.bill_to, 'OWNER');
+    assert.equal(app.port_code, 'JEA');
+    assert.equal(app.country_code, 'AE');
+    const msgA = await tx.one("SELECT status, dry_run, format, message_ref, carrier, vessel, voyage, kind, summary FROM edi_messages WHERE message_ref='MSG-A' ORDER BY id DESC LIMIT 1");
+    assert.equal(msgA.status, 'PROCESSED');
+    assert.equal(msgA.dry_run, false);
+    assert.equal(msgA.format, 'json');
+    assert.equal(msgA.kind, 'CODECO');
+    const aud = await tx.one("SELECT user_id, note FROM voucher_audit_log WHERE action='IMPORT_EDI_MOVEMENTS' ORDER BY id DESC LIMIT 1");
+    assert.equal(Number(aud.user_id), 1);
+    assert.match(aud.note, /MSG-A|EDI/);
+
+    // release (status 9): hold lifted, movement RELEASE, container AVAILABLE on the job
+    const resB = await commitEdi(jsonMsg({
+      message_ref: 'MSG-B', carrier: 'VEN-MSC', vessel: 'MSC GULSUN', voyage: 'FV615W', pod: 'AEJEA', arrival: '2026-06-12', booking_ref: 'NEW-BOOK-1',
+      containers: [{ container_no: 'MSKU7654321', status: '9' }],
+    }), ediAdmin);
+    assert.equal(resB.ok, true, JSON.stringify(resB.rows));
+    assert.equal(resB.rows[0].containers[0].action, 'RELEASE');
+    assert.equal(resB.rows[0].containers[0].hold, 'RELEASED');
+    assert.equal(resB.rows[0].containers[0].job_no, cA.job_no);
+    assert.equal(await tx.val("SELECT COUNT(*)::int FROM cntr_holds WHERE container_id=$1 AND status='SET'", [cont.id]), 0, 'release closed the arrival hold');
+    const cB = await tx.one('SELECT status, hold_type, hold_released_at FROM cntr_containers WHERE id=$1', [cont.id]);
+    assert.equal(cB.status, 'AVAILABLE');
+    assert.equal(cB.hold_type, null);
+    assert.ok(cB.hold_released_at, 'hold_released_at set');
+
+    // refusal (status 3): customs hold + CUSTOMS_HOLD movement, register AT_CUSTOMS
+    const resC = await commitEdi(jsonMsg({
+      message_ref: 'MSG-C', carrier: 'VEN-MSC', vessel: 'MSC GULSUN', voyage: 'FV615W', pod: 'AEJEA', arrival: '2026-06-12', booking_ref: 'NEW-BOOK-1',
+      containers: [{ container_no: 'MSKU7654321', status: '3' }],
+    }), ediAdmin);
+    assert.equal(resC.ok, true, JSON.stringify(resC.rows));
+    assert.equal(resC.rows[0].containers[0].action, 'REFUSED');
+    assert.equal(resC.rows[0].containers[0].hold, 'SET');
+    assert.equal(resC.rows[0].containers[0].movement_type, 'CUSTOMS_HOLD');
+    const cC = await tx.one('SELECT status, hold_type FROM cntr_containers WHERE id=$1', [cont.id]);
+    assert.equal(cC.status, 'AT_CUSTOMS');
+    assert.equal(cC.hold_type, 'CUSTOMS');
+    assert.equal(await tx.val("SELECT COUNT(*)::int FROM cntr_holds WHERE container_id=$1 AND hold_type='CUSTOMS' AND status='SET'", [cont.id]), 1);
+    // refusal for an unknown container number: container registered (from the message) and held
+    const resC2 = await commitEdi(jsonMsg({
+      message_ref: 'MSG-C2', carrier: 'VEN-MSC', pod: 'AEJEA', arrival: '2026-06-12',
+      containers: [{ container_no: 'HLXU2222222', container_type: '20GP', status: '2' }],
+    }), ediAdmin);
+    assert.equal(resC2.ok, true, JSON.stringify(resC2.rows));
+    assert.equal(resC2.rows[0].containers[0].action, 'REFUSED');
+    const cC2 = await tx.one("SELECT status, hold_type, container_type FROM cntr_containers WHERE container_no='HLXU2222222'");
+    assert.equal(cC2.hold_type, 'CUSTOMS'); // 8249 code 2 = export clearance refused -> customs hold
+    assert.equal(cC2.container_type, '20GP');
+
+    // empty return (status 8): EMPTY_RETURN movement, register EMPTY_RETURNED, holds closed
+    const resD = await commitEdi(jsonMsg({
+      message_ref: 'MSG-D', carrier: 'VEN-MSC', vessel: 'GULSUN', voyage: 'FV616W', pod: 'AEJEA',
+      containers: [{ container_no: 'MSKU7654321', status: '8' }],
+    }), ediAdmin);
+    assert.equal(resD.ok, true, JSON.stringify(resD.rows));
+    assert.equal(resD.rows[0].containers[0].action, 'RETURN');
+    assert.equal(resD.rows[0].containers[0].movement_type, 'EMPTY_RETURN');
+    const cD = await tx.one('SELECT status, hold_type FROM cntr_containers WHERE id=$1', [cont.id]);
+    assert.equal(cD.status, 'EMPTY_RETURNED');
+    assert.equal(cD.hold_type, null);
+    const moves = await tx.q('SELECT movement_type FROM cntr_movements WHERE container_id=$1 ORDER BY id', [cont.id]);
+    assert.deepEqual(moves.map((m) => m.movement_type), ['RELEASE', 'RELEASE', 'CUSTOMS_HOLD', 'EMPTY_RETURN']);
+    const msgs = await tx.q("SELECT message_ref, status FROM edi_messages WHERE message_ref LIKE 'MSG-%' ORDER BY id");
+    assert.deepEqual(msgs.map((m) => [m.message_ref, m.status]), [['MSG-A', 'PROCESSED'], ['MSG-B', 'PROCESSED'], ['MSG-C', 'PROCESSED'], ['MSG-C2', 'PROCESSED'], ['MSG-D', 'PROCESSED']]);
+    // empty return for a container that is not in the register -> invalid row (error)
+    const preE = await previewEdi(tx, jsonMsg({ carrier: 'VEN-MSC', pod: 'AEJEA', containers: [{ container_no: 'NOPE1234567', status: '8' }] }), ediAdmin);
+    assert.equal(preE.rows[0].status, 'error');
+    assert.match(preE.rows[0].error, /not in the register/i);
+    // the EDIFACT reference template commits through the same path: a status 5 arrival on a known container (job from booking ref)
+    const resE = await commitEdi(EDI_EDIFACT_TEMPLATE, ediAdmin);
+    assert.equal(resE.ok, true, JSON.stringify(resE.rows.map((r) => [r.status, r.error, r.containers])));
+    assert.equal(resE.rows[0].containers[0].container_no, 'MSCU1234567');
+    assert.equal(resE.format, 'edifact');
+    assert.equal(resE.rows[0].containers[0].action, 'QUARANTINE');
+  });
+
+  // 3) office scope (in-memory): a scoped operator may not post a carrier message that changes another office's job
+  await db.tx(async (tx) => {
+    const other = await tx.one('SELECT id, job_no, office_id FROM shipments WHERE office_id <> 2 AND status <> $1 ORDER BY id LIMIT 1', ['CLOSED']);
+    const sc = await previewEdi(tx, jsonMsg({ carrier: 'VEN-MSC', vessel: 'X', voyage: 'Y', pod: 'AEJEA', arrival: '2026-06-12', booking_ref: other.job_no, containers: [{ container_no: 'ZZZU1111111', container_type: '20GP', status: '5' }] }), ediOp2);
+    assert.equal(sc.rows[0].status, 'error');
+    assert.match(sc.rows[0].error, /belongs to another office/);
+    assert.equal((sc.rows[0].error.match(/belongs to another office/g) || []).length, 1, 'one scope error per container');
+    // the same container arriving at a JEA job is fine for the JEA operator
+    const own = await tx.one('SELECT job_no FROM shipments WHERE office_id=2 AND customer_id <> 6 ORDER BY id LIMIT 1');
+    const okRow = await previewEdi(tx, jsonMsg({ carrier: 'VEN-MSC', vessel: 'X', voyage: 'Y', pod: 'AEJEA', arrival: '2026-06-12', booking_ref: own.job_no, containers: [{ container_no: 'ZZZU1111112', container_type: '20GP', status: '6' }] }), ediOp2);
+    assert.equal(okRow.rows[0].status, 'valid', JSON.stringify(okRow.rows[0]));
+  });
+
+  // 4) endpoints registry (in-memory): manager / admin only, key shown once, slug unique, scoping
+  const ep = await db.tx(async (tx) => {
+    await errOf(() => listEdiEndpoints(tx, {}, ediOp2), 403);
+    await errOf(() => createEdiEndpoint(tx, { name: 'Op endpoint' }, ediOp2), 403);
+    const created = await createEdiEndpoint(tx, { name: 'MSC Jebel Ali EDI', carrier_code: 'VEN-MSC', format: 'auto', auto_post: true }, ediAdmin);
+    assert.match(created.api_key, /^edi_/);
+    assert.equal(created.endpoint.slug, 'msc-jebel-ali-edi');
+    assert.equal(created.endpoint.has_key, true);
+    assert.equal(created.endpoint.api_key, undefined, 'the key is never returned in the endpoint object');
+    assert.equal(created.endpoint.carrier_id, 6);
+    await errOf(() => createEdiEndpoint(tx, { name: 'MSC Jebel Ali EDI', slug: 'msc-jebel-ali-edi' }, ediAdmin), 409);
+    await errOf(() => createEdiEndpoint(tx, { name: 'Bad slug', slug: 'Bad Slug!' }, ediAdmin), 422);
+    await errOf(() => createEdiEndpoint(tx, { name: 'No such carrier', carrier_code: 'NOPE' }, ediAdmin), 422);
+    await errOf(() => createEdiEndpoint(tx, { name: 'Bad format', format: 'xml' }, ediAdmin), 422);
+    const alt = await createEdiEndpoint(tx, { name: 'Closed endpoint', slug: 'closed-ep', carrier_code: 'VEN-MAERSK', with_key: false, auto_post: false, notes: 'manual only' }, ediAdmin);
+    assert.equal(alt.api_key, undefined, 'with_key:false creates a keyless endpoint');
+    assert.equal(alt.endpoint.has_key, false);
+    // manager (ROT): creating is pinned to their own office; an ADMIN-created office-1 endpoint is out of their scope
+    const m = await createEdiEndpoint(tx, { name: 'Rotterdam agent inbox', carrier_code: 'VEN-MAERSK' }, ediMgr3);
+    assert.equal(Number(m.endpoint.office_id), 3, 'manager endpoint pinned to the manager office');
+    await errOf(() => updateEdiEndpoint(tx, created.endpoint.id, { auto_post: false }, ediMgr3), 403);
+    const list3 = await listEdiEndpoints(tx, {}, ediMgr3);
+    assert.deepEqual(list3.endpoints.map((e) => e.slug), [m.endpoint.slug]);
+    assert.ok(list3.endpoints.every((e) => e.api_key === undefined && e.has_key === true));
+    const listAll = await listEdiEndpoints(tx, {}, ediAdmin);
+    assert.ok(listAll.endpoints.length >= 3);
+    assert.ok(listAll.endpoints.every((e) => e.api_key === undefined), 'list never exposes keys');
+    const rotated = await updateEdiEndpoint(tx, created.endpoint.slug, { rotate_key: true }, ediAdmin);
+    assert.ok(rotated.api_key && rotated.api_key !== created.api_key, 'rotate_key returns a fresh key');
+    await errOf(() => receiveEdiMessage(tx, created.endpoint.slug, EDI_JSON_TEMPLATE, { key: created.api_key, keyProvided: true, commit: true }), 403);
+    // inbound non-commit preview with the rotated key; then commit; then inactive endpoint
+    const p1 = await receiveEdiMessage(tx, created.endpoint.slug, EDI_JSON_TEMPLATE, { key: rotated.api_key, keyProvided: true, commit: false });
+    assert.equal(p1.status, 'PREVIEWED');
+    assert.equal(p1.posted, false);
+    const p2 = await receiveEdiMessage(tx, created.endpoint.slug, EDI_JSON_TEMPLATE, { key: rotated.api_key, keyProvided: true, commit: true });
+    assert.equal(p2.posted, true, JSON.stringify(p2).slice(0, 300));
+    assert.equal(p2.status, 'PROCESSED');
+    const p3 = await receiveEdiMessage(tx, created.endpoint.slug, EDI_JSON_TEMPLATE, { key: rotated.api_key, keyProvided: true, commit: true });
+    assert.equal(p3.status, 'PROCESSED');
+    const pBadInt = await receiveEdiMessage(tx, created.endpoint.slug, 'garbage', { key: rotated.api_key, keyProvided: true, commit: true });
+    assert.equal(pBadInt.http_status, 422);
+    assert.equal(pBadInt.ok, false);
+    // auto_post off: a keyed commit request is only previewed
+    await updateEdiEndpoint(tx, created.endpoint.id, { auto_post: false }, ediAdmin);
+    const p4 = await receiveEdiMessage(tx, created.endpoint.slug, EDI_JSON_TEMPLATE, { key: rotated.api_key, keyProvided: true, commit: true });
+    assert.equal(p4.posted, false);
+    assert.equal(p4.status, 'PREVIEWED');
+    const infos = await listEdiMessages(tx, { endpoint_id: created.endpoint.id, limit: 10 }, ediAdmin);
+    assert.ok(infos.messages.length >= 4);
+    assert.ok(infos.messages.every((x) => x.result_json));
+    const epAfter = await listEdiEndpoints(tx, {}, ediAdmin);
+    const epRow = epAfter.endpoints.find((e) => e.slug === created.endpoint.slug);
+    assert.equal(epRow.message_count >= 4, true);
+    assert.ok(epRow.last_call_at);
+    await updateEdiEndpoint(tx, alt.endpoint.id, { active: false }, ediAdmin);
+    await errOf(() => receiveEdiMessage(tx, 'closed-ep', EDI_JSON_TEMPLATE, { commit: false }), 403);
+    const del = await deleteEdiEndpoint(tx, alt.endpoint.id, ediAdmin);
+    assert.equal(del.deleted, true);
+    return { created, m };
+  });
+
+  // 5) HTTP: manager-only endpoint registry, key-gated inbound route (raw EDIFACT text / JSON wrapper), message log, sample, import API
+  const port = 3900 + Math.floor(Math.random() * 300);
+  const dbDir = '../../data/pgdb_edi_' + Date.now();
+  const child = spawn(process.execPath, ['src/server.mjs'], {
+    cwd: ROOT,
+    env: { ...process.env, DEV_DEMO_PASSWORDS: '1', PORT: String(port), HOST: '127.0.0.1', ERP_DB_DIR: dbDir, LOG_LEVEL: 'silent' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let serverLog = '';
+  child.stdout.on('data', (d) => { serverLog += d.toString(); });
+  child.stderr.on('data', (d) => { serverLog += d.toString(); });
+  try {
+    const base = 'http://127.0.0.1:' + port;
+    let ready = false;
+    for (let i = 0; i < 240; i++) {
+      try { const r = await fetch(base + '/api/health'); if (r.ok) { ready = true; break; } } catch { /* retry */ }
+      await delay(250);
+    }
+    assert.equal(ready, true, 'server did not start: ' + serverLog.slice(0, 600));
+    const jj = async (r) => { try { return await r.json(); } catch { return {}; } };
+    const auth = (tok) => ({ Authorization: 'Bearer ' + tok });
+    const get = (p, tok) => fetch(base + p, { headers: tok ? auth(tok) : {} });
+    const post = (p, b, tok) => fetch(base + p, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(tok ? auth(tok) : {}) }, body: JSON.stringify(b || {}) });
+    const login = async (u, p, nxt) => {
+      const lr = await fetch(base + '/api/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: u, password: p }) });
+      const r = await jj(lr);
+      assert.equal(lr.status, 200, 'login ' + u + ': ' + JSON.stringify(r));
+      const c = await post('/api/auth/change-password', { current_password: p, new_password: nxt }, r.token);
+      if (c.status !== 200 && c.status !== 422) assert.equal(c.status, 200);
+      return r;
+    };
+    const adm = await login('admin', 'Admin@2026!', 'EdiAdm#2026');
+    const op = await login('operator', 'Operator@2026!', 'EdiOp#2026');
+    const mgr = await login('rot.manager', 'RotManager@2026!', 'EdiMgr#2026');
+    const rawPost = (slug, body, headers = {}, qs = '') => fetch(base + '/api/edi/in/' + slug + qs, { method: 'POST', headers, body });
+    // (a) sample route + kinds
+    const sEdi = await get('/api/imports/edi-movements/sample?format=edifact', op.token);
+    assert.equal(sEdi.status, 200);
+    assert.match(sEdi.headers.get('content-type') || '', /^text\/plain/);
+    const sEdiText = await sEdi.text();
+    assert.ok(sEdiText.startsWith('UNB+') && sEdiText.includes('CODECO') && sEdiText.includes('MSCU1234567'));
+    const sJson = await (await get('/api/imports/edi-movements/sample?format=json', op.token)).json();
+    assert.equal(sJson.containers[0].status, '9');
+    const meta = await jj(await get('/api/imports', op.token));
+    assert.ok(meta.kinds.includes('edi-movements'));
+    // (b) registry RBAC
+    assert.equal((await get('/api/edi/endpoints')).status, 401, 'endpoint list needs a session');
+    assert.equal((await get('/api/edi/endpoints', op.token)).status, 403, 'operator cannot list endpoints');
+    assert.equal((await post('/api/edi/endpoints', { name: 'x' }, op.token)).status, 403, 'operator cannot create endpoints');
+    const cr = await post('/api/edi/endpoints', { name: 'MSC JEA Inbound', slug: 'msc-jea', carrier_code: 'VEN-MSC', format: 'auto', auto_post: true }, adm.token);
+    assert.equal(cr.status, 200, JSON.stringify(await cr.clone().json().catch(() => ({}))).slice(0, 300));
+    const crb = await jj(cr);
+    const key = crb.api_key;
+    assert.match(key, /^edi_/);
+    assert.equal(crb.endpoint.slug, 'msc-jea');
+    assert.equal(crb.endpoint.office_id, 1, 'admin may create an HQ endpoint');
+    assert.equal((await post('/api/edi/endpoints', { name: 'dup', slug: 'msc-jea' }, adm.token)).status, 409);
+    const lst = await jj(await get('/api/edi/endpoints', adm.token));
+    assert.ok(lst.endpoints.some((e) => e.slug === 'msc-jea' && e.has_key === true && e.api_key === undefined));
+    const mgrList = await jj(await get('/api/edi/endpoints', mgr.token));
+    assert.ok(!mgrList.endpoints.some((e) => e.slug === 'msc-jea'), 'ROT manager does not see the HQ endpoint');
+    assert.equal((await post('/api/edi/endpoints/' + crb.endpoint.id + '/update', { auto_post: false }, mgr.token)).status, 403);
+    // (c) inbound route: unknown slug 404, empty body 422, commit without key 401, wrong key 403, no key = preview
+    assert.equal((await get('/api/edi/in/nope')).status, 404);
+    const e404 = await rawPost('nope', sEdiText, { 'Content-Type': 'text/plain' }, '?commit=1&key=' + key);
+    assert.equal(e404.status, 404);
+    assert.equal((await rawPost('msc-jea', '', { 'Content-Type': 'text/plain' })).status, 422);
+    const noKey = await rawPost('msc-jea', sEdiText, { 'Content-Type': 'text/plain' }, '?commit=1');
+    assert.equal(noKey.status, 401);
+    assert.match((await jj(noKey)).error.message, /key is required/);
+    const badKey = await rawPost('msc-jea', sEdiText, { 'Content-Type': 'text/plain', 'X-EDI-Key': 'edi_wrong_wrong_wrong' }, '?commit=1');
+    assert.equal(badKey.status, 403);
+    assert.match((await jj(badKey)).error.message, /does not match/);
+    const pvH = await rawPost('msc-jea', sEdiText, { 'Content-Type': 'text/plain' });
+    assert.equal(pvH.status, 200);
+    const pvB = await jj(pvH);
+    assert.equal(pvB.status, 'PREVIEWED');
+    assert.equal(pvB.posted, false);
+    assert.equal(pvB.format, 'edifact');
+    const info1 = await jj(await get('/api/edi/in/msc-jea'));
+    assert.equal(info1.last_status, 'PREVIEWED');
+    assert.ok(info1.last_call_at);
+    // (d) commit: raw EDIFACT text with the key in the query -> arrival (status 5) on SHP-3001 creates the container + hold + tariff
+    const cmH = await rawPost('msc-jea', sEdiText, { 'Content-Type': 'text/plain' }, '?commit=1&key=' + encodeURIComponent(key));
+    assert.equal(cmH.status, 200, JSON.stringify(await cmH.clone().json().catch(() => ({}))).slice(0, 300));
+    const cmB = await jj(cmH);
+    assert.equal(cmB.posted, true);
+    assert.equal(cmB.status, 'PROCESSED');
+    assert.equal(cmB.rows[0].status, 'updated', JSON.stringify(cmB.rows[0]));
+    assert.equal(cmB.rows[0].containers[0].container_no, 'MSCU1234567');
+    assert.equal(cmB.rows[0].containers[0].action, 'QUARANTINE');
+    assert.equal(cmB.rows[0].containers[0].hold, 'SET');
+    assert.ok(cmB.rows[0].containers[0].tariff?.applied_no);
+    const cntrHttp = await jj(await get('/api/shipments/SHP-3001', adm.token));
+    assert.ok((cntrHttp.containers || cntrHttp.shipment?.containers || []).some((c) => c.container_no === 'MSCU1234567'), 'container is on SHP-3001 after the EDI arrival: ' + JSON.stringify(Object.keys(cntrHttp)).slice(0, 200));
+    // JSON wrapper body {"message": "<json>", "commit": true} with X-EDI-Key header -> release (status 9)
+    const relBody = JSON.stringify({ message: sJson, commit: true });
+    const relH = await rawPost('msc-jea', relBody, { 'Content-Type': 'application/json', 'X-EDI-Key': key });
+    assert.equal(relH.status, 200, JSON.stringify(await relH.clone().json().catch(() => ({}))).slice(0, 300));
+    const relB = await jj(relH);
+    assert.equal(relB.posted, true);
+    assert.equal(relB.format, 'json');
+    assert.equal(relB.rows[0].containers[0].action, 'RELEASE');
+    assert.equal(relB.rows[0].containers[0].hold, 'RELEASED');
+    // EDIFACT content type (application/edifact) with the key in the header -> preview only when commit is not asked
+    const ediCt = await rawPost('msc-jea', sEdiText, { 'Content-Type': 'application/edifact', 'X-EDI-Key': key });
+    assert.equal(ediCt.status, 200);
+    assert.equal((await jj(ediCt)).status, 'PREVIEWED');
+    // garbage text with the key: 422, logged as ERROR, nothing imported
+    const garb = await rawPost('msc-jea', 'this is not an edi message', { 'Content-Type': 'text/plain', 'X-EDI-Key': key }, '?commit=1');
+    assert.equal(garb.status, 422);
+    // (e) message log
+    const msgLog = await jj(await get('/api/edi/messages?limit=50', adm.token));
+    const mine = msgLog.messages.filter((m) => m.endpoint_slug === 'msc-jea');
+    assert.ok(mine.some((m) => m.status === 'PROCESSED' && m.dry_run === false && m.format === 'edifact'), 'processed EDIFACT commit logged');
+    assert.ok(mine.some((m) => m.status === 'PROCESSED' && m.format === 'json'), 'processed JSON commit logged');
+    assert.ok(mine.some((m) => m.status === 'PREVIEWED' && m.dry_run === true), 'preview logged');
+    assert.ok(mine.some((m) => m.status === 'ERROR' && m.http_status === 422), 'garbage logged as ERROR 422');
+    assert.equal((await get('/api/edi/messages', mgr.token)).status, 200);
+    // (f) toggle auto_post off through the API: a keyed commit request is only validated
+    const u1 = await post('/api/edi/endpoints/msc-jea/update', { auto_post: false }, adm.token);
+    assert.equal(u1.status, 200);
+    const offB = await jj(await rawPost('msc-jea', sEdiText, { 'Content-Type': 'text/plain', 'X-EDI-Key': key }, '?commit=1'));
+    assert.equal(offB.posted, false);
+    assert.equal(offB.status, 'PREVIEWED');
+    // (g) the session import API accepts the same message: operator preview ok; VIEWER-like roles are covered by check 31
+    const impPv = await post('/api/imports/edi-movements', { content: JSON.stringify(sJson) }, op.token);
+    assert.equal(impPv.status, 200);
+    const impPvB = await jj(impPv);
+    assert.equal(impPvB.dry_run, true);
+    assert.equal(impPvB.kind, 'edi-movements');
+    const impBad = await post('/api/imports/edi-movements', { content: 'garbage' }, op.token);
+    assert.equal(impBad.status, 422);
+    // (h) delete the endpoint: inbound 404 afterwards
+    const delR = await post('/api/edi/endpoints/msc-jea/delete', {}, adm.token);
+    assert.equal(delR.status, 200);
+    assert.equal((await rawPost('msc-jea', sEdiText, { 'Content-Type': 'text/plain' }, '?commit=1&key=' + encodeURIComponent(key))).status, 404);
   } finally {
     child.kill('SIGTERM');
   }
